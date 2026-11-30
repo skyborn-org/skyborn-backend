@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import math
 from pathlib import Path
 
 import numpy as np
 import pytest
-from scipy import stats
 from skybornbackend._backend_rs import mann_kendall as rs_mk
 
 from skybornbackend.calc.mann_kendall import mann_kendall_core as mk_core
@@ -17,7 +17,7 @@ from skybornbackend.calc.mann_kendall.mann_kendall_core import (
     mk_partial_batch_v2,
 )
 
-Z_CRIT_05 = float(stats.norm.ppf(1.0 - 0.05 / 2.0))
+Z_CRIT_05 = 1.959963984540054
 
 
 def _find_legacy_so(rel_glob: str) -> Path | None:
@@ -74,10 +74,16 @@ def _ref_theil_slope_se_1d(x: np.ndarray, y: np.ndarray) -> tuple[float, float, 
     return slope, intercept, se
 
 
+def _ols_slope_intercept(x: np.ndarray, y: np.ndarray) -> tuple[float, float]:
+    xm = float(np.mean(x))
+    ym = float(np.mean(y))
+    dx = x - xm
+    slope = float(np.dot(dx, y - ym) / np.dot(dx, dx))
+    return slope, ym - slope * xm
+
+
 def _ref_linregress_1d(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float]:
-    res = stats.linregress(x, y)
-    slope = float(res.slope)
-    intercept = float(res.intercept)
+    slope, intercept = _ols_slope_intercept(x, y)
     se = float(np.std(y - (x * slope + intercept), ddof=0) / np.sqrt(len(y)))
     return slope, intercept, se
 
@@ -93,7 +99,7 @@ def _ref_z_p_h(s_val: float, var_s: float, z_crit: float, continuity: bool) -> t
                 z = (s_val + 1.0) / np.sqrt(var_s)
         else:
             z = s_val / np.sqrt(var_s) if var_s > 0.0 else np.nan
-    p = float(2.0 * (1.0 - stats.norm.cdf(abs(z)))) if np.isfinite(z) else np.nan
+    p = float(math.erfc(abs(z) / math.sqrt(2.0))) if np.isfinite(z) else np.nan
     h = bool(np.isfinite(z) and abs(z) > z_crit)
     return float(z), p, h
 
@@ -206,9 +212,7 @@ def _ref_non_grouped_col(
         elif is_clean:
             slope, _, se = _ref_linregress_1d(np.arange(n, dtype=np.float64), y)
         else:
-            res = stats.linregress(idx_orig, y)
-            slope = float(res.slope)
-            intercept = float(res.intercept)
+            slope, intercept = _ols_slope_intercept(idx_orig, y)
             fitted = (idx_orig / period) * slope + intercept
             se = float(np.std(y - fitted, ddof=0) / np.sqrt(n))
         z, p, h = _ref_z_p_h(s_tot, v_tot, z_crit, continuity=True)
@@ -232,9 +236,7 @@ def _ref_non_grouped_col(
         slope, _, se = _ref_linregress_1d(np.arange(n, dtype=np.float64), y)
     else:
         x_raw = np.arange(n, dtype=np.float64)
-        res = stats.linregress(x_raw, y)
-        slope = float(res.slope)
-        intercept = float(res.intercept)
+        slope, intercept = _ols_slope_intercept(x_raw, y)
         fitted = (x_raw / period) * slope + intercept
         se = float(np.std(y - fitted, ddof=0) / np.sqrt(n))
     z, p, h = _ref_z_p_h(s_tot, v_tot, z_crit, continuity=False)
