@@ -5,11 +5,19 @@ on:
     branches: [main, "dev/rust-backend"]
     paths-ignore:
       - "**.md"
+      - "assets/**"
+      - "fortran_ref/**"
+      - "tools/**"
+      - "benchmarks/**"
       - "LICENSE*"
   pull_request:
     branches: [main, "dev/rust-backend"]
     paths-ignore:
       - "**.md"
+      - "assets/**"
+      - "fortran_ref/**"
+      - "tools/**"
+      - "benchmarks/**"
       - "LICENSE*"
   workflow_dispatch:
 
@@ -27,6 +35,7 @@ jobs:
     timeout-minutes: 20
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
+      run_rust: ${{ steps.changes.outputs.run_rust }}
 
     steps:
       - name: Select test matrix
@@ -41,21 +50,61 @@ jobs:
 
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Detect Rust and crate changes
+        id: changes
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.base_ref }}" ]; then
+            git fetch --no-tags origin "${{ github.base_ref }}"
+            CHANGED=$(git diff --name-only "FETCH_HEAD...HEAD" || true)
+            if [ -z "$CHANGED" ] || printf '%s\n' "$CHANGED" | grep -qE '^(Cargo\.toml$|Cargo\.lock$|pyproject\.toml$|\.github/workflows/ci\.yml$|rust/skyborn-core/)'; then
+              echo "run_rust=true" >> "$GITHUB_OUTPUT"
+              echo "crate_args=--workspace --exclude skybornbackend-py" >> "$GITHUB_OUTPUT"
+            elif printf '%s\n' "$CHANGED" | grep -qE '^rust/'; then
+              echo "run_rust=true" >> "$GITHUB_OUTPUT"
+              CRATES=$(printf '%s\n' "$CHANGED" | sed -nE 's|^rust/(skyborn-[^/]+)/.*|\1|p' | grep -vx 'skybornbackend-py' | sort -u || true)
+              if [ -n "$CRATES" ]; then
+                CARGS=$(printf '%s\n' "$CRATES" | sed 's/^/-p /' | paste -sd ' ' -)
+                echo "crate_args=$CARGS" >> "$GITHUB_OUTPUT"
+                echo "Partial Rust check: $CARGS"
+              else
+                echo "crate_args=" >> "$GITHUB_OUTPUT"
+                echo "Only skybornbackend-py changed; running cargo check -p skybornbackend-py"
+              fi
+            else
+              echo "run_rust=false" >> "$GITHUB_OUTPUT"
+              echo "crate_args=" >> "$GITHUB_OUTPUT"
+              echo "Skipping Rust unit/doc checks (Python/test-only PR diff)"
+            fi
+          else
+            echo "run_rust=true" >> "$GITHUB_OUTPUT"
+            echo "crate_args=--workspace --exclude skybornbackend-py" >> "$GITHUB_OUTPUT"
+          fi
 
-      - uses: Swatinem/rust-cache@v2
+      - if: steps.changes.outputs.run_rust == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - if: steps.changes.outputs.run_rust == 'true'
+        uses: Swatinem/rust-cache@v2
 
       - name: Run Rust workspace unit tests
-        run: cargo test --release --workspace --exclude skybornbackend-py
+        if: steps.changes.outputs.run_rust == 'true' && steps.changes.outputs.crate_args != ''
+        run: cargo test --release ${{ steps.changes.outputs.crate_args }}
 
       - name: Check PyO3 bindings & docs
+        if: steps.changes.outputs.run_rust == 'true'
         env:
           RUSTDOCFLAGS: -D warnings
-        run: |
-          cargo check --release -p skybornbackend-py
-          cargo doc --workspace --exclude skybornbackend-py --no-deps
+        run: cargo check --release -p skybornbackend-py
+
+      - name: Check Rust crate documentation
+        if: steps.changes.outputs.run_rust == 'true' && steps.changes.outputs.crate_args != ''
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc ${{ steps.changes.outputs.crate_args }} --no-deps
 
   test:
     name: Build & Test (${{ matrix.os }} / Python ${{ matrix.python-version }})

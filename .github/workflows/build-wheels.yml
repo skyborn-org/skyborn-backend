@@ -5,9 +5,12 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main, "dev/rust-backend"]
-    paths-ignore:
-      - "**.md"
-      - "LICENSE*"
+    paths:
+      - "rust/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "pyproject.toml"
+      - ".github/workflows/build-wheels.yml"
   workflow_dispatch:
     inputs:
       full_matrix:
