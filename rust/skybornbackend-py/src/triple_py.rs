@@ -1,14 +1,19 @@
 //! PyO3 bindings for `skyborn-interp::triple` (`grid2triple` and `triple2grid1`).
 
 use std::borrow::Cow;
+use std::mem::MaybeUninit;
 
 use numpy::{
-    ndarray::{Array2, Ix2, ShapeBuilder},
-    PyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods,
+    ndarray::Ix2, PyArray2, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use skyborn_interp::triple::{grid2triple as rs_grid2triple, triple2grid1 as rs_triple2grid1};
+use skyborn_core::PAR_WORK_THRESHOLD;
+use skyborn_interp::triple::{
+    grid2triple_into_uninit as rs_grid2triple_into_uninit,
+    triple2grid1_into as rs_triple2grid1_into, GRID2TRIPLE_PAR_THRESHOLD,
+    TRIPLE_TRIG_PAR_THRESHOLD,
+};
 
 use crate::maybe_detach;
 
@@ -31,7 +36,7 @@ fn to_contiguous_1d<'a>(arr: &'a PyReadonlyArrayDyn<'_, f64>) -> Cow<'a, [f64]> 
 
 fn to_fortran_2d<'a>(arr: &'a PyReadonlyArrayDyn<'_, f64>) -> Cow<'a, [f64]> {
     if arr.is_fortran_contiguous() {
-        if let Ok(sl) = arr.as_slice() {
+        if let Some(sl) = arr.as_array().reversed_axes().to_slice() {
             return Cow::Borrowed(sl);
         }
     }
@@ -80,14 +85,31 @@ fn grid2triple<'py>(
     let zs = to_fortran_2d(&z_arr);
     let (x_sl, y_sl, z_sl): (&[f64], &[f64], &[f64]) = (&xs, &ys, &zs);
 
-    let (d, ld) = maybe_detach(py, mx.saturating_mul(ny), || {
-        rs_grid2triple(x_sl, y_sl, z_sl, zmsg)
-    })
-    .map_err(PyValueError::new_err)?;
-    let ldmax = mx * ny;
-    let nd_arr = Array2::from_shape_vec((ldmax, 3).f(), d)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok((PyArray2::from_owned_array(py, nd_arr).unbind(), ld as i32))
+    let ldmax = mx
+        .checked_mul(ny)
+        .ok_or_else(|| PyValueError::new_err("grid2triple grid dimensions overflow"))?;
+    let total_out = ldmax
+        .checked_mul(3)
+        .ok_or_else(|| PyValueError::new_err("grid2triple output dimensions overflow"))?;
+
+    // SAFETY: `rs_grid2triple_into_uninit` initializes all `3 * ldmax` elements (including the `ld..ldmax` tail).
+    let out_arr = unsafe { PyArray2::<f64>::new(py, [ldmax, 3], true) };
+    let ld = if total_out > 0 {
+        let out_raw = unsafe {
+            std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, total_out)
+        };
+        if ldmax >= GRID2TRIPLE_PAR_THRESHOLD {
+            py.detach(|| rs_grid2triple_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw))
+        } else {
+            rs_grid2triple_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw)
+        }
+        .map_err(PyValueError::new_err)?
+    } else {
+        let mut empty: [MaybeUninit<f64>; 0] = [];
+        rs_grid2triple_into_uninit(x_sl, y_sl, z_sl, zmsg, &mut empty)
+            .map_err(PyValueError::new_err)?
+    };
+    Ok((out_arr.unbind(), ld as i32))
 }
 
 /// Map an unstructured `(xi, yi, zi)` triple list onto a target rectilinear
@@ -147,21 +169,31 @@ fn triple2grid1<'py>(
     let method_val = method.unwrap_or(1);
     let distmx_val = distmx.unwrap_or(1.0e20);
 
-    let (grid, ier) = maybe_detach(py, kz.saturating_add(mx.saturating_mul(ny)), || {
-        rs_triple2grid1(
-            xi_sl,
-            yi_sl,
-            zi_sl,
-            zmsg_val,
-            gx_sl,
-            gy_sl,
-            domain_val,
-            0,
-            method_val,
-            distmx_val,
-        )
-    })
-    .map_err(PyValueError::new_err)?;
+    let out_arr = PyArray2::<f64>::zeros(py, [mx, ny], true);
+    let detach_work = if (method_val != 0 && kz >= TRIPLE_TRIG_PAR_THRESHOLD)
+        || kz >= PAR_WORK_THRESHOLD
+    {
+        PAR_WORK_THRESHOLD
+    } else {
+        0
+    };
+
+    let ier = {
+        let mut rw = out_arr.readwrite();
+        let mut view = rw.as_array_mut();
+        let out_slice = view
+            .view_mut()
+            .reversed_axes()
+            .into_slice()
+            .expect("fresh F-order PyArray2 is contiguous");
+        maybe_detach(py, detach_work, || {
+            rs_triple2grid1_into(
+                xi_sl, yi_sl, zi_sl, zmsg_val, gx_sl, gy_sl, domain_val, 0, method_val, distmx_val,
+                out_slice,
+            )
+        })
+        .map_err(PyValueError::new_err)?
+    };
 
     if ier != 0 && ier != -1 && ier != -11 {
         return Err(PyRuntimeError::new_err(format!(
@@ -169,9 +201,7 @@ fn triple2grid1<'py>(
         )));
     }
 
-    let nd_arr = Array2::from_shape_vec((mx, ny).f(), grid)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(PyArray2::from_owned_array(py, nd_arr).unbind())
+    Ok(out_arr.unbind())
 }
 
 pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {

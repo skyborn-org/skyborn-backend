@@ -6,38 +6,74 @@
 use rayon::prelude::*;
 use skyborn_core::PAR_WORK_THRESHOLD;
 
+/// Minimum target point count before trig-heavy RCM kernels enable Rayon parallelism.
+pub const RCM_PAR_POINTS_THRESHOLD: usize = 256;
+
+const RADIANS_PER_DEGREE: f64 = 0.01745329238474369;
+const GEODESIC_UNITS: [f64; 5] = [1.0, 57.29577995691645, 6371220.0, 6371.2200, 0.0];
+
+/// Wrapper allowing parallel disjoint writes across `(ng, pt) -> ng * n_pts + pt`.
+#[derive(Clone, Copy)]
+struct DisjointMutPtr<T>(*mut T);
+
+// SAFETY: Callers partition target point index `pt` disjointly across tasks, and
+// `(ng, pt) -> ng * n_pts + pt` maps distinct `pt` to distinct offsets.
+unsafe impl<T: Send> Send for DisjointMutPtr<T> {}
+// SAFETY: Same disjoint-index invariant as `Send`.
+unsafe impl<T: Send> Sync for DisjointMutPtr<T> {}
+
+impl<T> DisjointMutPtr<T> {
+    /// # Safety
+    /// Caller must ensure `offset` is in bounds and disjoint across concurrent threads.
+    #[inline(always)]
+    unsafe fn write_at(self, offset: usize, val: T) {
+        *self.0.add(offset) = val;
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn dgcdist_core_precomp(
+    rlat1: f64,
+    rlon1: f64,
+    sin1: f64,
+    cos1: f64,
+    rlat2: f64,
+    rlon2: f64,
+    iu: usize,
+) -> f64 {
+    if rlat1 == rlat2 && rlon1 == rlon2 {
+        return 0.0;
+    }
+
+    let rlat2r = rlat2 * RADIANS_PER_DEGREE;
+    let dlonr = (rlon1 - rlon2)
+        .abs()
+        .min((360.0 - rlon1 + rlon2).abs())
+        .min((360.0 - rlon2 + rlon1).abs())
+        * RADIANS_PER_DEGREE;
+
+    let (sin2, cos2) = rlat2r.sin_cos();
+    let (sin_dl, cos_dl) = dlonr.sin_cos();
+
+    let y = ((cos2 * sin_dl).powi(2) + (cos1 * sin2 - sin1 * cos2 * cos_dl).powi(2)).sqrt();
+    let x = sin1 * sin2 + cos1 * cos2 * cos_dl;
+    let unit = GEODESIC_UNITS.get(iu.saturating_sub(1)).copied().unwrap_or(0.0);
+    y.atan2(x) * unit
+}
+
 /// Great-circle distance between `(rlat1, rlon1)` and `(rlat2, rlon2)` in degrees,
 /// matching legacy `dgcdist_core` in `rcm_geodesy.f90`.
 ///
 /// `iu` selects output units: `1` = radians, `2` = degrees, `3` = meters, `4` = kilometers.
 #[inline]
 pub fn dgcdist_core(rlat1: f64, rlon1: f64, rlat2: f64, rlon2: f64, iu: usize) -> f64 {
-    const UNITS: [f64; 5] = [1.0, 57.29577995691645, 6371220.0, 6371.2200, 0.0];
-    const RAD: f64 = 0.01745329238474369;
-
     if rlat1 == rlat2 && rlon1 == rlon2 {
         return 0.0;
     }
 
-    let rlat1r = rlat1 * RAD;
-    let rlat2r = rlat2 * RAD;
-    let dlonr = (rlon1 - rlon2)
-        .abs()
-        .min((360.0 - rlon1 + rlon2).abs())
-        .min((360.0 - rlon2 + rlon1).abs())
-        * RAD;
-
-    let sin1 = rlat1r.sin();
-    let cos1 = rlat1r.cos();
-    let sin2 = rlat2r.sin();
-    let cos2 = rlat2r.cos();
-    let sin_dl = dlonr.sin();
-    let cos_dl = dlonr.cos();
-
-    let y = ((cos2 * sin_dl).powi(2) + (cos1 * sin2 - sin1 * cos2 * cos_dl).powi(2)).sqrt();
-    let x = sin1 * sin2 + cos1 * cos2 * cos_dl;
-    let unit = UNITS.get(iu.saturating_sub(1)).copied().unwrap_or(0.0);
-    y.atan2(x) * unit
+    let (sin1, cos1) = (rlat1 * RADIANS_PER_DEGREE).sin_cos();
+    dgcdist_core_precomp(rlat1, rlon1, sin1, cos1, rlat2, rlon2, iu)
 }
 
 /// Fill interior missing runs of length 1 or 2 along a 1D row in place,
@@ -261,11 +297,9 @@ fn find_exact_curv_full(
 }
 
 /// Interpolate one or more fields from a curvilinear source grid `(nxi, nyi, ngrd)`
-/// (Fortran order) to an unstructured list of `nxyo` target points `(xo, yo)`.
-///
-/// Returns `(fo_f, ier)` where `fo_f` has Fortran-order shape `(nxyo, ngrd)`.
+/// (Fortran order) directly into an existing `(nxyo, ngrd)` Fortran-order buffer `fo`.
 #[allow(clippy::too_many_arguments)]
-pub fn drcm2points(
+pub fn drcm2points_into(
     ngrd: usize,
     nyi: usize,
     nxi: usize,
@@ -279,7 +313,8 @@ pub fn drcm2points(
     opt: i32,
     ncrit: i32,
     kval: i32,
-) -> Result<(Vec<f64>, i32), String> {
+    fo: &mut [f64],
+) -> Result<i32, String> {
     if xi.len() != nxi * nyi || yi.len() != nxi * nyi {
         return Err("xi and yi lengths must match nxi * nyi".to_string());
     }
@@ -289,12 +324,16 @@ pub fn drcm2points(
     if xo.len() != nxyo || yo.len() != nxyo {
         return Err("xo and yo lengths must match nxyo".to_string());
     }
+    if fo.len() != nxyo * ngrd {
+        return Err("fo length must match nxyo * ngrd".to_string());
+    }
 
     if nxi <= 1 || nyi <= 1 || nxyo == 0 {
-        return Ok((vec![xmsg; nxyo * ngrd], 1));
+        fo.fill(xmsg);
+        return Ok(1);
     }
     if ngrd == 0 {
-        return Ok((Vec::new(), 0));
+        return Ok(0);
     }
 
     let k = if kval <= 0 { 1usize } else { kval as usize };
@@ -346,7 +385,7 @@ pub fn drcm2points(
     let pi = 4.0_f64 * 1.0_f64.atan();
     let dkm = dlat * (2.0 * pi * rearth) / 360.0;
 
-    let solve_point = |(nxy, out_ng): (usize, &mut [f64])| {
+    let solve_point = |nxy: usize, out_ng: &mut [f64]| {
         out_ng.fill(xmsg);
         let xo_n = xo[nxy];
         let yo_n = yo[nxy];
@@ -388,6 +427,8 @@ pub fn drcm2points(
             find_curv_cell_full(xi, yi, nxi, nyi, xo_n, yo_n, k)
         };
 
+        let (sin_yo, cos_yo) = (yo_n * RADIANS_PER_DEGREE).sin_cos();
+
         if let Some((ix, iy)) = cell {
             let idx11 = iy * nxi + ix;
             let idx21 = iy * nxi + (ix + k);
@@ -404,10 +445,10 @@ pub fn drcm2points(
                     wx * wy,
                 )
             } else {
-                let d11 = dgcdist_core(yo_n, xo_n, yi[idx11], xi[idx11], 2);
-                let d21 = dgcdist_core(yo_n, xo_n, yi[idx21], xi[idx21], 2);
-                let d12 = dgcdist_core(yo_n, xo_n, yi[idx12], xi[idx12], 2);
-                let d22 = dgcdist_core(yo_n, xo_n, yi[idx22], xi[idx22], 2);
+                let d11 = dgcdist_core_precomp(yo_n, xo_n, sin_yo, cos_yo, yi[idx11], xi[idx11], 2);
+                let d21 = dgcdist_core_precomp(yo_n, xo_n, sin_yo, cos_yo, yi[idx21], xi[idx21], 2);
+                let d12 = dgcdist_core_precomp(yo_n, xo_n, sin_yo, cos_yo, yi[idx12], xi[idx12], 2);
+                let d22 = dgcdist_core_precomp(yo_n, xo_n, sin_yo, cos_yo, yi[idx22], xi[idx22], 2);
                 (
                     (1.0 / d11).powi(2),
                     (1.0 / d21).powi(2),
@@ -457,7 +498,8 @@ pub fn drcm2points(
                 for ix in 0..nxi {
                     let yv = yi[row + ix];
                     if yv >= y_lower && yv <= y_upper {
-                        let dist = dgcdist_core(yo_n, xo_n, yv, xi[row + ix], 2);
+                        let dist =
+                            dgcdist_core_precomp(yo_n, xo_n, sin_yo, cos_yo, yv, xi[row + ix], 2);
                         if dist <= dkm && dist > 0.0 {
                             cands.push((row + ix, 1.0 / (dist * dist)));
                         }
@@ -488,36 +530,90 @@ pub fn drcm2points(
         }
     };
 
-    let use_par = nxyo * plane >= PAR_WORK_THRESHOLD || nxyo * ngrd >= PAR_WORK_THRESHOLD;
+    let use_par = nxyo >= RCM_PAR_POINTS_THRESHOLD
+        || nxyo * plane >= PAR_WORK_THRESHOLD
+        || nxyo * ngrd >= PAR_WORK_THRESHOLD;
     if ngrd == 1 {
-        let mut fo = vec![xmsg; nxyo];
         if use_par {
-            fo.par_chunks_mut(1).enumerate().for_each(solve_point);
+            fo.par_chunks_mut(1)
+                .enumerate()
+                .for_each(|(nxy, s)| solve_point(nxy, s));
         } else {
-            for pair in fo.chunks_mut(1).enumerate() {
-                solve_point(pair);
+            for (nxy, s) in fo.chunks_mut(1).enumerate() {
+                solve_point(nxy, s);
             }
         }
-        return Ok((fo, 0));
+        return Ok(0);
+    }
+
+    if ngrd <= 32 {
+        let fo_ptr = DisjointMutPtr(fo.as_mut_ptr());
+        let run_pt = |nxy: usize| {
+            let mut local = [0.0_f64; 32];
+            let local_ng = &mut local[..ngrd];
+            solve_point(nxy, local_ng);
+            for (ng, &val) in local_ng.iter().enumerate() {
+                // SAFETY: Each `nxy` writes only to `ng * nxyo + nxy`, disjoint across threads.
+                unsafe {
+                    fo_ptr.write_at(ng * nxyo + nxy, val);
+                }
+            }
+        };
+        if use_par {
+            (0..nxyo).into_par_iter().for_each(run_pt);
+        } else {
+            for nxy in 0..nxyo {
+                run_pt(nxy);
+            }
+        }
+        return Ok(0);
     }
 
     let mut tmp = vec![xmsg; nxyo * ngrd];
     if use_par {
-        tmp.par_chunks_mut(ngrd).enumerate().for_each(solve_point);
+        tmp.par_chunks_mut(ngrd)
+            .enumerate()
+            .for_each(|(nxy, s)| solve_point(nxy, s));
     } else {
-        for pair in tmp.chunks_mut(ngrd).enumerate() {
-            solve_point(pair);
+        for (nxy, s) in tmp.chunks_mut(ngrd).enumerate() {
+            solve_point(nxy, s);
         }
     }
 
-    let mut fo = vec![xmsg; nxyo * ngrd];
     for nxy in 0..nxyo {
         let src = &tmp[nxy * ngrd..(nxy + 1) * ngrd];
         for ng in 0..ngrd {
             fo[ng * nxyo + nxy] = src[ng];
         }
     }
-    Ok((fo, 0))
+    Ok(0)
+}
+
+/// Interpolate one or more fields from a curvilinear source grid `(nxi, nyi, ngrd)`
+/// (Fortran order) to an unstructured list of `nxyo` target points `(xo, yo)`.
+///
+/// Returns `(fo_f, ier)` where `fo_f` has Fortran-order shape `(nxyo, ngrd)`.
+#[allow(clippy::too_many_arguments)]
+pub fn drcm2points(
+    ngrd: usize,
+    nyi: usize,
+    nxi: usize,
+    yi: &[f64],
+    xi: &[f64],
+    fi: &[f64],
+    nxyo: usize,
+    yo: &[f64],
+    xo: &[f64],
+    xmsg: f64,
+    opt: i32,
+    ncrit: i32,
+    kval: i32,
+) -> Result<(Vec<f64>, i32), String> {
+    let mut fo = vec![xmsg; nxyo * ngrd];
+    let ier = drcm2points_into(
+        ngrd, nyi, nxi, yi, xi, fi, nxyo, yo, xo, xmsg, opt, ncrit, kval, &mut fo,
+    )?;
+    Ok((fo, ier))
 }
 
 #[inline]
@@ -542,10 +638,11 @@ fn interpolate_curv_cell_point(
     let idx12 = (iy + k) * nxi + ix;
     let idx22 = (iy + k) * nxi + (ix + k);
 
-    let d11 = dgcdist_core(yo, xo, yi[idx11], xi[idx11], 2);
-    let d21 = dgcdist_core(yo, xo, yi[idx21], xi[idx21], 2);
-    let d12 = dgcdist_core(yo, xo, yi[idx12], xi[idx12], 2);
-    let d22 = dgcdist_core(yo, xo, yi[idx22], xi[idx22], 2);
+    let (sin_yo, cos_yo) = (yo * RADIANS_PER_DEGREE).sin_cos();
+    let d11 = dgcdist_core_precomp(yo, xo, sin_yo, cos_yo, yi[idx11], xi[idx11], 2);
+    let d21 = dgcdist_core_precomp(yo, xo, sin_yo, cos_yo, yi[idx21], xi[idx21], 2);
+    let d12 = dgcdist_core_precomp(yo, xo, sin_yo, cos_yo, yi[idx12], xi[idx12], 2);
+    let d22 = dgcdist_core_precomp(yo, xo, sin_yo, cos_yo, yi[idx22], xi[idx22], 2);
 
     let w11 = if d11 == 0.0 { f64::MAX } else { (1.0 / d11).powi(2) };
     let w21 = if d21 == 0.0 { f64::MAX } else { (1.0 / d21).powi(2) };
@@ -595,12 +692,10 @@ fn interpolate_curv_cell_point(
     }
 }
 
-/// Interpolate a curvilinear source grid `(nxi, nyi, ngrd)` (Fortran order) to a
-/// rectilinear target grid `(nxo, nyo, ngrd)` (Fortran order).
-///
-/// Returns `(fo_f, ier)` matching `drcm2rgrid` in `rcm2rgrid.f90`.
+/// Interpolate a curvilinear source grid `(nxi, nyi, ngrd)` (Fortran order) directly
+/// into an existing `(nxo, nyo, ngrd)` Fortran-order buffer `fo`.
 #[allow(clippy::too_many_arguments)]
-pub fn drcm2rgrid(
+pub fn drcm2rgrid_into(
     ngrd: usize,
     nyi: usize,
     nxi: usize,
@@ -614,7 +709,8 @@ pub fn drcm2rgrid(
     xmsg: f64,
     ncrit: i32,
     _opt: i32,
-) -> Result<(Vec<f64>, i32), String> {
+    fo: &mut [f64],
+) -> Result<i32, String> {
     if xi.len() != nxi * nyi || yi.len() != nxi * nyi {
         return Err("xi and yi lengths must match nxi * nyi".to_string());
     }
@@ -624,12 +720,16 @@ pub fn drcm2rgrid(
     if xo.len() != nxo || yo.len() != nyo {
         return Err("xo and yo lengths must match nxo and nyo".to_string());
     }
+    if fo.len() != nxo * nyo * ngrd {
+        return Err("fo length must match nxo * nyo * ngrd".to_string());
+    }
 
     if nxi <= 1 || nyi <= 1 || nxo <= 1 || nyo <= 1 {
-        return Ok((vec![xmsg; nxo * nyo * ngrd], 1));
+        fo.fill(xmsg);
+        return Ok(1);
     }
     if ngrd == 0 {
-        return Ok((Vec::new(), 0));
+        return Ok(0);
     }
 
     let k = 2usize;
@@ -755,24 +855,46 @@ pub fn drcm2rgrid(
     };
 
     let n_pts = nxo * nyo;
-    let use_par = n_pts * ngrd >= PAR_WORK_THRESHOLD || (!use_fast_path && n_pts * plane >= PAR_WORK_THRESHOLD);
+    let use_par = n_pts >= RCM_PAR_POINTS_THRESHOLD
+        || n_pts * ngrd >= PAR_WORK_THRESHOLD
+        || (!use_fast_path && n_pts * plane >= PAR_WORK_THRESHOLD);
 
-    let mut fo = if ngrd == 1 {
-        let mut buf = vec![xmsg; n_pts];
+    if ngrd == 1 {
         if use_par {
-            buf.par_chunks_mut(nxo).enumerate().for_each(|(ny, row)| {
+            fo.par_chunks_mut(nxo).enumerate().for_each(|(ny, row)| {
                 for (nx, cell) in row.iter_mut().enumerate() {
                     solve_point(nx, ny, std::slice::from_mut(cell));
                 }
             });
         } else {
-            for (ny, row) in buf.chunks_mut(nxo).enumerate() {
+            for (ny, row) in fo.chunks_mut(nxo).enumerate() {
                 for (nx, cell) in row.iter_mut().enumerate() {
                     solve_point(nx, ny, std::slice::from_mut(cell));
                 }
             }
         }
-        buf
+    } else if ngrd <= 32 {
+        let fo_ptr = DisjointMutPtr(fo.as_mut_ptr());
+        let run_pt = |pt: usize| {
+            let ny = pt / nxo;
+            let nx = pt % nxo;
+            let mut local = [0.0_f64; 32];
+            let local_ng = &mut local[..ngrd];
+            solve_point(nx, ny, local_ng);
+            for (ng, &val) in local_ng.iter().enumerate() {
+                // SAFETY: Each `pt` writes only to `ng * n_pts + pt`, disjoint across threads.
+                unsafe {
+                    fo_ptr.write_at(ng * n_pts + pt, val);
+                }
+            }
+        };
+        if use_par {
+            (0..n_pts).into_par_iter().for_each(run_pt);
+        } else {
+            for pt in 0..n_pts {
+                run_pt(pt);
+            }
+        }
     } else {
         let mut tmp = vec![xmsg; n_pts * ngrd];
         if use_par {
@@ -788,18 +910,16 @@ pub fn drcm2rgrid(
                 solve_point(nx, ny, out_ng);
             }
         }
-        let mut buf = vec![xmsg; n_pts * ngrd];
         for ny in 0..nyo {
             for nx in 0..nxo {
                 let pt = ny * nxo + nx;
                 let src = &tmp[pt * ngrd..(pt + 1) * ngrd];
                 for ng in 0..ngrd {
-                    buf[ng * n_pts + ny * nxo + nx] = src[ng];
+                    fo[ng * n_pts + pt] = src[ng];
                 }
             }
         }
-        buf
-    };
+    }
 
     // Row cleanup pass (`fill_missing_rows`): each `fo[:, ny, ng]` row of length `nxo` is contiguous.
     if n_pts * ngrd >= PAR_WORK_THRESHOLD {
@@ -811,7 +931,34 @@ pub fn drcm2rgrid(
         }
     }
 
-    Ok((fo, 0))
+    Ok(0)
+}
+
+/// Interpolate a curvilinear source grid `(nxi, nyi, ngrd)` (Fortran order) to a
+/// rectilinear target grid `(nxo, nyo, ngrd)` (Fortran order).
+///
+/// Returns `(fo_f, ier)` matching `drcm2rgrid` in `rcm2rgrid.f90`.
+#[allow(clippy::too_many_arguments)]
+pub fn drcm2rgrid(
+    ngrd: usize,
+    nyi: usize,
+    nxi: usize,
+    yi: &[f64],
+    xi: &[f64],
+    fi: &[f64],
+    nyo: usize,
+    yo: &[f64],
+    nxo: usize,
+    xo: &[f64],
+    xmsg: f64,
+    ncrit: i32,
+    opt: i32,
+) -> Result<(Vec<f64>, i32), String> {
+    let mut fo = vec![xmsg; nxo * nyo * ngrd];
+    let ier = drcm2rgrid_into(
+        ngrd, nyi, nxi, yi, xi, fi, nyo, yo, nxo, xo, xmsg, ncrit, opt, &mut fo,
+    )?;
+    Ok((fo, ier))
 }
 
 #[inline]
@@ -916,10 +1063,11 @@ fn interpolate_regular_cell_point(
         }
 
         let weights = *idw_weights.get_or_insert_with(|| {
-            let d11 = dgcdist_core(yo, xo, yi[iy], xi[ix], 2);
-            let d21 = dgcdist_core(yo, xo, yi[iy], xi[ix + 1], 2);
-            let d12 = dgcdist_core(yo, xo, yi[iy + 1], xi[ix], 2);
-            let d22 = dgcdist_core(yo, xo, yi[iy + 1], xi[ix + 1], 2);
+            let (sin_yo, cos_yo) = (yo * RADIANS_PER_DEGREE).sin_cos();
+            let d11 = dgcdist_core_precomp(yo, xo, sin_yo, cos_yo, yi[iy], xi[ix], 2);
+            let d21 = dgcdist_core_precomp(yo, xo, sin_yo, cos_yo, yi[iy], xi[ix + 1], 2);
+            let d12 = dgcdist_core_precomp(yo, xo, sin_yo, cos_yo, yi[iy + 1], xi[ix], 2);
+            let d22 = dgcdist_core_precomp(yo, xo, sin_yo, cos_yo, yi[iy + 1], xi[ix + 1], 2);
             [
                 if d11 == 0.0 { f64::MAX } else { (1.0 / d11).powi(2) },
                 if d21 == 0.0 { f64::MAX } else { (1.0 / d21).powi(2) },
@@ -947,12 +1095,10 @@ fn interpolate_regular_cell_point(
     }
 }
 
-/// Interpolate a rectilinear source grid `(nxi, nyi, ngrd)` (Fortran order) to a
-/// curvilinear target grid `(nxo, nyo, ngrd)` (Fortran order).
-///
-/// Returns `(fo_f, ier)` matching `drgrid2rcm` in `rcm2rgrid.f90`.
+/// Interpolate a rectilinear source grid `(nxi, nyi, ngrd)` (Fortran order) directly
+/// into an existing `(nxo, nyo, ngrd)` Fortran-order buffer `fo`.
 #[allow(clippy::too_many_arguments)]
-pub fn drgrid2rcm(
+pub fn drgrid2rcm_into(
     ngrd: usize,
     nyi: usize,
     nxi: usize,
@@ -966,7 +1112,8 @@ pub fn drgrid2rcm(
     xmsg: f64,
     ncrit: i32,
     _opt: i32,
-) -> Result<(Vec<f64>, i32), String> {
+    fo: &mut [f64],
+) -> Result<i32, String> {
     if xi.len() != nxi || yi.len() != nyi {
         return Err("xi and yi lengths must match nxi and nyi".to_string());
     }
@@ -976,12 +1123,16 @@ pub fn drgrid2rcm(
     if xo.len() != nxo * nyo || yo.len() != nxo * nyo {
         return Err("xo and yo lengths must match nxo * nyo".to_string());
     }
+    if fo.len() != nxo * nyo * ngrd {
+        return Err("fo length must match nxo * nyo * ngrd".to_string());
+    }
 
     if nxi <= 1 || nyi <= 1 || nxo <= 1 || nyo <= 1 {
-        return Ok((vec![xmsg; nxo * nyo * ngrd], 1));
+        fo.fill(xmsg);
+        return Ok(1);
     }
     if ngrd == 0 {
-        return Ok((Vec::new(), 0));
+        return Ok(0);
     }
 
     let eps = 1.0e-3_f64;
@@ -1043,10 +1194,9 @@ pub fn drgrid2rcm(
     };
 
     let n_pts = nxo * nyo;
-    let use_par = n_pts * ngrd >= PAR_WORK_THRESHOLD;
+    let use_par = n_pts >= RCM_PAR_POINTS_THRESHOLD || n_pts * ngrd >= PAR_WORK_THRESHOLD;
 
     if ngrd == 1 {
-        let mut fo = vec![xmsg; n_pts];
         if use_par {
             fo.par_chunks_mut(1)
                 .enumerate()
@@ -1056,7 +1206,30 @@ pub fn drgrid2rcm(
                 solve_point(pt, slice);
             }
         }
-        return Ok((fo, 0));
+        return Ok(0);
+    }
+
+    if ngrd <= 32 {
+        let fo_ptr = DisjointMutPtr(fo.as_mut_ptr());
+        let run_pt = |pt: usize| {
+            let mut local = [0.0_f64; 32];
+            let local_ng = &mut local[..ngrd];
+            solve_point(pt, local_ng);
+            for (ng, &val) in local_ng.iter().enumerate() {
+                // SAFETY: Each `pt` writes only to `ng * n_pts + pt`, disjoint across threads.
+                unsafe {
+                    fo_ptr.write_at(ng * n_pts + pt, val);
+                }
+            }
+        };
+        if use_par {
+            (0..n_pts).into_par_iter().for_each(run_pt);
+        } else {
+            for pt in 0..n_pts {
+                run_pt(pt);
+            }
+        }
+        return Ok(0);
     }
 
     let mut tmp = vec![xmsg; n_pts * ngrd];
@@ -1070,14 +1243,40 @@ pub fn drgrid2rcm(
         }
     }
 
-    let mut fo = vec![xmsg; n_pts * ngrd];
     for pt in 0..n_pts {
         let src = &tmp[pt * ngrd..(pt + 1) * ngrd];
         for ng in 0..ngrd {
             fo[ng * n_pts + pt] = src[ng];
         }
     }
-    Ok((fo, 0))
+    Ok(0)
+}
+
+/// Interpolate a rectilinear source grid `(nxi, nyi, ngrd)` (Fortran order) to a
+/// curvilinear target grid `(nxo, nyo, ngrd)` (Fortran order).
+///
+/// Returns `(fo_f, ier)` matching `drgrid2rcm` in `rcm2rgrid.f90`.
+#[allow(clippy::too_many_arguments)]
+pub fn drgrid2rcm(
+    ngrd: usize,
+    nyi: usize,
+    nxi: usize,
+    yi: &[f64],
+    xi: &[f64],
+    fi: &[f64],
+    nyo: usize,
+    nxo: usize,
+    yo: &[f64],
+    xo: &[f64],
+    xmsg: f64,
+    ncrit: i32,
+    opt: i32,
+) -> Result<(Vec<f64>, i32), String> {
+    let mut fo = vec![xmsg; nxo * nyo * ngrd];
+    let ier = drgrid2rcm_into(
+        ngrd, nyi, nxi, yi, xi, fi, nyo, nxo, yo, xo, xmsg, ncrit, opt, &mut fo,
+    )?;
+    Ok((fo, ier))
 }
 
 #[cfg(test)]

@@ -3,22 +3,56 @@
 //! Preserves 100% numerical and sentinel-handling parity with legacy
 //! `grid2triple.f90` and `triple2grid.f90`.
 
+use std::mem::MaybeUninit;
+
 use rayon::prelude::*;
 use skyborn_core::PAR_WORK_THRESHOLD;
 
-/// Pack a 2D Fortran-order rectilinear grid `z_f` of shape `(mx, ny)` into a
-/// `(ldmax, 3)` Fortran-order triple buffer `(x, y, z)`, skipping entries
-/// equal to `zmsg`.
-///
-/// Returns `(d, ld)` where `d` has length `3 * mx * ny` in column-major order
-/// (`d[0..ldmax]` = `x`, `d[ldmax..2*ldmax]` = `y`, `d[2*ldmax..3*ldmax]` = `z`)
-/// and `ld` is the number of valid triples written.
-pub fn grid2triple(x: &[f64], y: &[f64], z_f: &[f64], zmsg: f64) -> Result<(Vec<f64>, usize), String> {
+/// Minimum grid cell count before `grid2triple` switches to two-pass parallel packing.
+pub const GRID2TRIPLE_PAR_THRESHOLD: usize = 524_288;
+
+/// Minimum point count before trig-heavy `triple2grid1` (`method != 0`) uses Rayon.
+pub const TRIPLE_TRIG_PAR_THRESHOLD: usize = 1_024;
+
+trait F64OutSlot: Send {
+    fn put(&mut self, val: f64);
+}
+
+impl F64OutSlot for f64 {
+    #[inline(always)]
+    fn put(&mut self, val: f64) {
+        *self = val;
+    }
+}
+
+impl F64OutSlot for MaybeUninit<f64> {
+    #[inline(always)]
+    fn put(&mut self, val: f64) {
+        self.write(val);
+    }
+}
+
+fn zero_tail<S: F64OutSlot>(slice: &mut [S]) {
+    for slot in slice {
+        slot.put(0.0);
+    }
+}
+
+fn grid2triple_into_impl<S: F64OutSlot>(
+    x: &[f64],
+    y: &[f64],
+    z_f: &[f64],
+    zmsg: f64,
+    d: &mut [S],
+) -> Result<usize, String> {
     let mx = x.len();
     let ny = y.len();
     let ldmax = mx
         .checked_mul(ny)
         .ok_or_else(|| "grid2triple grid dimensions overflow usize".to_string())?;
+    let total_out = ldmax
+        .checked_mul(3)
+        .ok_or_else(|| "grid2triple output dimensions overflow usize".to_string())?;
     if z_f.len() != ldmax {
         return Err(format!(
             "z must have {} elements (mx={mx}, ny={ny}), got {}",
@@ -26,13 +60,22 @@ pub fn grid2triple(x: &[f64], y: &[f64], z_f: &[f64], zmsg: f64) -> Result<(Vec<
             z_f.len()
         ));
     }
-
-    let mut d = vec![0.0_f64; ldmax * 3];
-    if ldmax == 0 {
-        return Ok((d, 0));
+    if d.len() != total_out {
+        return Err(format!(
+            "d must have {} elements, got {}",
+            total_out,
+            d.len()
+        ));
     }
 
-    if ldmax >= PAR_WORK_THRESHOLD && ny >= 2 {
+    if ldmax == 0 {
+        return Ok(0);
+    }
+
+    let (col_x, rest) = d.split_at_mut(ldmax);
+    let (col_y, col_z) = rest.split_at_mut(ldmax);
+
+    if ldmax >= GRID2TRIPLE_PAR_THRESHOLD && ny >= 2 {
         let rows_per_chunk = (4096 / mx.max(1)).max(1);
         let chunk_elems = rows_per_chunk * mx;
         let counts: Vec<usize> = z_f
@@ -41,17 +84,20 @@ pub fn grid2triple(x: &[f64], y: &[f64], z_f: &[f64], zmsg: f64) -> Result<(Vec<
             .collect();
         let ld: usize = counts.iter().sum();
         if ld == 0 {
-            return Ok((d, 0));
+            zero_tail(col_x);
+            zero_tail(col_y);
+            zero_tail(col_z);
+            return Ok(0);
         }
 
-        let (col_x, rest) = d.split_at_mut(ldmax);
-        let (col_y, col_z) = rest.split_at_mut(ldmax);
+        let (valid_x, tail_x) = col_x.split_at_mut(ld);
+        let (valid_y, tail_y) = col_y.split_at_mut(ld);
+        let (valid_z, tail_z) = col_z.split_at_mut(ld);
 
-        let mut rem_x = &mut col_x[..ld];
-        let mut rem_y = &mut col_y[..ld];
-        let mut rem_z = &mut col_z[..ld];
-        let mut out_slices: Vec<(&mut [f64], &mut [f64], &mut [f64])> =
-            Vec::with_capacity(counts.len());
+        let mut rem_x = valid_x;
+        let mut rem_y = valid_y;
+        let mut rem_z = valid_z;
+        let mut out_slices: Vec<(&mut [S], &mut [S], &mut [S])> = Vec::with_capacity(counts.len());
         for &c in &counts {
             let (hx, tx) = rem_x.split_at_mut(c);
             let (hy, ty) = rem_y.split_at_mut(c);
@@ -72,33 +118,73 @@ pub fn grid2triple(x: &[f64], y: &[f64], z_f: &[f64], zmsg: f64) -> Result<(Vec<
                     let y_n = y[row_start + local_n];
                     for (m, &zv) in z_row.iter().enumerate() {
                         if zv != zmsg {
-                            ox[pos] = x[m];
-                            oy[pos] = y_n;
-                            oz[pos] = zv;
+                            ox[pos].put(x[m]);
+                            oy[pos].put(y_n);
+                            oz[pos].put(zv);
                             pos += 1;
                         }
                     }
                 }
             });
 
-        return Ok((d, ld));
+        zero_tail(tail_x);
+        zero_tail(tail_y);
+        zero_tail(tail_z);
+        return Ok(ld);
     }
 
-    let (col_x, rest) = d.split_at_mut(ldmax);
-    let (col_y, col_z) = rest.split_at_mut(ldmax);
     let mut ld = 0usize;
     for (n, &y_n) in y.iter().enumerate() {
         let row = &z_f[n * mx..(n + 1) * mx];
-        for (m, &zv) in row.iter().enumerate() {
-            if zv != zmsg {
-                col_x[ld] = x[m];
-                col_y[ld] = y_n;
-                col_z[ld] = zv;
-                ld += 1;
+        for (&x_m, &zv) in x.iter().zip(row.iter()) {
+            // SAFETY: `ld` starts at 0 and increments at most once per cell across `mx * ny == ldmax`
+            // iterations, so `ld < ldmax` always holds. Unconditional store + conditional increment
+            // avoids mispredicted branches; skipped slots are overwritten or zeroed by `zero_tail`.
+            unsafe {
+                col_x.get_unchecked_mut(ld).put(x_m);
+                col_y.get_unchecked_mut(ld).put(y_n);
+                col_z.get_unchecked_mut(ld).put(zv);
             }
+            ld += usize::from(zv != zmsg);
         }
     }
+    zero_tail(&mut col_x[ld..]);
+    zero_tail(&mut col_y[ld..]);
+    zero_tail(&mut col_z[ld..]);
+    Ok(ld)
+}
+
+/// Pack a 2D Fortran-order rectilinear grid `z_f` of shape `(mx, ny)` into a
+/// `(ldmax, 3)` Fortran-order triple buffer `(x, y, z)`, skipping entries
+/// equal to `zmsg`.
+///
+/// Returns `(d, ld)` where `d` has length `3 * mx * ny` in column-major order
+/// (`d[0..ldmax]` = `x`, `d[ldmax..2*ldmax]` = `y`, `d[2*ldmax..3*ldmax]` = `z`)
+/// and `ld` is the number of valid triples written.
+pub fn grid2triple(x: &[f64], y: &[f64], z_f: &[f64], zmsg: f64) -> Result<(Vec<f64>, usize), String> {
+    let ldmax = x
+        .len()
+        .checked_mul(y.len())
+        .ok_or_else(|| "grid2triple grid dimensions overflow usize".to_string())?;
+    let total_out = ldmax
+        .checked_mul(3)
+        .ok_or_else(|| "grid2triple output dimensions overflow usize".to_string())?;
+    let mut d = vec![0.0_f64; total_out];
+    let ld = grid2triple_into_impl(x, y, z_f, zmsg, &mut d)?;
     Ok((d, ld))
+}
+
+/// Pack a 2D Fortran-order rectilinear grid directly into uninitialized `(ldmax, 3)` storage.
+///
+/// When `Ok(ld)` is returned, every element of `d` (including the `ld..ldmax` tail) is initialized.
+pub fn grid2triple_into_uninit(
+    x: &[f64],
+    y: &[f64],
+    z_f: &[f64],
+    zmsg: f64,
+    d: &mut [MaybeUninit<f64>],
+) -> Result<usize, String> {
+    grid2triple_into_impl(x, y, z_f, zmsg, d)
 }
 
 #[inline]
@@ -136,7 +222,7 @@ fn trunc_offset_to_usize(val: f64, offset: isize, limit: usize) -> Option<usize>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn trip2grd2_core(
+fn trip2grd2_core_into(
     x: &[f64],
     y: &[f64],
     z: &[f64],
@@ -147,7 +233,8 @@ fn trip2grd2_core(
     nflag: bool,
     method: i32,
     ddcrit: f64,
-) -> (Vec<f64>, i32) {
+    gout: &mut [f64],
+) -> i32 {
     let kpts = x.len();
     let mx = gxout.len();
     let ny = gyout.len();
@@ -168,7 +255,7 @@ fn trip2grd2_core(
     };
 
     let mut dout = vec![1.0e20_f64; mx * ny];
-    let mut gout = vec![zmsg; mx * ny];
+    gout.fill(zmsg);
 
     let find_exact = |k: usize| -> Option<usize> {
         let xk = x[k];
@@ -199,26 +286,41 @@ fn trip2grd2_core(
         }
     };
 
-    let exact_hits: Vec<Option<usize>> = if kpts >= PAR_WORK_THRESHOLD {
-        (0..kpts).into_par_iter().map(find_exact).collect()
-    } else {
-        (0..kpts).map(find_exact).collect()
-    };
-
     let mut ksum = 0usize;
-    for (k, hit) in exact_hits.into_iter().enumerate() {
-        if let Some(cell) = hit {
-            gout[cell] = z[k];
-            dout[cell] = 0.0;
-            ksum += 1;
+    if !(mflag && nflag) && kpts >= PAR_WORK_THRESHOLD {
+        let exact_hits: Vec<Option<usize>> = (0..kpts).into_par_iter().map(find_exact).collect();
+        for (k, hit) in exact_hits.into_iter().enumerate() {
+            if let Some(cell) = hit {
+                gout[cell] = z[k];
+                dout[cell] = 0.0;
+                ksum += 1;
+            }
+        }
+    } else {
+        for k in 0..kpts {
+            if let Some(cell) = find_exact(k) {
+                gout[cell] = z[k];
+                dout[cell] = 0.0;
+                ksum += 1;
+            }
         }
     }
     if ksum == kpts {
-        return (gout, -1);
+        return -1;
     }
 
     let re = 6371.2200_f64;
     let rad = 4.0_f64 * 1.0_f64.atan() / 180.0_f64;
+    let sin_gx: Vec<f64> = if method != 0 {
+        gxout.iter().map(|&v| (v * rad).sin()).collect()
+    } else {
+        Vec::new()
+    };
+    let cos_gy: Vec<f64> = if method != 0 {
+        gyout.iter().map(|&v| (v * rad).cos()).collect()
+    } else {
+        Vec::new()
+    };
 
     let eval_candidate = |k: usize| -> Option<(usize, f64)> {
         let xk = x[k];
@@ -280,10 +382,11 @@ fn trip2grd2_core(
             (slpx * slpx + slpy * slpy).sqrt()
         } else {
             let ylat = yk * rad;
+            let (sin_ylat, cos_ylat) = ylat.sin_cos();
             // Preserve the historical `gxout[mm]` term in the first sine for bit-level parity
             // with `triple2grid.f90`.
-            let atmp = (ylat.sin() * (gxout[mm] * rad).sin()
-                + ylat.cos() * (gyout[nn] * rad).cos() * ((xk - gxout[mm]) * rad).cos())
+            let atmp = (sin_ylat * sin_gx[mm]
+                + cos_ylat * cos_gy[nn] * ((xk - gxout[mm]) * rad).cos())
             .clamp(-1.0, 1.0);
             atmp.acos() * re
         };
@@ -291,9 +394,12 @@ fn trip2grd2_core(
         Some((mm + nn * mx, dd))
     };
 
-    if kpts >= PAR_WORK_THRESHOLD {
-        let candidates: Vec<Option<(usize, f64)>> =
-            (0..kpts).into_par_iter().map(eval_candidate).collect();
+    if (method != 0 && kpts >= TRIPLE_TRIG_PAR_THRESHOLD) || kpts >= PAR_WORK_THRESHOLD {
+        let candidates: Vec<Option<(usize, f64)>> = (0..kpts)
+            .into_par_iter()
+            .with_min_len(256)
+            .map(eval_candidate)
+            .collect();
         for (k, cand) in candidates.into_iter().enumerate() {
             if let Some((cell, dd)) = cand {
                 if dd < dout[cell] && dd < ddcrit {
@@ -313,11 +419,11 @@ fn trip2grd2_core(
         }
     }
 
-    (gout, 0)
+    0
 }
 
 #[allow(clippy::too_many_arguments)]
-fn trip2grd3_core(
+fn trip2grd3_core_into(
     x: &[f64],
     y: &[f64],
     z: &[f64],
@@ -328,7 +434,8 @@ fn trip2grd3_core(
     nflag: bool,
     method: i32,
     ddcrit: f64,
-) -> (Vec<f64>, i32) {
+    gout: &mut [f64],
+) -> i32 {
     let kpts = x.len();
     let mx = gxout.len();
     let ny = gyout.len();
@@ -349,7 +456,7 @@ fn trip2grd3_core(
     };
 
     let mut dout = vec![1.0e20_f64; mx * ny];
-    let mut gout = vec![zmsg; mx * ny];
+    gout.fill(zmsg);
 
     let mut ksum = 0usize;
     for k in 0..kpts {
@@ -386,27 +493,20 @@ fn trip2grd3_core(
         }
     }
     if ksum == kpts {
-        return (gout, -11);
+        return -11;
     }
 
     let re = 6371.2200_f64;
     let rad = 4.0_f64 * 1.0_f64.atan() / 180.0_f64;
-    let y_sin: Vec<f64> = if method != 0 {
-        y.iter().map(|&v| (v * rad).sin()).collect()
+    let (y_sin, y_cos): (Vec<f64>, Vec<f64>) = if method != 0 {
+        y.iter().map(|&v| (v * rad).sin_cos()).unzip()
     } else {
-        Vec::new()
-    };
-    let y_cos: Vec<f64> = if method != 0 {
-        y.iter().map(|&v| (v * rad).cos()).collect()
-    } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     let solve_row = |(n, (gout_row, dout_row)): (usize, (&mut [f64], &mut [f64]))| {
         let gy_n = gyout[n];
-        let rlat = gy_n * rad;
-        let sin_r = rlat.sin();
-        let cos_r = rlat.cos();
+        let (sin_r, cos_r) = (gy_n * rad).sin_cos();
         for m in 0..mx {
             if dout_row[m] != 0.0 {
                 let gx_m = gxout[m];
@@ -434,7 +534,9 @@ fn trip2grd3_core(
         }
     };
 
-    if mx * ny * kpts >= PAR_WORK_THRESHOLD {
+    if (method != 0 && mx * ny * kpts >= TRIPLE_TRIG_PAR_THRESHOLD)
+        || mx * ny * kpts >= PAR_WORK_THRESHOLD
+    {
         gout.par_chunks_mut(mx)
             .zip(dout.par_chunks_mut(mx))
             .enumerate()
@@ -449,16 +551,13 @@ fn trip2grd3_core(
         }
     }
 
-    (gout, 0)
+    0
 }
 
-/// Map unstructured `(xi, yi, zi)` observations onto a rectilinear target grid
-/// `(gx, gy)` using nearest-point assignment.
-///
-/// Returns `(grid_f, ier)` where `grid_f` has Fortran-order shape `(gx.len(), gy.len())`
-/// and `ier` matches the legacy status codes (`0`, `-1`, or `-11`).
+/// Map unstructured `(xi, yi, zi)` observations directly into an existing Fortran-order
+/// output grid slice `out_grid` of length `gx.len() * gy.len()`.
 #[allow(clippy::too_many_arguments)]
-pub fn triple2grid1(
+pub fn triple2grid1_into(
     xi: &[f64],
     yi: &[f64],
     zi: &[f64],
@@ -469,7 +568,8 @@ pub fn triple2grid1(
     loop_mode: i32,
     method: i32,
     distmx: f64,
-) -> Result<(Vec<f64>, i32), String> {
+    out_grid: &mut [f64],
+) -> Result<i32, String> {
     let kz = xi.len();
     if yi.len() != kz || zi.len() != kz {
         return Err("xi, yi, and zi must have the same length".to_string());
@@ -479,27 +579,54 @@ pub fn triple2grid1(
     if mx == 0 || ny == 0 {
         return Err("gx and gy must be non-empty".to_string());
     }
+    if out_grid.len() != mx * ny {
+        return Err(format!(
+            "out_grid must have {} elements (mx={mx}, ny={ny}), got {}",
+            mx * ny,
+            out_grid.len()
+        ));
+    }
 
     let ddeps = 1.0e-3_f64;
     let ddcrit = if distmx <= 0.0 { 1.0e20 } else { distmx };
 
-    let mut x = Vec::with_capacity(kz);
-    let mut y = Vec::with_capacity(kz);
-    let mut z = Vec::with_capacity(kz);
+    let gx_lo = gx[0];
+    let gx_hi = gx[mx - 1];
+    let gy_lo = gy[0];
+    let gy_hi = gy[ny - 1];
+
     let mut kout = 0usize;
+    let mut any_missing = false;
     for k in 0..kz {
-        if zi[k] != zmsg {
-            x.push(xi[k]);
-            y.push(yi[k]);
-            z.push(zi[k]);
-            if xi[k] < gx[0] || xi[k] > gx[mx - 1] || yi[k] < gy[0] || yi[k] > gy[ny - 1] {
-                kout += 1;
-            }
+        if zi[k] == zmsg {
+            any_missing = true;
+        } else if xi[k] < gx_lo || xi[k] > gx_hi || yi[k] < gy_lo || yi[k] > gy_hi {
+            kout += 1;
         }
     }
 
+    let mut x_buf = Vec::new();
+    let mut y_buf = Vec::new();
+    let mut z_buf = Vec::new();
+    let (x, y, z): (&[f64], &[f64], &[f64]) = if !any_missing {
+        (xi, yi, zi)
+    } else {
+        x_buf.reserve(kz);
+        y_buf.reserve(kz);
+        z_buf.reserve(kz);
+        for k in 0..kz {
+            if zi[k] != zmsg {
+                x_buf.push(xi[k]);
+                y_buf.push(yi[k]);
+                z_buf.push(zi[k]);
+            }
+        }
+        (x_buf.as_slice(), y_buf.as_slice(), z_buf.as_slice())
+    };
+
     if x.is_empty() {
-        return Ok((vec![zmsg; mx * ny], 0));
+        out_grid.fill(zmsg);
+        return Ok(0);
     }
     if mx < 2 || ny < 2 {
         return Err("gx and gy must have at least 2 elements".to_string());
@@ -526,12 +653,16 @@ pub fn triple2grid1(
     }
 
     if kout == 0 {
-        let res = if loop_mode == 0 {
-            trip2grd2_core(&x, &y, &z, zmsg, gx, gy, mflag, nflag, method, ddcrit)
+        let ier = if loop_mode == 0 {
+            trip2grd2_core_into(
+                x, y, z, zmsg, gx, gy, mflag, nflag, method, ddcrit, out_grid,
+            )
         } else {
-            trip2grd3_core(&x, &y, &z, zmsg, gx, gy, mflag, nflag, method, ddcrit)
+            trip2grd3_core_into(
+                x, y, z, zmsg, gx, gy, mflag, nflag, method, ddcrit, out_grid,
+            )
         };
-        return Ok(res);
+        return Ok(ier);
     }
 
     let mx2 = mx + 2;
@@ -546,22 +677,67 @@ pub fn triple2grid1(
     gbigy.extend_from_slice(gy);
     gbigy.push(gy[ny - 1] + domain * (gy[ny - 1] - gy[ny - 2]));
 
-    let (gbigxy, ier) = if loop_mode == 0 {
-        trip2grd2_core(
-            &x, &y, &z, zmsg, &gbigx, &gbigy, mflag, nflag, method, ddcrit,
+    let mut gbigxy = vec![zmsg; mx2 * ny2];
+    let ier = if loop_mode == 0 {
+        trip2grd2_core_into(
+            x,
+            y,
+            z,
+            zmsg,
+            &gbigx,
+            &gbigy,
+            mflag,
+            nflag,
+            method,
+            ddcrit,
+            &mut gbigxy,
         )
     } else {
-        trip2grd3_core(
-            &x, &y, &z, zmsg, &gbigx, &gbigy, mflag, nflag, method, ddcrit,
+        trip2grd3_core_into(
+            x,
+            y,
+            z,
+            zmsg,
+            &gbigx,
+            &gbigy,
+            mflag,
+            nflag,
+            method,
+            ddcrit,
+            &mut gbigxy,
         )
     };
 
-    let mut grid = vec![zmsg; mx * ny];
     for n in 0..ny {
         let src_off = (n + 1) * mx2 + 1;
         let dst_off = n * mx;
-        grid[dst_off..dst_off + mx].copy_from_slice(&gbigxy[src_off..src_off + mx]);
+        out_grid[dst_off..dst_off + mx].copy_from_slice(&gbigxy[src_off..src_off + mx]);
     }
+    Ok(ier)
+}
+
+/// Map unstructured `(xi, yi, zi)` observations onto a rectilinear target grid
+/// `(gx, gy)` using nearest-point assignment.
+///
+/// Returns `(grid_f, ier)` where `grid_f` has Fortran-order shape `(gx.len(), gy.len())`
+/// and `ier` matches the legacy status codes (`0`, `-1`, or `-11`).
+#[allow(clippy::too_many_arguments)]
+pub fn triple2grid1(
+    xi: &[f64],
+    yi: &[f64],
+    zi: &[f64],
+    zmsg: f64,
+    gx: &[f64],
+    gy: &[f64],
+    domain: f64,
+    loop_mode: i32,
+    method: i32,
+    distmx: f64,
+) -> Result<(Vec<f64>, i32), String> {
+    let mut grid = vec![zmsg; gx.len() * gy.len()];
+    let ier = triple2grid1_into(
+        xi, yi, zi, zmsg, gx, gy, domain, loop_mode, method, distmx, &mut grid,
+    )?;
     Ok((grid, ier))
 }
 

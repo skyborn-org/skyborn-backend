@@ -6,6 +6,8 @@
 //!   universal `f32`/`f64`, arbitrary `lev_axis`, `rayon`-parallel kernels with internal `f64` math
 //!   and `NaN` / custom `spvl` missing-value handling.
 
+use std::mem::MaybeUninit;
+
 use rayon::prelude::*;
 use skyborn_core::{BackendFloat, PAR_WORK_THRESHOLD};
 
@@ -199,27 +201,18 @@ fn eval_point_desc(
         return missing_out;
     }
 
-    if let Some(exact_idx) = locate_exact_match_desc(p_target, p_valid) {
-        return x_valid[exact_idx];
-    }
-
+    let p_top = p_valid[0];
+    let p_bot = p_valid[nvalid - 1];
     let loglin = linlog.abs();
 
-    if p_target > p_valid[0] {
+    if p_target > p_top {
         if linlog < 0 {
-            return interpolate_value(
-                x_valid[0],
-                x_valid[1],
-                p_target,
-                p_valid[0],
-                p_valid[1],
-                loglin,
-            );
+            return interpolate_value(x_valid[0], x_valid[1], p_target, p_top, p_valid[1], loglin);
         }
         return missing_out;
     }
 
-    if p_target < p_valid[nvalid - 1] {
+    if p_target < p_bot {
         if linlog < 0 {
             if loglin == 1 {
                 return interpolate_value(
@@ -227,7 +220,7 @@ fn eval_point_desc(
                     x_valid[nvalid - 1],
                     p_target,
                     p_valid[nvalid - 2],
-                    p_valid[nvalid - 1],
+                    p_bot,
                     loglin,
                 );
             }
@@ -236,24 +229,181 @@ fn eval_point_desc(
                 x_valid[nvalid - 1],
                 p_target,
                 p_valid[nvalid - 2],
-                p_valid[nvalid - 1],
+                p_bot,
             );
         }
         return missing_out;
     }
 
-    if let Some(idx) = locate_interval_desc(p_target, p_valid) {
-        return interpolate_value(
-            x_valid[idx],
-            x_valid[idx + 1],
-            p_target,
-            p_valid[idx],
-            p_valid[idx + 1],
-            loglin,
-        );
+    if p_target == p_top {
+        return x_valid[0];
+    }
+    if p_target == p_bot {
+        return x_valid[nvalid - 1];
+    }
+
+    let mut low = 0_isize;
+    let mut high = (nvalid as isize) - 2;
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        let idx = mid as usize;
+        let p_hi = p_valid[idx];
+        let p_lo = p_valid[idx + 1];
+        if p_target == p_hi {
+            return x_valid[idx];
+        }
+        if p_target == p_lo {
+            return x_valid[idx + 1];
+        }
+        if p_target < p_hi && p_target > p_lo {
+            return interpolate_value(x_valid[idx], x_valid[idx + 1], p_target, p_hi, p_lo, loglin);
+        }
+        if p_target > p_hi {
+            high = mid - 1;
+        } else {
+            low = mid + 1;
+        }
     }
 
     missing_out
+}
+
+trait F64OutSlot: Send {
+    fn put(&mut self, val: f64);
+}
+
+impl F64OutSlot for f64 {
+    #[inline(always)]
+    fn put(&mut self, val: f64) {
+        *self = val;
+    }
+}
+
+impl F64OutSlot for MaybeUninit<f64> {
+    #[inline(always)]
+    fn put(&mut self, val: f64) {
+        self.write(val);
+    }
+}
+
+const STACK_NLEV_CAP: usize = 256;
+
+fn dinterp_pressure_1d_impl<S: F64OutSlot>(
+    ppin: &[f64],
+    xxin: &[f64],
+    ppout: &[f64],
+    xxout: &mut [S],
+    linlog: i32,
+    xmsg: f64,
+) -> Result<i32, String> {
+    if ppin.len() != xxin.len() {
+        return Err("ppin and xxin must have the same length".to_string());
+    }
+    if xxout.len() != ppout.len() {
+        return Err("xxout and ppout must have the same length".to_string());
+    }
+    let npin = ppin.len();
+    let npout = ppout.len();
+    if npin < 2 || npout < 1 {
+        for slot in xxout.iter_mut() {
+            slot.put(xmsg);
+        }
+        return Ok(1);
+    }
+
+    let reverse_input = ppin[0] < ppin[1];
+    let reverse_output = npout > 1 && ppout[0] < ppout[1];
+
+    let (p_valid_ref, x_valid_ref): (&[f64], &[f64]);
+    let mut p_stack = [0.0_f64; STACK_NLEV_CAP];
+    let mut x_stack = [0.0_f64; STACK_NLEV_CAP];
+    let mut p_heap = Vec::new();
+    let mut x_heap = Vec::new();
+    let mut nvalid = 0usize;
+
+    if npin <= STACK_NLEV_CAP {
+        if reverse_input {
+            for i in (0..npin).rev() {
+                let p = ppin[i];
+                let x = xxin[i];
+                if p != xmsg && x != xmsg {
+                    p_stack[nvalid] = p;
+                    x_stack[nvalid] = x;
+                    nvalid += 1;
+                }
+            }
+        } else {
+            for i in 0..npin {
+                let p = ppin[i];
+                let x = xxin[i];
+                if p != xmsg && x != xmsg {
+                    p_stack[nvalid] = p;
+                    x_stack[nvalid] = x;
+                    nvalid += 1;
+                }
+            }
+        }
+        p_valid_ref = &p_stack[..nvalid];
+        x_valid_ref = &x_stack[..nvalid];
+    } else {
+        p_heap.reserve(npin);
+        x_heap.reserve(npin);
+        if reverse_input {
+            for i in (0..npin).rev() {
+                let p = ppin[i];
+                let x = xxin[i];
+                if p != xmsg && x != xmsg {
+                    p_heap.push(p);
+                    x_heap.push(x);
+                }
+            }
+        } else {
+            for i in 0..npin {
+                let p = ppin[i];
+                let x = xxin[i];
+                if p != xmsg && x != xmsg {
+                    p_heap.push(p);
+                    x_heap.push(x);
+                }
+            }
+        }
+        p_valid_ref = p_heap.as_slice();
+        x_valid_ref = x_heap.as_slice();
+        nvalid = p_valid_ref.len();
+    }
+
+    if nvalid < 2 {
+        for slot in xxout.iter_mut() {
+            slot.put(xmsg);
+        }
+        return Ok(1000);
+    }
+
+    let eval_at_dst = |dst_idx: usize| -> f64 {
+        let p_target = ppout[dst_idx];
+        if p_target == xmsg {
+            xmsg
+        } else {
+            eval_point_desc(p_target, p_valid_ref, x_valid_ref, linlog, xmsg)
+        }
+    };
+
+    if npout >= PAR_WORK_THRESHOLD {
+        xxout.par_iter_mut().enumerate().for_each(|(dst_idx, slot)| {
+            slot.put(eval_at_dst(dst_idx));
+        });
+    } else if reverse_output {
+        for idx_desc in 0..npout {
+            let dst_idx = npout - 1 - idx_desc;
+            xxout[dst_idx].put(eval_at_dst(dst_idx));
+        }
+    } else {
+        for (dst_idx, slot) in xxout.iter_mut().enumerate() {
+            slot.put(eval_at_dst(dst_idx));
+        }
+    }
+
+    Ok(0)
 }
 
 /// Legacy 1D pressure-coordinate interpolation kernel matching `int2p_kernels.f90`.
@@ -270,76 +420,23 @@ pub fn dinterp_pressure_1d(
     if ppin.len() != xxin.len() {
         return Err("ppin and xxin must have the same length".to_string());
     }
-    let npin = ppin.len();
-    let npout = ppout.len();
-    let mut xxout = vec![xmsg; npout];
-    if npin < 2 || npout < 1 {
-        return Ok((xxout, 1));
-    }
+    let mut xxout = vec![xmsg; ppout.len()];
+    let ier = dinterp_pressure_1d_impl(ppin, xxin, ppout, &mut xxout, linlog, xmsg)?;
+    Ok((xxout, ier))
+}
 
-    let reverse_input = ppin[0] < ppin[1];
-    let reverse_output = npout > 1 && ppout[0] < ppout[1];
-
-    let mut p_valid = Vec::with_capacity(npin);
-    let mut x_valid = Vec::with_capacity(npin);
-    if reverse_input {
-        for i in (0..npin).rev() {
-            let p = ppin[i];
-            let x = xxin[i];
-            if p != xmsg && x != xmsg {
-                p_valid.push(p);
-                x_valid.push(x);
-            }
-        }
-    } else {
-        for i in 0..npin {
-            let p = ppin[i];
-            let x = xxin[i];
-            if p != xmsg && x != xmsg {
-                p_valid.push(p);
-                x_valid.push(x);
-            }
-        }
-    }
-
-    if p_valid.len() < 2 {
-        return Ok((xxout, 1000));
-    }
-
-    let eval_out = |idx_desc: usize| -> f64 {
-        let src_idx = if reverse_output {
-            npout - 1 - idx_desc
-        } else {
-            idx_desc
-        };
-        let p_target = ppout[src_idx];
-        if p_target == xmsg {
-            xmsg
-        } else {
-            eval_point_desc(p_target, &p_valid, &x_valid, linlog, xmsg)
-        }
-    };
-
-    if npout >= PAR_WORK_THRESHOLD {
-        let xout_desc: Vec<f64> = (0..npout).into_par_iter().map(eval_out).collect();
-        if reverse_output {
-            for (i, &val) in xout_desc.iter().rev().enumerate() {
-                xxout[i] = val;
-            }
-        } else {
-            xxout = xout_desc;
-        }
-    } else if reverse_output {
-        for idx_desc in 0..npout {
-            xxout[npout - 1 - idx_desc] = eval_out(idx_desc);
-        }
-    } else {
-        for idx_desc in 0..npout {
-            xxout[idx_desc] = eval_out(idx_desc);
-        }
-    }
-
-    Ok((xxout, 0))
+/// Legacy 1D pressure-coordinate interpolation writing directly into uninitialized memory.
+///
+/// When `Ok(ier)` is returned, all elements of `xxout` are initialized.
+pub fn dinterp_pressure_1d_uninit(
+    ppin: &[f64],
+    xxin: &[f64],
+    ppout: &[f64],
+    xxout: &mut [MaybeUninit<f64>],
+    linlog: i32,
+    xmsg: f64,
+) -> Result<i32, String> {
+    dinterp_pressure_1d_impl(ppin, xxin, ppout, xxout, linlog, xmsg)
 }
 
 /// Evaluates one pre-compacted profile in `scratch` (descending `p_valid`) onto `pout`.

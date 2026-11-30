@@ -3,13 +3,15 @@
 use std::borrow::Cow;
 
 use numpy::{
-    ndarray::{Array2, Array3, Ix2, Ix3, ShapeBuilder},
-    PyArray2, PyArray3, PyReadonlyArrayDyn, PyUntypedArrayMethods,
+    ndarray::{Ix2, Ix3},
+    PyArray2, PyArray3, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use skyborn_core::PAR_WORK_THRESHOLD;
 use skyborn_interp::rcm::{
-    drcm2points as rs_drcm2points, drcm2rgrid as rs_drcm2rgrid, drgrid2rcm as rs_drgrid2rcm,
+    drcm2points_into as rs_drcm2points_into, drcm2rgrid_into as rs_drcm2rgrid_into,
+    drgrid2rcm_into as rs_drgrid2rcm_into, RCM_PAR_POINTS_THRESHOLD,
 };
 
 use crate::maybe_detach;
@@ -33,7 +35,7 @@ fn to_contiguous_1d<'a>(arr: &'a PyReadonlyArrayDyn<'_, f64>) -> Cow<'a, [f64]> 
 
 fn to_fortran_2d<'a>(arr: &'a PyReadonlyArrayDyn<'_, f64>) -> Cow<'a, [f64]> {
     if arr.is_fortran_contiguous() {
-        if let Ok(sl) = arr.as_slice() {
+        if let Some(sl) = arr.as_array().reversed_axes().to_slice() {
             return Cow::Borrowed(sl);
         }
     }
@@ -59,7 +61,7 @@ fn to_fortran_fi<'a>(
 ) -> PyResult<Cow<'a, [f64]>> {
     let ndim = arr.ndim();
     if ndim <= 3 && arr.is_fortran_contiguous() {
-        if let Ok(sl) = arr.as_slice() {
+        if let Some(sl) = arr.as_array().reversed_axes().to_slice() {
             return Ok(Cow::Borrowed(sl));
         }
     }
@@ -178,16 +180,30 @@ fn drcm2points<'py>(
     let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl): (&[f64], &[f64], &[f64], &[f64], &[f64]) =
         (&yi, &xi, &fi_f, &yo, &xo);
 
-    let work = nxyo
-        .saturating_mul(nxi)
-        .saturating_mul(nyi.max(1))
-        .saturating_add(nxyo.saturating_mul(ngrd));
-    let (fo, ier) = maybe_detach(py, work, || {
-        rs_drcm2points(
-            ngrd, nyi, nxi, yi_sl, xi_sl, fi_sl, nxyo, yo_sl, xo_sl, xmsg, opt, 1, 1,
-        )
-    })
-    .map_err(PyValueError::new_err)?;
+    let out_arr = PyArray2::<f64>::zeros(py, [nxyo, ngrd], true);
+    let detach_work = if nxyo >= RCM_PAR_POINTS_THRESHOLD {
+        PAR_WORK_THRESHOLD
+    } else {
+        nxyo.saturating_mul(nxi)
+            .saturating_mul(nyi.max(1))
+            .saturating_add(nxyo.saturating_mul(ngrd))
+    };
+    let ier = {
+        let mut rw = out_arr.readwrite();
+        let mut view = rw.as_array_mut();
+        let fo_slice = view
+            .view_mut()
+            .reversed_axes()
+            .into_slice()
+            .expect("fresh F-order PyArray2 is contiguous");
+        maybe_detach(py, detach_work, || {
+            rs_drcm2points_into(
+                ngrd, nyi, nxi, yi_sl, xi_sl, fi_sl, nxyo, yo_sl, xo_sl, xmsg, opt, 1, 1,
+                fo_slice,
+            )
+        })
+        .map_err(PyValueError::new_err)?
+    };
 
     if ier != 0 {
         return Err(PyRuntimeError::new_err(format!(
@@ -195,9 +211,7 @@ fn drcm2points<'py>(
         )));
     }
 
-    let nd_arr = Array2::from_shape_vec((nxyo, ngrd).f(), fo)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(PyArray2::from_owned_array(py, nd_arr).unbind())
+    Ok(out_arr.unbind())
 }
 
 /// Interpolate curvilinear-grid data `(nxi, nyi, ...)` to a rectilinear grid
@@ -267,12 +281,29 @@ fn drcm2rgrid<'py>(
     let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl): (&[f64], &[f64], &[f64], &[f64], &[f64]) =
         (&yi, &xi, &fi_f, &yo, &xo);
 
-    let (fo, ier) = maybe_detach(py, nxo.saturating_mul(nyo).saturating_mul(ngrd), || {
-        rs_drcm2rgrid(
-            ngrd, nyi, nxi, yi_sl, xi_sl, fi_sl, nyo, yo_sl, nxo, xo_sl, xmsg, ncrit, opt,
-        )
-    })
-    .map_err(PyValueError::new_err)?;
+    let out_arr = PyArray3::<f64>::zeros(py, [nxo, nyo, ngrd], true);
+    let n_pts = nxo.saturating_mul(nyo);
+    let detach_work = if n_pts >= RCM_PAR_POINTS_THRESHOLD {
+        PAR_WORK_THRESHOLD
+    } else {
+        n_pts.saturating_mul(ngrd)
+    };
+    let ier = {
+        let mut rw = out_arr.readwrite();
+        let mut view = rw.as_array_mut();
+        let fo_slice = view
+            .view_mut()
+            .reversed_axes()
+            .into_slice()
+            .expect("fresh F-order PyArray3 is contiguous");
+        maybe_detach(py, detach_work, || {
+            rs_drcm2rgrid_into(
+                ngrd, nyi, nxi, yi_sl, xi_sl, fi_sl, nyo, yo_sl, nxo, xo_sl, xmsg, ncrit, opt,
+                fo_slice,
+            )
+        })
+        .map_err(PyValueError::new_err)?
+    };
 
     if ier != 0 {
         return Err(PyRuntimeError::new_err(format!(
@@ -280,9 +311,7 @@ fn drcm2rgrid<'py>(
         )));
     }
 
-    let nd_arr = Array3::from_shape_vec((nxo, nyo, ngrd).f(), fo)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(PyArray3::from_owned_array(py, nd_arr).unbind())
+    Ok(out_arr.unbind())
 }
 
 /// Interpolate rectilinear-grid data `(nxi, nyi, ...)` to a curvilinear grid
@@ -347,12 +376,29 @@ fn drgrid2rcm<'py>(
     let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl): (&[f64], &[f64], &[f64], &[f64], &[f64]) =
         (&yi, &xi, &fi_f, &yo, &xo);
 
-    let (fo, ier) = maybe_detach(py, nxo.saturating_mul(nyo).saturating_mul(ngrd), || {
-        rs_drgrid2rcm(
-            ngrd, nyi, nxi, yi_sl, xi_sl, fi_sl, nyo, nxo, yo_sl, xo_sl, xmsg, ncrit, opt,
-        )
-    })
-    .map_err(PyValueError::new_err)?;
+    let out_arr = PyArray3::<f64>::zeros(py, [nxo, nyo, ngrd], true);
+    let n_pts = nxo.saturating_mul(nyo);
+    let detach_work = if n_pts >= RCM_PAR_POINTS_THRESHOLD {
+        PAR_WORK_THRESHOLD
+    } else {
+        n_pts.saturating_mul(ngrd)
+    };
+    let ier = {
+        let mut rw = out_arr.readwrite();
+        let mut view = rw.as_array_mut();
+        let fo_slice = view
+            .view_mut()
+            .reversed_axes()
+            .into_slice()
+            .expect("fresh F-order PyArray3 is contiguous");
+        maybe_detach(py, detach_work, || {
+            rs_drgrid2rcm_into(
+                ngrd, nyi, nxi, yi_sl, xi_sl, fi_sl, nyo, nxo, yo_sl, xo_sl, xmsg, ncrit, opt,
+                fo_slice,
+            )
+        })
+        .map_err(PyValueError::new_err)?
+    };
 
     if ier != 0 {
         return Err(PyRuntimeError::new_err(format!(
@@ -360,9 +406,7 @@ fn drgrid2rcm<'py>(
         )));
     }
 
-    let nd_arr = Array3::from_shape_vec((nxo, nyo, ngrd).f(), fo)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(PyArray3::from_owned_array(py, nd_arr).unbind())
+    Ok(out_arr.unbind())
 }
 
 pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {

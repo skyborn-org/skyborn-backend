@@ -1,6 +1,8 @@
 //! PyO3 bindings for `skyborn-interp::vinth2p` (14 legacy `vinth2p_kernels` + modern zero-transpose ND APIs).
 
-use numpy::ndarray::{IxDyn, ShapeBuilder};
+use std::mem::MaybeUninit;
+
+use numpy::ndarray::IxDyn;
 use numpy::{
     PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn,
     PyReadwriteArray1, PyReadwriteArray2, PyReadwriteArrayDyn, PyUntypedArray,
@@ -11,12 +13,14 @@ use pyo3::prelude::*;
 use skyborn_interp::vinth2p::{
     delta_pressure_hybrid_nd as rs_delta_pressure_hybrid_nd,
     delta_pressure_hybrid_pa as rs_delta_pressure_hybrid_pa,
+    delta_pressure_hybrid_pa_uninit as rs_delta_pressure_hybrid_pa_uninit,
     geopotential_height_hybrid_corder_pa as rs_geopotential_height_hybrid_corder_pa,
     geopotential_height_hybrid_nd as rs_geopotential_height_hybrid_nd,
     hybrid_hydrostatic_nd as rs_hybrid_hydrostatic_nd,
     interp_hybrid_to_pressure_nd as rs_interp_hybrid_to_pressure_nd,
     interp_hybrid_to_pressure_reduce_nd as rs_interp_hybrid_to_pressure_reduce_nd,
     pressure_at_hybrid_levels_pa as rs_pressure_at_hybrid_levels_pa,
+    pressure_at_hybrid_levels_pa_uninit as rs_pressure_at_hybrid_levels_pa_uninit,
     sigma2hybrid_nodes as rs_sigma2hybrid_nodes,
     sigma2hybrid_nodes_corder as rs_sigma2hybrid_nodes_corder,
     vinth2p_ecmwf_nodes_corder_pa as rs_vinth2p_ecmwf_nodes_corder_pa,
@@ -94,7 +98,11 @@ impl<'py> F64MatF<'py> {
 
     fn as_slice(&self) -> &[f64] {
         match self {
-            Self::Borrowed { arr, .. } => arr.as_slice().expect("F-contiguous"),
+            Self::Borrowed { arr, .. } => arr
+                .as_array()
+                .reversed_axes()
+                .to_slice()
+                .expect("validated F-contiguous"),
             Self::Owned { buf, .. } => buf.as_slice(),
         }
     }
@@ -118,7 +126,7 @@ fn extract_f64_2d_f<'py>(
 ) -> PyResult<F64MatF<'py>> {
     if let Ok(arr) = obj.extract::<PyReadonlyArray2<'py, f64>>() {
         let shape = (arr.shape()[0], arr.shape()[1]);
-        if arr.is_fortran_contiguous() && arr.as_slice().is_ok() {
+        if arr.is_fortran_contiguous() && arr.as_array().reversed_axes().to_slice().is_some() {
             return Ok(F64MatF::Borrowed { arr, shape });
         }
         let view = arr.as_array();
@@ -198,15 +206,54 @@ where
     Ok(())
 }
 
-fn to_f_array2<'py>(
+/// Allocate a fresh F-order `PyArray2<f64>` without zero-fill and initialize every element via `f`.
+///
+/// # Safety
+/// `f` must initialize all `rows * cols` elements whenever it returns `Ok(())`.
+unsafe fn alloc_f_array2_uninit<'py, F>(
     py: Python<'py>,
     rows: usize,
     cols: usize,
-    data: Vec<f64>,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let nd = numpy::ndarray::Array2::from_shape_vec((rows, cols).f(), data)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(PyArray2::from_owned_array(py, nd).unbind())
+    f: F,
+) -> PyResult<Py<PyArray2<f64>>>
+where
+    F: FnOnce(&mut [MaybeUninit<f64>]) -> Result<(), String>,
+{
+    let len = rows
+        .checked_mul(cols)
+        .ok_or_else(|| PyValueError::new_err("array size overflow"))?;
+    let out_arr = PyArray2::<f64>::new(py, [rows, cols], true);
+    if len > 0 {
+        let raw = std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, len);
+        f(raw).map_err(PyValueError::new_err)?;
+    } else {
+        let mut empty: [MaybeUninit<f64>; 0] = [];
+        f(&mut empty).map_err(PyValueError::new_err)?;
+    }
+    Ok(out_arr.unbind())
+}
+
+fn alloc_f_array2_and_fill<'py, F>(
+    py: Python<'py>,
+    rows: usize,
+    cols: usize,
+    f: F,
+) -> PyResult<Py<PyArray2<f64>>>
+where
+    F: FnOnce(&mut [f64]) -> Result<(), String>,
+{
+    let out_arr = PyArray2::<f64>::zeros(py, [rows, cols], true);
+    {
+        let mut rw = out_arr.readwrite();
+        let mut view = rw.as_array_mut();
+        let slice = view
+            .view_mut()
+            .reversed_axes()
+            .into_slice()
+            .expect("fresh F-order PyArray2 is contiguous");
+        f(slice).map_err(PyValueError::new_err)?;
+    }
+    Ok(out_arr.unbind())
 }
 
 fn nonneg_dim(val: isize, name: &str) -> PyResult<usize> {
@@ -521,16 +568,14 @@ fn dvinth2p_nodes_pa<'py>(
         ));
     }
 
-    let mut out = vec![0.0_f64; nlevo * ncol];
-    maybe_detach(py, ncol * nlevo.max(nlevi), || {
-        rs_vinth2p_nodes_pa(
-            dati_s, &mut out, hbcofa_s, hbcofb_s, p0, plevo_s, intyp, psfc_s, spvl, kxtrp, nlevi,
-            ncol,
-        )
+    alloc_f_array2_and_fill(py, nlevo, ncol, |out| {
+        maybe_detach(py, ncol * nlevo.max(nlevi), || {
+            rs_vinth2p_nodes_pa(
+                dati_s, out, hbcofa_s, hbcofb_s, p0, plevo_s, intyp, psfc_s, spvl, kxtrp, nlevi,
+                ncol,
+            )
+        })
     })
-    .map_err(PyValueError::new_err)?;
-
-    to_f_array2(py, nlevo, ncol, out)
 }
 
 /// In-place hybrid-to-pressure interpolation (2D Fortran column-major).
@@ -644,16 +689,14 @@ fn dvinth2p_ecmwf_nodes_pa<'py>(
         ));
     }
 
-    let mut out = vec![0.0_f64; nlevo * ncol];
-    maybe_detach(py, ncol * nlevo.max(nlevi), || {
-        rs_vinth2p_ecmwf_nodes_pa(
-            dati_s, &mut out, hbcofa_s, hbcofb_s, p0, plevo_s, intyp, psfc_s, spvl, kxtrp,
-            varflg, tbot_s, phis_s, nlevi, ncol,
-        )
+    alloc_f_array2_and_fill(py, nlevo, ncol, |out| {
+        maybe_detach(py, ncol * nlevo.max(nlevi), || {
+            rs_vinth2p_ecmwf_nodes_pa(
+                dati_s, out, hbcofa_s, hbcofb_s, p0, plevo_s, intyp, psfc_s, spvl, kxtrp, varflg,
+                tbot_s, phis_s, nlevi, ncol,
+            )
+        })
     })
-    .map_err(PyValueError::new_err)?;
-
-    to_f_array2(py, nlevo, ncol, out)
 }
 
 /// In-place ECMWF hybrid-to-pressure interpolation (2D Fortran column-major).
@@ -777,15 +820,16 @@ fn ddelta_pressure_hybrid_pa<'py>(
         ));
     }
 
-    let mut dph = vec![0.0_f64; nlevo_u * ncol_u];
-    maybe_detach(py, nlevo_u * ncol_u, || {
-        rs_delta_pressure_hybrid_pa(
-            psfc_s, &mut dph, hbcofa_s, hbcofb_s, p0, ncol_u, nlev_u, nlevo_u,
-        )
-    })
-    .map_err(PyValueError::new_err)?;
-
-    to_f_array2(py, nlevo_u, ncol_u, dph)
+    // SAFETY: `rs_delta_pressure_hybrid_pa_uninit` initializes every element in `nlevo_u * ncol_u`.
+    unsafe {
+        alloc_f_array2_uninit(py, nlevo_u, ncol_u, |dph| {
+            maybe_detach(py, nlevo_u * ncol_u, || {
+                rs_delta_pressure_hybrid_pa_uninit(
+                    psfc_s, dph, hbcofa_s, hbcofb_s, p0, ncol_u, nlev_u, nlevo_u,
+                )
+            })
+        })
+    }
 }
 
 /// Write hybrid layer thicknesses `(nlevo, ncol)` into a provided Fortran column-major buffer.
@@ -883,21 +927,16 @@ fn dpressure_at_hybrid_levels_pa<'py>(
         ));
     }
 
-    let mut pressure = vec![0.0_f64; nlev_u * ncol_u];
-    maybe_detach(py, nlev_u * ncol_u, || {
-        rs_pressure_at_hybrid_levels_pa(
-            psfc_s,
-            &mut pressure,
-            hbcofa_s,
-            hbcofb_s,
-            p0,
-            ncol_u,
-            nlev_u,
-        )
-    })
-    .map_err(PyValueError::new_err)?;
-
-    to_f_array2(py, nlev_u, ncol_u, pressure)
+    // SAFETY: `rs_pressure_at_hybrid_levels_pa_uninit` initializes every element in `nlev_u * ncol_u`.
+    unsafe {
+        alloc_f_array2_uninit(py, nlev_u, ncol_u, |pressure| {
+            maybe_detach(py, nlev_u * ncol_u, || {
+                rs_pressure_at_hybrid_levels_pa_uninit(
+                    psfc_s, pressure, hbcofa_s, hbcofb_s, p0, ncol_u, nlev_u,
+                )
+            })
+        })
+    }
 }
 
 /// Write hybrid-level pressures `(nlev, ncol)` into a provided Fortran column-major buffer.
@@ -1052,15 +1091,13 @@ fn dsigma2hybrid_nodes<'py>(
         ));
     }
 
-    let mut out = vec![0.0_f64; nlevo_u * ncol_u];
-    maybe_detach(py, ncol_u * nlevo_u.max(nlevi_u), || {
-        rs_sigma2hybrid_nodes(
-            dati_s, &mut out, sigmai_s, sigmao_s, intyp, spvl, nlevi_u, ncol_u, nlevo_u,
-        )
+    alloc_f_array2_and_fill(py, nlevo_u, ncol_u, |out| {
+        maybe_detach(py, ncol_u * nlevo_u.max(nlevi_u), || {
+            rs_sigma2hybrid_nodes(
+                dati_s, out, sigmai_s, sigmao_s, intyp, spvl, nlevi_u, ncol_u, nlevo_u,
+            )
+        })
     })
-    .map_err(PyValueError::new_err)?;
-
-    to_f_array2(py, nlevo_u, ncol_u, out)
 }
 
 /// In-place sigma-to-hybrid interpolation (2D Fortran column-major).

@@ -1,47 +1,65 @@
 //! PyO3 bindings for `skyborn-interp::int2p` (legacy `dinterp_pressure_1d` parity + universal `interp_pressure_nd`).
 
+use std::mem::MaybeUninit;
+
 use numpy::ndarray::{ArrayViewD, ArrayViewMutD, IxDyn};
 use numpy::{
-    PyArray1, PyArrayMethods, PyReadonlyArrayDyn, PyReadwriteArrayDyn, PyUntypedArrayMethods,
+    PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn, PyReadwriteArrayDyn,
+    PyUntypedArray, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rayon::prelude::*;
 use skyborn_core::{BackendFloat, PAR_WORK_THRESHOLD};
 use skyborn_interp::int2p::{
-    dinterp_pressure_1d as rs_dinterp_pressure_1d, interp_pressure_corder,
+    dinterp_pressure_1d_uninit as rs_dinterp_pressure_1d_uninit, interp_pressure_corder,
     interp_pressure_corder_1d_pin, interp_profile_from_iter, Int2pScratch, MissingSpec,
 };
 
 use crate::maybe_detach;
 
+enum F64Seq<'py> {
+    Borrowed(PyReadonlyArray1<'py, f64>),
+    Owned(Vec<f64>),
+}
+
+impl<'py> F64Seq<'py> {
+    #[inline]
+    fn as_slice(&self) -> &[f64] {
+        match self {
+            Self::Borrowed(a) => a.as_slice().expect("validated contiguous"),
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
 fn extract_1d_f64<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     ndim_err: &str,
-) -> PyResult<Vec<f64>> {
-    if let Ok(arr64) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
-        if arr64.ndim() != 1 {
-            return Err(PyValueError::new_err(ndim_err.to_string()));
+) -> PyResult<F64Seq<'py>> {
+    if let Ok(arr64) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
+        if arr64.as_slice().is_ok() {
+            return Ok(F64Seq::Borrowed(arr64));
         }
-        if let Ok(sl) = arr64.as_slice() {
-            return Ok(sl.to_vec());
-        }
-        return Ok(arr64.as_array().iter().copied().collect());
+        return Ok(F64Seq::Owned(arr64.as_array().iter().copied().collect()));
     }
-    if let Ok(arr32) = obj.extract::<PyReadonlyArrayDyn<'py, f32>>() {
-        if arr32.ndim() != 1 {
+    if let Ok(arr32) = obj.extract::<PyReadonlyArray1<'py, f32>>() {
+        return Ok(F64Seq::Owned(
+            arr32.as_array().iter().map(|&v| v as f64).collect(),
+        ));
+    }
+    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
+        if untyped.ndim() != 1 {
             return Err(PyValueError::new_err(ndim_err.to_string()));
         }
-        return Ok(arr32.as_array().iter().map(|&v| v as f64).collect());
     }
     let np = py.import("numpy")?;
     let arr_obj = np.call_method1("asarray", (obj, np.getattr("float64")?))?;
-    let arr64 = arr_obj.extract::<PyReadonlyArrayDyn<'_, f64>>()?;
-    if arr64.ndim() != 1 {
-        return Err(PyValueError::new_err(ndim_err.to_string()));
-    }
-    Ok(arr64.as_array().iter().copied().collect())
+    let arr64 = arr_obj
+        .extract::<PyReadonlyArray1<'py, f64>>()
+        .map_err(|_| PyValueError::new_err(ndim_err.to_string()))?;
+    Ok(F64Seq::Owned(arr64.as_array().iter().copied().collect()))
 }
 
 fn extract_1d_targets<'py>(
@@ -546,9 +564,12 @@ fn dinterp_pressure_1d<'py>(
     xmsg: f64,
 ) -> PyResult<(Py<PyArray1<f64>>, i32)> {
     let ndim_err = "dinterp_pressure_1d expects three 1D arrays";
-    let p_in = extract_1d_f64(py, ppin, ndim_err)?;
-    let x_in = extract_1d_f64(py, xxin, ndim_err)?;
-    let p_out = extract_1d_f64(py, ppout, ndim_err)?;
+    let p_in_v = extract_1d_f64(py, ppin, ndim_err)?;
+    let x_in_v = extract_1d_f64(py, xxin, ndim_err)?;
+    let p_out_v = extract_1d_f64(py, ppout, ndim_err)?;
+    let p_in = p_in_v.as_slice();
+    let x_in = x_in_v.as_slice();
+    let p_out = p_out_v.as_slice();
 
     if p_in.len() != x_in.len() {
         return Err(PyValueError::new_err(
@@ -556,12 +577,23 @@ fn dinterp_pressure_1d<'py>(
         ));
     }
 
-    let (xxout, ier) = maybe_detach(py, p_in.len() + p_out.len(), || {
-        rs_dinterp_pressure_1d(&p_in, &x_in, &p_out, linlog, xmsg)
-    })
-    .map_err(PyValueError::new_err)?;
+    let npout = p_out.len();
+    // SAFETY: `rs_dinterp_pressure_1d_uninit` initializes every element in `0..npout`.
+    let out_arr = unsafe { PyArray1::<f64>::new(py, [npout], false) };
+    let ier = if npout > 0 {
+        let out_raw =
+            unsafe { std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, npout) };
+        maybe_detach(py, p_in.len() + npout, || {
+            rs_dinterp_pressure_1d_uninit(p_in, x_in, p_out, out_raw, linlog, xmsg)
+        })
+        .map_err(PyValueError::new_err)?
+    } else {
+        let mut empty: [MaybeUninit<f64>; 0] = [];
+        rs_dinterp_pressure_1d_uninit(p_in, x_in, p_out, &mut empty, linlog, xmsg)
+            .map_err(PyValueError::new_err)?
+    };
 
-    Ok((PyArray1::from_vec(py, xxout).unbind(), ier))
+    Ok((out_arr.unbind(), ier))
 }
 
 /// Universal `f32`/`f64`, arbitrary `lev_axis`, `rayon`-parallel N-D pressure interpolation.

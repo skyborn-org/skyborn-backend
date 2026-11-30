@@ -12,6 +12,8 @@
 //!    - [`interp_hybrid_to_pressure_nd`]
 //!    - [`interp_hybrid_to_pressure_reduce_nd`]
 
+use std::mem::MaybeUninit;
+
 use rayon::prelude::*;
 use skyborn_core::{BackendFloat, PAR_WORK_THRESHOLD};
 
@@ -324,6 +326,59 @@ impl<'a, T: BackendFloat> ColumnSink for StridedSink<'a, T> {
         let mut idx = self.base;
         for _ in 0..nlevo {
             self.slice[idx] = fill;
+            idx += self.stride;
+        }
+    }
+}
+
+/// Wrapper allowing parallel disjoint writes across `(outer, inner)` tiles.
+struct DisjointMutPtr<T>(*mut T);
+
+// SAFETY: Callers partition `(outer, inner)` column indices disjointly across tasks, and
+// `(outer, k, inner) -> outer * (nlev * ninner) + k * ninner + inner` is injective.
+unsafe impl<T: Send> Send for DisjointMutPtr<T> {}
+// SAFETY: Same disjoint-index invariant as `Send`.
+unsafe impl<T: Send> Sync for DisjointMutPtr<T> {}
+
+impl<T> Copy for DisjointMutPtr<T> {}
+impl<T> Clone for DisjointMutPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+struct DisjointStridedSink<T> {
+    ptr: DisjointMutPtr<T>,
+    base: usize,
+    stride: usize,
+}
+
+impl<T: BackendFloat> ColumnSink for DisjointStridedSink<T> {
+    #[inline(always)]
+    fn set_f64(&mut self, k: usize, val: f64) {
+        // SAFETY: `(base, k, stride)` belongs exclusively to the current task's `(outer, inner)` pair.
+        unsafe {
+            *self.ptr.0.add(self.base + k * self.stride) = T::from_f64(val);
+        }
+    }
+
+    #[inline(always)]
+    fn set_missing(&mut self, k: usize, missing_val: f64) {
+        // SAFETY: Same disjoint `(outer, inner)` ownership invariant.
+        unsafe {
+            *self.ptr.0.add(self.base + k * self.stride) = T::from_f64(missing_val);
+        }
+    }
+
+    #[inline(always)]
+    fn fill_missing(&mut self, nlevo: usize, missing_val: f64) {
+        let fill = T::from_f64(missing_val);
+        let mut idx = self.base;
+        for _ in 0..nlevo {
+            // SAFETY: Same disjoint `(outer, inner)` ownership invariant.
+            unsafe {
+                *self.ptr.0.add(idx) = fill;
+            }
             idx += self.stride;
         }
     }
@@ -819,11 +874,28 @@ pub fn vinth2p_ecmwf_nodes_pa(
     Ok(())
 }
 
-/// Compute hybrid pressure layer thickness `(nlevo, ncol)` in Fortran column-major order.
+trait F64OutSlot: Send {
+    fn put(&mut self, val: f64);
+}
+
+impl F64OutSlot for f64 {
+    #[inline(always)]
+    fn put(&mut self, val: f64) {
+        *self = val;
+    }
+}
+
+impl F64OutSlot for MaybeUninit<f64> {
+    #[inline(always)]
+    fn put(&mut self, val: f64) {
+        self.write(val);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn delta_pressure_hybrid_pa(
+fn delta_pressure_hybrid_pa_impl<S: F64OutSlot>(
     psfc: &[f64],
-    dph: &mut [f64],
+    dph: &mut [S],
     hbcofa: &[f64],
     hbcofb: &[f64],
     p0: f64,
@@ -847,29 +919,70 @@ pub fn delta_pressure_hybrid_pa(
 
     let p0_delta_a: Vec<f64> = (0..nlevo).map(|k| p0 * (hbcofa[k] - hbcofa[k + 1])).collect();
     let delta_b: Vec<f64> = (0..nlevo).map(|k| hbcofb[k] - hbcofb[k + 1]).collect();
+    let cols_per_block = (32_768 / nlevo.max(1)).clamp(16, 512);
+
+    let write_block = |(block_out, ps_chunk): (&mut [S], &[f64])| {
+        for (col_out, &ps) in block_out.chunks_exact_mut(nlevo).zip(ps_chunk.iter()) {
+            for ((dst, &da), &db) in col_out
+                .iter_mut()
+                .zip(p0_delta_a.iter())
+                .zip(delta_b.iter())
+            {
+                dst.put((da + db * ps).abs());
+            }
+        }
+    };
 
     if ncol >= 2 && ncol * nlevo >= PAR_WORK_THRESHOLD {
-        dph.par_chunks_mut(nlevo)
-            .zip(psfc.par_iter())
-            .for_each(|(col_out, &ps)| {
-                for k in 0..nlevo {
-                    col_out[k] = (p0_delta_a[k] + delta_b[k] * ps).abs();
-                }
-            });
+        dph.par_chunks_mut(cols_per_block * nlevo)
+            .zip(psfc.par_chunks(cols_per_block))
+            .for_each(write_block);
     } else {
-        for (col_out, &ps) in dph.chunks_mut(nlevo).zip(psfc.iter()) {
-            for k in 0..nlevo {
-                col_out[k] = (p0_delta_a[k] + delta_b[k] * ps).abs();
-            }
+        for pair in dph
+            .chunks_mut(cols_per_block * nlevo)
+            .zip(psfc.chunks(cols_per_block))
+        {
+            write_block(pair);
         }
     }
     Ok(())
 }
 
-/// Compute pressure at hybrid levels `(nlev, ncol)` in Fortran column-major order.
-pub fn pressure_at_hybrid_levels_pa(
+/// Compute hybrid pressure layer thickness `(nlevo, ncol)` in Fortran column-major order.
+#[allow(clippy::too_many_arguments)]
+pub fn delta_pressure_hybrid_pa(
     psfc: &[f64],
-    pressure: &mut [f64],
+    dph: &mut [f64],
+    hbcofa: &[f64],
+    hbcofb: &[f64],
+    p0: f64,
+    ncol: usize,
+    nlev: usize,
+    nlevo: usize,
+) -> Result<(), String> {
+    delta_pressure_hybrid_pa_impl(psfc, dph, hbcofa, hbcofb, p0, ncol, nlev, nlevo)
+}
+
+/// Compute hybrid pressure layer thickness `(nlevo, ncol)` directly into uninitialized memory.
+///
+/// When `Ok(())` is returned, every element of `dph` has been initialized.
+#[allow(clippy::too_many_arguments)]
+pub fn delta_pressure_hybrid_pa_uninit(
+    psfc: &[f64],
+    dph: &mut [MaybeUninit<f64>],
+    hbcofa: &[f64],
+    hbcofb: &[f64],
+    p0: f64,
+    ncol: usize,
+    nlev: usize,
+    nlevo: usize,
+) -> Result<(), String> {
+    delta_pressure_hybrid_pa_impl(psfc, dph, hbcofa, hbcofb, p0, ncol, nlev, nlevo)
+}
+
+fn pressure_at_hybrid_levels_pa_impl<S: F64OutSlot>(
+    psfc: &[f64],
+    pressure: &mut [S],
     hbcofa: &[f64],
     hbcofb: &[f64],
     p0: f64,
@@ -888,24 +1001,62 @@ pub fn pressure_at_hybrid_levels_pa(
     }
 
     let scaled_a: Vec<f64> = hbcofa.iter().map(|&a| p0 * a).collect();
+    let cols_per_block = (32_768 / nlev.max(1)).clamp(16, 512);
+
+    let write_block = |(block_out, ps_chunk): (&mut [S], &[f64])| {
+        for (col_out, &ps) in block_out.chunks_exact_mut(nlev).zip(ps_chunk.iter()) {
+            for ((dst, &sa), &hb) in col_out
+                .iter_mut()
+                .zip(scaled_a.iter())
+                .zip(hbcofb.iter())
+            {
+                dst.put(sa + hb * ps);
+            }
+        }
+    };
 
     if ncol >= 2 && ncol * nlev >= PAR_WORK_THRESHOLD {
         pressure
-            .par_chunks_mut(nlev)
-            .zip(psfc.par_iter())
-            .for_each(|(col_out, &ps)| {
-                for k in 0..nlev {
-                    col_out[k] = scaled_a[k] + hbcofb[k] * ps;
-                }
-            });
+            .par_chunks_mut(cols_per_block * nlev)
+            .zip(psfc.par_chunks(cols_per_block))
+            .for_each(write_block);
     } else {
-        for (col_out, &ps) in pressure.chunks_mut(nlev).zip(psfc.iter()) {
-            for k in 0..nlev {
-                col_out[k] = scaled_a[k] + hbcofb[k] * ps;
-            }
+        for pair in pressure
+            .chunks_mut(cols_per_block * nlev)
+            .zip(psfc.chunks(cols_per_block))
+        {
+            write_block(pair);
         }
     }
     Ok(())
+}
+
+/// Compute pressure at hybrid levels `(nlev, ncol)` in Fortran column-major order.
+pub fn pressure_at_hybrid_levels_pa(
+    psfc: &[f64],
+    pressure: &mut [f64],
+    hbcofa: &[f64],
+    hbcofb: &[f64],
+    p0: f64,
+    ncol: usize,
+    nlev: usize,
+) -> Result<(), String> {
+    pressure_at_hybrid_levels_pa_impl(psfc, pressure, hbcofa, hbcofb, p0, ncol, nlev)
+}
+
+/// Compute pressure at hybrid levels `(nlev, ncol)` directly into uninitialized memory.
+///
+/// When `Ok(())` is returned, every element of `pressure` has been initialized.
+pub fn pressure_at_hybrid_levels_pa_uninit(
+    psfc: &[f64],
+    pressure: &mut [MaybeUninit<f64>],
+    hbcofa: &[f64],
+    hbcofb: &[f64],
+    p0: f64,
+    ncol: usize,
+    nlev: usize,
+) -> Result<(), String> {
+    pressure_at_hybrid_levels_pa_impl(psfc, pressure, hbcofa, hbcofb, p0, ncol, nlev)
 }
 
 /// Compute geopotential height on hybrid levels in flat C-order `(nouter, nlev, ninner)`.
@@ -1515,12 +1666,57 @@ pub fn geopotential_height_hybrid_nd<TIn: BackendFloat, TOut: BackendFloat>(
             }
         };
 
-        if nouter >= 2 && total >= PAR_WORK_THRESHOLD {
+        if nouter >= 8 && total >= PAR_WORK_THRESHOLD {
             t.par_chunks(plane)
                 .zip(q.par_chunks(plane))
                 .zip(out.par_chunks_mut(plane))
                 .enumerate()
                 .for_each(run_outer);
+        } else if nouter * ninner >= 2 && total >= PAR_WORK_THRESHOLD {
+            const INNER_TILE: usize = 64;
+            let n_tiles = ninner.div_ceil(INNER_TILE);
+            let out_ptr = DisjointMutPtr(out.as_mut_ptr());
+            (0..nouter * n_tiles).into_par_iter().for_each(|task_id| {
+                let outer = task_id / n_tiles;
+                let tile = task_id % n_tiles;
+                let inner_start = tile * INNER_TILE;
+                let inner_end = (inner_start + INNER_TILE).min(ninner);
+                let plane_off = outer * plane;
+                let t_plane = &t[plane_off..plane_off + plane];
+                let q_plane = &q[plane_off..plane_off + plane];
+                let col_base = outer * ninner;
+                for inner in inner_start..inner_end {
+                    let col_idx = col_base + inner;
+                    let t_col = StridedCol {
+                        slice: t_plane,
+                        base: inner,
+                        stride: ninner,
+                        len: nlev,
+                    };
+                    let q_col = StridedCol {
+                        slice: q_plane,
+                        base: inner,
+                        stride: ninner,
+                        len: nlev,
+                    };
+                    let mut out_col = DisjointStridedSink {
+                        ptr: out_ptr,
+                        base: plane_off + inner,
+                        stride: ninner,
+                    };
+                    geopotential_column_core(
+                        &t_col,
+                        &q_col,
+                        &mut out_col,
+                        ps.get_f64(col_idx),
+                        phis.get_f64(col_idx),
+                        &scaled_a,
+                        hybi,
+                        return_geopotential,
+                        gravity,
+                    );
+                }
+            });
         } else {
             for item in t
                 .chunks(plane)
@@ -1676,13 +1872,67 @@ pub fn hybrid_hydrostatic_nd<TIn: BackendFloat, TOut: BackendFloat>(
             }
         };
 
-        if nouter >= 2 && total >= PAR_WORK_THRESHOLD {
+        if nouter >= 8 && total >= PAR_WORK_THRESHOLD {
             t.par_chunks(plane)
                 .zip(q.par_chunks(plane))
                 .zip(delta_p_out.par_chunks_mut(plane))
                 .zip(z_or_phi_out.par_chunks_mut(plane))
                 .enumerate()
                 .for_each(run_outer);
+        } else if nouter * ninner >= 2 && total >= PAR_WORK_THRESHOLD {
+            const INNER_TILE: usize = 64;
+            let n_tiles = ninner.div_ceil(INNER_TILE);
+            let dp_ptr = DisjointMutPtr(delta_p_out.as_mut_ptr());
+            let z_ptr = DisjointMutPtr(z_or_phi_out.as_mut_ptr());
+            (0..nouter * n_tiles).into_par_iter().for_each(|task_id| {
+                let outer = task_id / n_tiles;
+                let tile = task_id % n_tiles;
+                let inner_start = tile * INNER_TILE;
+                let inner_end = (inner_start + INNER_TILE).min(ninner);
+                let plane_off = outer * plane;
+                let t_plane = &t[plane_off..plane_off + plane];
+                let q_plane = &q[plane_off..plane_off + plane];
+                let col_base = outer * ninner;
+                for inner in inner_start..inner_end {
+                    let col_idx = col_base + inner;
+                    let t_col = StridedCol {
+                        slice: t_plane,
+                        base: inner,
+                        stride: ninner,
+                        len: nlev,
+                    };
+                    let q_col = StridedCol {
+                        slice: q_plane,
+                        base: inner,
+                        stride: ninner,
+                        len: nlev,
+                    };
+                    let mut dp_col = DisjointStridedSink {
+                        ptr: dp_ptr,
+                        base: plane_off + inner,
+                        stride: ninner,
+                    };
+                    let mut z_col = DisjointStridedSink {
+                        ptr: z_ptr,
+                        base: plane_off + inner,
+                        stride: ninner,
+                    };
+                    hydrostatic_column_core(
+                        &t_col,
+                        &q_col,
+                        &mut dp_col,
+                        &mut z_col,
+                        ps.get_f64(col_idx),
+                        phis.get_f64(col_idx),
+                        &scaled_a,
+                        hybi,
+                        &p0_delta_a,
+                        &delta_b,
+                        return_geopotential,
+                        gravity,
+                    );
+                }
+            });
         } else {
             for item in t
                 .chunks(plane)
