@@ -1,24 +1,36 @@
 //! PyO3 bindings for `skyborn-stats::mann_kendall` (1:1 parity with `mann_kendall_core_module.c`).
 
-use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray2, PyUntypedArray, PyUntypedArrayMethods};
-use pyo3::exceptions::PyValueError;
+use numpy::{
+    PyArray1, PyArrayMethods, PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArray,
+    PyUntypedArrayMethods,
+};
+use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use skyborn_stats::mann_kendall::{
     compute_grouped_slope_count, grouped_correlated_stats_batch as rs_grouped_correlated_stats_batch,
-    grouped_sen_slope_batch as rs_grouped_sen_slope_batch,
+    grouped_sen_slope_batch as rs_grouped_sen_slope_batch, mk_batch_v2 as rs_mk_batch_v2,
+    mk_grouped_batch_v2 as rs_mk_grouped_batch_v2,
+    mk_grouped_v2_work_estimate,
     mk_hamed_rao_score_var_sen_batch as rs_mk_hamed_rao_score_var_sen_batch,
+    mk_partial_batch_v2 as rs_mk_partial_batch_v2,
+    mk_partial_v2_work_estimate,
     mk_score_var_batch as rs_mk_score_var_batch,
     mk_score_var_sen_batch as rs_mk_score_var_sen_batch,
+    mk_v2_work_estimate,
     mk_yue_wang_score_var_sen_batch as rs_mk_yue_wang_score_var_sen_batch,
     partial_stats_batch as rs_partial_stats_batch,
     partial_stats_sen_batch as rs_partial_stats_sen_batch, sen_slope_batch as rs_sen_slope_batch,
-    MannKendallError,
+    CovariateInput, FloatSlice, MannKendallError, Matrix2D, MkBatchOutput, PartialBatchOutput,
+    Series1D, Tensor3D,
 };
 
 use crate::maybe_detach;
 
 fn mk_err(err: MannKendallError) -> PyErr {
-    PyValueError::new_err(err.message())
+    match err {
+        MannKendallError::LagOutOfBounds => PyIndexError::new_err(err.message()),
+        _ => PyValueError::new_err(err.message()),
+    }
 }
 
 enum F64MatF<'py> {
@@ -440,7 +452,397 @@ fn mk_hamed_rao_score_var_sen_batch<'py>(
     })
 }
 
-/// Register the `mann_kendall` PyO3 submodule and its 9 batch entry points on `parent`.
+enum ExtractedFloatArray<'py> {
+    F64(PyReadonlyArrayDyn<'py, f64>),
+    F32(PyReadonlyArrayDyn<'py, f32>),
+}
+
+fn borrow_typed_span<'a, 'py, T: numpy::Element>(
+    arr: &'a PyReadonlyArrayDyn<'py, T>,
+) -> PyResult<(&'a [T], usize, [isize; 3])> {
+    let shape = arr.shape();
+    let ndim = shape.len();
+    if ndim > 3 {
+        return Err(PyValueError::new_err("expected array with ndim <= 3"));
+    }
+    let mut elem_strides = [0isize; 3];
+    if shape.contains(&0) {
+        return Ok((&[], 0, elem_strides));
+    }
+    let elem_size = std::mem::size_of::<T>() as isize;
+    let byte_strides = arr.strides();
+    let mut min_off: isize = 0;
+    let mut max_off: isize = 0;
+    for i in 0..ndim {
+        let bs = byte_strides[i];
+        if bs % elem_size != 0 {
+            return Err(PyValueError::new_err(
+                "array stride is not a multiple of element size",
+            ));
+        }
+        let es = bs / elem_size;
+        elem_strides[i] = es;
+        let span = isize::try_from(shape[i] - 1)
+            .ok()
+            .and_then(|n| n.checked_mul(es))
+            .ok_or_else(|| PyValueError::new_err("array stride arithmetic overflow"))?;
+        if span >= 0 {
+            max_off = max_off
+                .checked_add(span)
+                .ok_or_else(|| PyValueError::new_err("array span arithmetic overflow"))?;
+        } else {
+            min_off = min_off
+                .checked_add(span)
+                .ok_or_else(|| PyValueError::new_err("array span arithmetic overflow"))?;
+        }
+    }
+    let offset = usize::try_from(-min_off)
+        .map_err(|_| PyValueError::new_err("negative array offset overflow"))?;
+    let span_len = (max_off - min_off)
+        .checked_add(1)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| PyValueError::new_err("array span length overflow"))?;
+    let data_ptr = arr.data();
+    if (data_ptr as usize) % std::mem::align_of::<T>() != 0 {
+        return Err(PyValueError::new_err("array data pointer is unaligned"));
+    }
+    // SAFETY:
+    // - `arr` holds an active `PyReadonlyArrayDyn` borrow guard for `'a`, preventing concurrent
+    //   mutable Rust borrows of this NumPy buffer.
+    // - `data_ptr` is aligned to `align_of::<T>()` and every stride is a multiple of `size_of::<T>()`,
+    //   so `data_ptr.offset(min_off)` is aligned for `T`.
+    // - `min_off..=max_off` is the exact tightest element bounding box of the valid NumPy view.
+    let slice = unsafe { std::slice::from_raw_parts(data_ptr.offset(min_off), span_len) };
+    Ok((slice, offset, elem_strides))
+}
+
+fn extract_float_array<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    expected_ndims: &[usize],
+    name: &str,
+) -> PyResult<ExtractedFloatArray<'py>> {
+    let ndim_err = |ndim: usize| -> PyErr {
+        if expected_ndims.len() == 1 {
+            PyValueError::new_err(format!(
+                "{name} must be a {}D array, got {ndim}D",
+                expected_ndims[0]
+            ))
+        } else {
+            PyValueError::new_err(format!("{name} must be a 1D or 2D array, got {ndim}D"))
+        }
+    };
+
+    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
+        let ndim = untyped.ndim();
+        if !expected_ndims.contains(&ndim) {
+            return Err(ndim_err(ndim));
+        }
+        if let Ok(arr64) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
+            if borrow_typed_span(&arr64).is_ok() {
+                return Ok(ExtractedFloatArray::F64(arr64));
+            }
+        }
+        if let Ok(arr32) = obj.extract::<PyReadonlyArrayDyn<'py, f32>>() {
+            if borrow_typed_span(&arr32).is_ok() {
+                return Ok(ExtractedFloatArray::F32(arr32));
+            }
+        }
+    }
+
+    let np = py.import("numpy")?;
+    let arr_obj = np.call_method1("ascontiguousarray", (obj, np.getattr("float64")?))?;
+    let arr = arr_obj
+        .extract::<PyReadonlyArrayDyn<'py, f64>>()
+        .map_err(|_| PyValueError::new_err(format!("{name} must be a numeric array")))?;
+    let ndim = arr.ndim();
+    if !expected_ndims.contains(&ndim) {
+        return Err(ndim_err(ndim));
+    }
+    Ok(ExtractedFloatArray::F64(arr))
+}
+
+impl<'py> ExtractedFloatArray<'py> {
+    fn ndim(&self) -> usize {
+        match self {
+            Self::F64(arr) => arr.ndim(),
+            Self::F32(arr) => arr.ndim(),
+        }
+    }
+
+    fn as_matrix_2d(&self) -> PyResult<Matrix2D<'_>> {
+        match self {
+            Self::F64(arr) => {
+                let shape = arr.shape();
+                let (slice, offset, strides) = borrow_typed_span(arr)?;
+                Matrix2D::new(
+                    FloatSlice::F64(slice),
+                    offset,
+                    shape[0],
+                    shape[1],
+                    strides[0],
+                    strides[1],
+                )
+                .map_err(mk_err)
+            }
+            Self::F32(arr) => {
+                let shape = arr.shape();
+                let (slice, offset, strides) = borrow_typed_span(arr)?;
+                Matrix2D::new(
+                    FloatSlice::F32(slice),
+                    offset,
+                    shape[0],
+                    shape[1],
+                    strides[0],
+                    strides[1],
+                )
+                .map_err(mk_err)
+            }
+        }
+    }
+
+    fn as_tensor_3d(&self) -> PyResult<Tensor3D<'_>> {
+        match self {
+            Self::F64(arr) => {
+                let shape = arr.shape();
+                let (slice, offset, strides) = borrow_typed_span(arr)?;
+                Tensor3D::new(
+                    FloatSlice::F64(slice),
+                    offset,
+                    shape[0],
+                    shape[1],
+                    shape[2],
+                    strides[0],
+                    strides[1],
+                    strides[2],
+                )
+                .map_err(mk_err)
+            }
+            Self::F32(arr) => {
+                let shape = arr.shape();
+                let (slice, offset, strides) = borrow_typed_span(arr)?;
+                Tensor3D::new(
+                    FloatSlice::F32(slice),
+                    offset,
+                    shape[0],
+                    shape[1],
+                    shape[2],
+                    strides[0],
+                    strides[1],
+                    strides[2],
+                )
+                .map_err(mk_err)
+            }
+        }
+    }
+
+    fn as_series_1d(&self) -> PyResult<Series1D<'_>> {
+        match self {
+            Self::F64(arr) => {
+                let shape = arr.shape();
+                let (slice, offset, strides) = borrow_typed_span(arr)?;
+                Series1D::new(FloatSlice::F64(slice), offset, shape[0], strides[0]).map_err(mk_err)
+            }
+            Self::F32(arr) => {
+                let shape = arr.shape();
+                let (slice, offset, strides) = borrow_typed_span(arr)?;
+                Series1D::new(FloatSlice::F32(slice), offset, shape[0], strides[0]).map_err(mk_err)
+            }
+        }
+    }
+}
+
+type MkBatch6Out = (
+    Py<PyArray1<f64>>,
+    Py<PyArray1<bool>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+);
+
+type MkPartial11Out = (
+    Py<PyArray1<f64>>,
+    Py<PyArray1<bool>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+);
+
+fn run_mk_v2_6out<'py, F>(
+    py: Python<'py>,
+    nseries: usize,
+    work: usize,
+    op: F,
+) -> PyResult<MkBatch6Out>
+where
+    F: FnOnce(MkBatchOutput<'_>) -> Result<(), MannKendallError> + Send,
+{
+    let trend_arr = PyArray1::<f64>::zeros(py, [nseries], false);
+    let h_arr = PyArray1::<bool>::zeros(py, [nseries], false);
+    let p_arr = PyArray1::<f64>::zeros(py, [nseries], false);
+    let z_arr = PyArray1::<f64>::zeros(py, [nseries], false);
+    let tau_arr = PyArray1::<f64>::zeros(py, [nseries], false);
+    let se_arr = PyArray1::<f64>::zeros(py, [nseries], false);
+
+    {
+        let mut trend_rw = trend_arr.readwrite();
+        let mut h_rw = h_arr.readwrite();
+        let mut p_rw = p_arr.readwrite();
+        let mut z_rw = z_arr.readwrite();
+        let mut tau_rw = tau_arr.readwrite();
+        let mut se_rw = se_arr.readwrite();
+
+        let out = MkBatchOutput {
+            trend: trend_rw.as_slice_mut()?,
+            h: h_rw.as_slice_mut()?,
+            p: p_rw.as_slice_mut()?,
+            z: z_rw.as_slice_mut()?,
+            tau: tau_rw.as_slice_mut()?,
+            std_error: se_rw.as_slice_mut()?,
+        };
+        maybe_detach(py, work, || op(out)).map_err(mk_err)?;
+    }
+
+    Ok((
+        trend_arr.unbind(),
+        h_arr.unbind(),
+        p_arr.unbind(),
+        z_arr.unbind(),
+        tau_arr.unbind(),
+        se_arr.unbind(),
+    ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (data, test_kind, method_kind, z_crit, period=1, lag=None))]
+fn mk_batch_v2<'py>(
+    py: Python<'py>,
+    data: &Bound<'py, PyAny>,
+    test_kind: i32,
+    method_kind: i32,
+    z_crit: f64,
+    period: i32,
+    lag: Option<i32>,
+) -> PyResult<MkBatch6Out> {
+    let extracted = extract_float_array(py, data, &[2], "data")?;
+    let mat = extracted.as_matrix_2d()?;
+    let work = mk_v2_work_estimate(mat.ntime, mat.nseries, test_kind, method_kind);
+    let lag_val = lag.unwrap_or(-1);
+    run_mk_v2_6out(py, mat.nseries, work, |out| {
+        rs_mk_batch_v2(mat, test_kind, method_kind, z_crit, period, lag_val, out)
+    })
+}
+
+#[pyfunction]
+fn mk_grouped_batch_v2<'py>(
+    py: Python<'py>,
+    data: &Bound<'py, PyAny>,
+    test_kind: i32,
+    method_kind: i32,
+    z_crit: f64,
+) -> PyResult<MkBatch6Out> {
+    let extracted = extract_float_array(py, data, &[3], "data")?;
+    let tensor = extracted.as_tensor_3d()?;
+    let work = mk_grouped_v2_work_estimate(
+        tensor.ntime,
+        tensor.ngroups,
+        tensor.nseries,
+        test_kind,
+        method_kind,
+    );
+    run_mk_v2_6out(py, tensor.nseries, work, |out| {
+        rs_mk_grouped_batch_v2(tensor, test_kind, method_kind, z_crit, out)
+    })
+}
+
+#[pyfunction]
+fn mk_partial_batch_v2<'py>(
+    py: Python<'py>,
+    response: &Bound<'py, PyAny>,
+    covariate: &Bound<'py, PyAny>,
+    method_kind: i32,
+    z_crit: f64,
+) -> PyResult<MkPartial11Out> {
+    let resp_arr = extract_float_array(py, response, &[2], "response")?;
+    let cov_arr = extract_float_array(py, covariate, &[1, 2], "covariate")?;
+
+    let resp_mat = resp_arr.as_matrix_2d()?;
+    let cov_in = if cov_arr.ndim() == 1 {
+        CovariateInput::Shared1D(cov_arr.as_series_1d()?)
+    } else {
+        CovariateInput::Paired2D(cov_arr.as_matrix_2d()?)
+    };
+
+    let nseries = resp_mat.nseries;
+    let work = mk_partial_v2_work_estimate(resp_mat.ntime, nseries, method_kind);
+
+    let trend_arr = PyArray1::<f64>::zeros(py, [nseries], false);
+    let h_arr = PyArray1::<bool>::zeros(py, [nseries], false);
+    let p_arr = PyArray1::<f64>::zeros(py, [nseries], false);
+    let z_arr = PyArray1::<f64>::zeros(py, [nseries], false);
+    let tau_arr = PyArray1::<f64>::zeros(py, [nseries], false);
+    let s_arr = PyArray1::<f64>::zeros(py, [nseries], false);
+    let var_s_arr = PyArray1::<f64>::zeros(py, [nseries], false);
+    let intercept_arr = PyArray1::<f64>::zeros(py, [nseries], false);
+    let se_arr = PyArray1::<f64>::zeros(py, [nseries], false);
+    let n_arr = PyArray1::<f64>::zeros(py, [nseries], false);
+    let n_dropped_arr = PyArray1::<f64>::zeros(py, [nseries], false);
+
+    {
+        let mut trend_rw = trend_arr.readwrite();
+        let mut h_rw = h_arr.readwrite();
+        let mut p_rw = p_arr.readwrite();
+        let mut z_rw = z_arr.readwrite();
+        let mut tau_rw = tau_arr.readwrite();
+        let mut s_rw = s_arr.readwrite();
+        let mut var_s_rw = var_s_arr.readwrite();
+        let mut intercept_rw = intercept_arr.readwrite();
+        let mut se_rw = se_arr.readwrite();
+        let mut n_rw = n_arr.readwrite();
+        let mut n_dropped_rw = n_dropped_arr.readwrite();
+
+        let out = PartialBatchOutput {
+            trend: trend_rw.as_slice_mut()?,
+            h: h_rw.as_slice_mut()?,
+            p: p_rw.as_slice_mut()?,
+            z: z_rw.as_slice_mut()?,
+            tau: tau_rw.as_slice_mut()?,
+            s: s_rw.as_slice_mut()?,
+            var_s: var_s_rw.as_slice_mut()?,
+            intercept: intercept_rw.as_slice_mut()?,
+            std_error: se_rw.as_slice_mut()?,
+            n: n_rw.as_slice_mut()?,
+            n_dropped: n_dropped_rw.as_slice_mut()?,
+        };
+        maybe_detach(py, work, || {
+            rs_mk_partial_batch_v2(resp_mat, cov_in, method_kind, z_crit, out)
+        })
+        .map_err(mk_err)?;
+    }
+
+    Ok((
+        trend_arr.unbind(),
+        h_arr.unbind(),
+        p_arr.unbind(),
+        z_arr.unbind(),
+        tau_arr.unbind(),
+        s_arr.unbind(),
+        var_s_arr.unbind(),
+        intercept_arr.unbind(),
+        se_arr.unbind(),
+        n_arr.unbind(),
+        n_dropped_arr.unbind(),
+    ))
+}
+
+/// Register the `mann_kendall` PyO3 submodule and its 9 v1 + 3 v2 batch entry points on `parent`.
 pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let m = PyModule::new(parent.py(), "mann_kendall")?;
     m.add_function(wrap_pyfunction!(mk_score_var_batch, &m)?)?;
@@ -452,6 +854,9 @@ pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(mk_score_var_sen_batch, &m)?)?;
     m.add_function(wrap_pyfunction!(mk_yue_wang_score_var_sen_batch, &m)?)?;
     m.add_function(wrap_pyfunction!(mk_hamed_rao_score_var_sen_batch, &m)?)?;
+    m.add_function(wrap_pyfunction!(mk_batch_v2, &m)?)?;
+    m.add_function(wrap_pyfunction!(mk_grouped_batch_v2, &m)?)?;
+    m.add_function(wrap_pyfunction!(mk_partial_batch_v2, &m)?)?;
     parent.add_submodule(&m)?;
     Ok(())
 }
