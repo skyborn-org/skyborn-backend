@@ -2,3 +2,4 @@
 
 pub mod causality;
 pub mod lanczos;
+pub mod mann_kendall;

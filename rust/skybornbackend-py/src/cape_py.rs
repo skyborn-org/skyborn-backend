@@ -1,0 +1,549 @@
+//! PyO3 bindings for `skyborn-thermo::cape` (100% parity with `cape_core_module.c`).
+
+use std::mem::MaybeUninit;
+
+use numpy::ndarray::Ix3;
+use numpy::{
+    PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArray,
+    PyUntypedArrayMethods,
+};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use skyborn_thermo::cape::{
+    cape_grid_into_uninit as rs_cape_grid_into_uninit, cape_profile as rs_cape_profile,
+    most_unstable_parcel as rs_most_unstable_parcel,
+    most_unstable_parcel_grid_into_uninit as rs_most_unstable_parcel_grid_into_uninit,
+    mucape_grid_into_uninit as rs_mucape_grid_into_uninit, mucape_profile as rs_mucape_profile,
+    parcel_profile_grid_into_uninit as rs_parcel_profile_grid_into_uninit,
+    parcel_profile_into_uninit as rs_parcel_profile_into_uninit, GridInput3D,
+};
+
+use crate::maybe_detach;
+
+enum F64Seq<'py> {
+    Borrowed(PyReadonlyArrayDyn<'py, f64>),
+    Owned(Vec<f64>),
+}
+
+impl<'py> F64Seq<'py> {
+    #[inline]
+    fn as_slice(&self) -> &[f64] {
+        match self {
+            Self::Borrowed(a) => a.as_slice().expect("validated 1D contiguous"),
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+fn extract_f64_1d<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    ndim_err: &str,
+) -> PyResult<F64Seq<'py>> {
+    if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
+        if arr.ndim() != 1 {
+            return Err(PyValueError::new_err(ndim_err.to_string()));
+        }
+        if arr.as_slice().is_ok() {
+            return Ok(F64Seq::Borrowed(arr));
+        }
+        return Ok(F64Seq::Owned(arr.as_array().iter().copied().collect()));
+    }
+    if let Ok(arr32) = obj.extract::<PyReadonlyArrayDyn<'py, f32>>() {
+        if arr32.ndim() != 1 {
+            return Err(PyValueError::new_err(ndim_err.to_string()));
+        }
+        return Ok(F64Seq::Owned(
+            arr32.as_array().iter().map(|&v| v as f64).collect(),
+        ));
+    }
+    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
+        if untyped.ndim() != 1 {
+            return Err(PyValueError::new_err(ndim_err.to_string()));
+        }
+    }
+    let np = py.import("numpy")?;
+    let arr_obj = np.call_method1("asarray", (obj, np.getattr("float64")?))?;
+    let arr = arr_obj
+        .extract::<PyReadonlyArrayDyn<'py, f64>>()
+        .map_err(|_| PyValueError::new_err(ndim_err.to_string()))?;
+    if arr.ndim() != 1 {
+        return Err(PyValueError::new_err(ndim_err.to_string()));
+    }
+    if arr.as_slice().is_ok() {
+        Ok(F64Seq::Borrowed(arr))
+    } else {
+        Ok(F64Seq::Owned(arr.as_array().iter().copied().collect()))
+    }
+}
+
+enum F64Grid3D<'py> {
+    BorrowedFortran {
+        arr: PyReadonlyArrayDyn<'py, f64>,
+        shape: [usize; 3],
+    },
+    BorrowedCOrder {
+        arr: PyReadonlyArrayDyn<'py, f64>,
+        shape: [usize; 3],
+    },
+    OwnedFortran {
+        buf: Vec<f64>,
+        shape: [usize; 3],
+    },
+}
+
+impl<'py> F64Grid3D<'py> {
+    #[inline]
+    fn shape(&self) -> [usize; 3] {
+        match self {
+            Self::BorrowedFortran { shape, .. }
+            | Self::BorrowedCOrder { shape, .. }
+            | Self::OwnedFortran { shape, .. } => *shape,
+        }
+    }
+
+    #[inline]
+    fn as_grid_input(&self) -> GridInput3D<'_> {
+        match self {
+            Self::BorrowedFortran { arr, .. } => GridInput3D::Fortran(
+                arr.as_array()
+                    .reversed_axes()
+                    .to_slice()
+                    .expect("validated F-contiguous"),
+            ),
+            Self::BorrowedCOrder { arr, .. } => {
+                GridInput3D::COrder(arr.as_slice().expect("validated C-contiguous"))
+            }
+            Self::OwnedFortran { buf, .. } => GridInput3D::Fortran(buf.as_slice()),
+        }
+    }
+}
+
+fn pack_3d_f_order<T: Copy + Into<f64>>(arr: &numpy::ndarray::ArrayViewD<'_, T>) -> Vec<f64> {
+    let v3 = arr
+        .view()
+        .into_dimensionality::<Ix3>()
+        .expect("caller verified ndim == 3");
+    let (nlev, nlat, nlon) = (v3.shape()[0], v3.shape()[1], v3.shape()[2]);
+    let mut out = Vec::with_capacity(nlev * nlat * nlon);
+    for i in 0..nlon {
+        for j in 0..nlat {
+            for k in 0..nlev {
+                out.push(v3[[k, j, i]].into());
+            }
+        }
+    }
+    out
+}
+
+fn extract_f64_3d<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    ndim_err: &str,
+) -> PyResult<F64Grid3D<'py>> {
+    if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
+        if arr.ndim() != 3 {
+            return Err(PyValueError::new_err(ndim_err.to_string()));
+        }
+        let s = arr.shape();
+        let shape = [s[0], s[1], s[2]];
+        if arr.is_fortran_contiguous() && arr.as_array().reversed_axes().to_slice().is_some() {
+            return Ok(F64Grid3D::BorrowedFortran { arr, shape });
+        }
+        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+            return Ok(F64Grid3D::BorrowedCOrder { arr, shape });
+        }
+        let buf = pack_3d_f_order(&arr.as_array());
+        return Ok(F64Grid3D::OwnedFortran { buf, shape });
+    }
+    if let Ok(arr32) = obj.extract::<PyReadonlyArrayDyn<'py, f32>>() {
+        if arr32.ndim() != 3 {
+            return Err(PyValueError::new_err(ndim_err.to_string()));
+        }
+        let s = arr32.shape();
+        let shape = [s[0], s[1], s[2]];
+        let buf = pack_3d_f_order(&arr32.as_array());
+        return Ok(F64Grid3D::OwnedFortran { buf, shape });
+    }
+    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
+        if untyped.ndim() != 3 {
+            return Err(PyValueError::new_err(ndim_err.to_string()));
+        }
+    }
+    let np = py.import("numpy")?;
+    let arr_obj = np.call_method1("asarray", (obj, np.getattr("float64")?))?;
+    let arr = arr_obj
+        .extract::<PyReadonlyArrayDyn<'py, f64>>()
+        .map_err(|_| PyValueError::new_err(ndim_err.to_string()))?;
+    if arr.ndim() != 3 {
+        return Err(PyValueError::new_err(ndim_err.to_string()));
+    }
+    let s = arr.shape();
+    let shape = [s[0], s[1], s[2]];
+    if arr.is_fortran_contiguous() && arr.as_array().reversed_axes().to_slice().is_some() {
+        Ok(F64Grid3D::BorrowedFortran { arr, shape })
+    } else if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+        Ok(F64Grid3D::BorrowedCOrder { arr, shape })
+    } else {
+        let buf = pack_3d_f_order(&arr.as_array());
+        Ok(F64Grid3D::OwnedFortran { buf, shape })
+    }
+}
+
+fn validate_3d_shapes(
+    p: &F64Grid3D<'_>,
+    t: &F64Grid3D<'_>,
+    td: &F64Grid3D<'_>,
+) -> PyResult<(usize, usize, usize, usize, usize)> {
+    let ps = p.shape();
+    let ts = t.shape();
+    let tds = td.shape();
+    if ts != ps || tds != ps {
+        return Err(PyValueError::new_err(
+            "pressure, temperature, and dewpoint must share a shape",
+        ));
+    }
+    let (nlev, nlat, nlon) = (ps[0], ps[1], ps[2]);
+    let ncols = nlat
+        .checked_mul(nlon)
+        .ok_or_else(|| PyValueError::new_err("grid dimensions overflow"))?;
+    let total = nlev
+        .checked_mul(ncols)
+        .ok_or_else(|| PyValueError::new_err("grid dimensions overflow"))?;
+    Ok((nlev, nlat, nlon, ncols, total))
+}
+
+#[inline]
+unsafe fn raw_uninit_mut<'a, T: numpy::Element, D: numpy::ndarray::Dimension>(
+    arr: &'a Bound<'_, numpy::PyArray<T, D>>,
+    len: usize,
+) -> &'a mut [MaybeUninit<T>] {
+    if len == 0 {
+        &mut []
+    } else {
+        std::slice::from_raw_parts_mut(arr.data() as *mut MaybeUninit<T>, len)
+    }
+}
+
+/// Compute CAPE, CIN, LFC pressure, and EL pressure for a single profile.
+#[pyfunction]
+#[pyo3(signature = (pressure, temperature, dewpoint))]
+fn cape_profile<'py>(
+    py: Python<'py>,
+    pressure: &Bound<'py, PyAny>,
+    temperature: &Bound<'py, PyAny>,
+    dewpoint: &Bound<'py, PyAny>,
+) -> PyResult<(f64, f64, f64, f64)> {
+    const NDIM_ERR: &str = "pressure, temperature, and dewpoint must be 1D arrays";
+    let p = extract_f64_1d(py, pressure, NDIM_ERR)?;
+    let t = extract_f64_1d(py, temperature, NDIM_ERR)?;
+    let td = extract_f64_1d(py, dewpoint, NDIM_ERR)?;
+
+    let p_s = p.as_slice();
+    let t_s = t.as_slice();
+    let td_s = td.as_slice();
+    let nlev = p_s.len();
+    if t_s.len() != nlev || td_s.len() != nlev {
+        return Err(PyValueError::new_err(
+            "pressure, temperature, and dewpoint must share a length",
+        ));
+    }
+
+    let res = maybe_detach(py, nlev, || rs_cape_profile(p_s, t_s, td_s))
+        .map_err(PyValueError::new_err)?;
+    Ok((res.cape, res.cin, res.lfc_p, res.el_p))
+}
+
+/// Compute CAPE, CIN, LFC pressure, and EL pressure for a 3D grid of profiles.
+#[pyfunction]
+#[pyo3(signature = (pressure, temperature, dewpoint))]
+fn cape_grid<'py>(
+    py: Python<'py>,
+    pressure: &Bound<'py, PyAny>,
+    temperature: &Bound<'py, PyAny>,
+    dewpoint: &Bound<'py, PyAny>,
+) -> PyResult<(
+    Py<PyArray2<f64>>,
+    Py<PyArray2<f64>>,
+    Py<PyArray2<f64>>,
+    Py<PyArray2<f64>>,
+)> {
+    const NDIM_ERR: &str = "pressure, temperature, and dewpoint must be 3D arrays";
+    let p = extract_f64_3d(py, pressure, NDIM_ERR)?;
+    let t = extract_f64_3d(py, temperature, NDIM_ERR)?;
+    let td = extract_f64_3d(py, dewpoint, NDIM_ERR)?;
+    let (nlev, nlat, nlon, ncols, total) = validate_3d_shapes(&p, &t, &td)?;
+
+    let p_g = p.as_grid_input();
+    let t_g = t.as_grid_input();
+    let td_g = td.as_grid_input();
+
+    let cape_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], true) };
+    let cin_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], true) };
+    let lfc_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], true) };
+    let el_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], true) };
+
+    unsafe {
+        let cape_raw = raw_uninit_mut(&cape_arr, ncols);
+        let cin_raw = raw_uninit_mut(&cin_arr, ncols);
+        let lfc_raw = raw_uninit_mut(&lfc_arr, ncols);
+        let el_raw = raw_uninit_mut(&el_arr, ncols);
+        maybe_detach(py, total, || {
+            rs_cape_grid_into_uninit(
+                nlev, nlat, nlon, p_g, t_g, td_g, cape_raw, cin_raw, lfc_raw, el_raw,
+            )
+        })
+        .map_err(PyValueError::new_err)?;
+    }
+
+    Ok((
+        cape_arr.unbind(),
+        cin_arr.unbind(),
+        lfc_arr.unbind(),
+        el_arr.unbind(),
+    ))
+}
+
+/// Compute the surface-based parcel temperature profile.
+#[pyfunction]
+#[pyo3(signature = (pressure, temperature, dewpoint))]
+fn parcel_profile<'py>(
+    py: Python<'py>,
+    pressure: &Bound<'py, PyAny>,
+    temperature: &Bound<'py, PyAny>,
+    dewpoint: &Bound<'py, PyAny>,
+) -> PyResult<Py<PyArray1<f64>>> {
+    const NDIM_ERR: &str = "pressure, temperature, and dewpoint must be 1D arrays";
+    let p = extract_f64_1d(py, pressure, NDIM_ERR)?;
+    let t = extract_f64_1d(py, temperature, NDIM_ERR)?;
+    let td = extract_f64_1d(py, dewpoint, NDIM_ERR)?;
+
+    let p_s = p.as_slice();
+    let t_s = t.as_slice();
+    let td_s = td.as_slice();
+    let nlev = p_s.len();
+    if t_s.len() != nlev || td_s.len() != nlev {
+        return Err(PyValueError::new_err(
+            "pressure, temperature, and dewpoint must share a length",
+        ));
+    }
+
+    let out_arr = unsafe { PyArray1::<f64>::new(py, [nlev], false) };
+    unsafe {
+        let out_raw = raw_uninit_mut(&out_arr, nlev);
+        maybe_detach(py, nlev, || {
+            rs_parcel_profile_into_uninit(p_s, t_s, td_s, out_raw)
+        })
+        .map_err(PyValueError::new_err)?;
+    }
+    Ok(out_arr.unbind())
+}
+
+/// Compute parcel temperature profiles for a 3D grid.
+#[pyfunction]
+#[pyo3(signature = (pressure, temperature, dewpoint))]
+fn parcel_profile_grid<'py>(
+    py: Python<'py>,
+    pressure: &Bound<'py, PyAny>,
+    temperature: &Bound<'py, PyAny>,
+    dewpoint: &Bound<'py, PyAny>,
+) -> PyResult<Py<PyArray3<f64>>> {
+    const NDIM_ERR: &str = "pressure, temperature, and dewpoint must be 3D arrays";
+    let p = extract_f64_3d(py, pressure, NDIM_ERR)?;
+    let t = extract_f64_3d(py, temperature, NDIM_ERR)?;
+    let td = extract_f64_3d(py, dewpoint, NDIM_ERR)?;
+    let (nlev, nlat, nlon, _, total) = validate_3d_shapes(&p, &t, &td)?;
+
+    let p_g = p.as_grid_input();
+    let t_g = t.as_grid_input();
+    let td_g = td.as_grid_input();
+
+    let out_arr = unsafe { PyArray3::<f64>::new(py, [nlev, nlat, nlon], true) };
+    unsafe {
+        let out_raw = raw_uninit_mut(&out_arr, total);
+        maybe_detach(py, total, || {
+            rs_parcel_profile_grid_into_uninit(nlev, nlat, nlon, p_g, t_g, td_g, out_raw)
+        })
+        .map_err(PyValueError::new_err)?;
+    }
+    Ok(out_arr.unbind())
+}
+
+/// Find the most unstable parcel (max theta-e) within the bottom-depth layer.
+#[pyfunction]
+#[pyo3(signature = (pressure, temperature, dewpoint, depth=300.0))]
+fn most_unstable_parcel<'py>(
+    py: Python<'py>,
+    pressure: &Bound<'py, PyAny>,
+    temperature: &Bound<'py, PyAny>,
+    dewpoint: &Bound<'py, PyAny>,
+    depth: f64,
+) -> PyResult<(f64, f64, f64, i32)> {
+    const NDIM_ERR: &str = "pressure, temperature, and dewpoint must be 1D arrays";
+    let p = extract_f64_1d(py, pressure, NDIM_ERR)?;
+    let t = extract_f64_1d(py, temperature, NDIM_ERR)?;
+    let td = extract_f64_1d(py, dewpoint, NDIM_ERR)?;
+
+    let p_s = p.as_slice();
+    let t_s = t.as_slice();
+    let td_s = td.as_slice();
+    let nlev = p_s.len();
+    if t_s.len() != nlev || td_s.len() != nlev {
+        return Err(PyValueError::new_err(
+            "pressure, temperature, and dewpoint must share a length",
+        ));
+    }
+
+    let res = maybe_detach(py, nlev, || {
+        rs_most_unstable_parcel(p_s, t_s, td_s, depth)
+    })
+    .map_err(PyValueError::new_err)?;
+    Ok((res.pressure, res.temperature, res.dewpoint, res.index))
+}
+
+/// Find the most unstable parcel for every column of a 3D grid.
+#[pyfunction]
+#[pyo3(signature = (pressure, temperature, dewpoint, depth=300.0))]
+fn most_unstable_parcel_grid<'py>(
+    py: Python<'py>,
+    pressure: &Bound<'py, PyAny>,
+    temperature: &Bound<'py, PyAny>,
+    dewpoint: &Bound<'py, PyAny>,
+    depth: f64,
+) -> PyResult<(
+    Py<PyArray3<f64>>,
+    Py<PyArray3<f64>>,
+    Py<PyArray3<f64>>,
+    Py<PyArray3<i32>>,
+)> {
+    const NDIM_ERR: &str = "pressure, temperature, and dewpoint must be 3D arrays";
+    let p = extract_f64_3d(py, pressure, NDIM_ERR)?;
+    let t = extract_f64_3d(py, temperature, NDIM_ERR)?;
+    let td = extract_f64_3d(py, dewpoint, NDIM_ERR)?;
+    let (nlev, nlat, nlon, _, total) = validate_3d_shapes(&p, &t, &td)?;
+
+    let p_g = p.as_grid_input();
+    let t_g = t.as_grid_input();
+    let td_g = td.as_grid_input();
+
+    let p_arr = unsafe { PyArray3::<f64>::new(py, [nlev, nlat, nlon], true) };
+    let t_arr = unsafe { PyArray3::<f64>::new(py, [nlev, nlat, nlon], true) };
+    let td_arr = unsafe { PyArray3::<f64>::new(py, [nlev, nlat, nlon], true) };
+    let idx_arr = unsafe { PyArray3::<i32>::new(py, [nlev, nlat, nlon], true) };
+
+    unsafe {
+        let p_raw = raw_uninit_mut(&p_arr, total);
+        let t_raw = raw_uninit_mut(&t_arr, total);
+        let td_raw = raw_uninit_mut(&td_arr, total);
+        let idx_raw = raw_uninit_mut(&idx_arr, total);
+        maybe_detach(py, total, || {
+            rs_most_unstable_parcel_grid_into_uninit(
+                nlev, nlat, nlon, p_g, t_g, td_g, depth, p_raw, t_raw, td_raw, idx_raw,
+            )
+        })
+        .map_err(PyValueError::new_err)?;
+    }
+
+    Ok((
+        p_arr.unbind(),
+        t_arr.unbind(),
+        td_arr.unbind(),
+        idx_arr.unbind(),
+    ))
+}
+
+/// Compute most unstable CAPE, CIN, LFC pressure, and EL pressure.
+#[pyfunction]
+#[pyo3(signature = (pressure, temperature, dewpoint, depth=300.0))]
+fn mucape_profile<'py>(
+    py: Python<'py>,
+    pressure: &Bound<'py, PyAny>,
+    temperature: &Bound<'py, PyAny>,
+    dewpoint: &Bound<'py, PyAny>,
+    depth: f64,
+) -> PyResult<(f64, f64, f64, f64)> {
+    const NDIM_ERR: &str = "pressure, temperature, and dewpoint must be 1D arrays";
+    let p = extract_f64_1d(py, pressure, NDIM_ERR)?;
+    let t = extract_f64_1d(py, temperature, NDIM_ERR)?;
+    let td = extract_f64_1d(py, dewpoint, NDIM_ERR)?;
+
+    let p_s = p.as_slice();
+    let t_s = t.as_slice();
+    let td_s = td.as_slice();
+    let nlev = p_s.len();
+    if t_s.len() != nlev || td_s.len() != nlev {
+        return Err(PyValueError::new_err(
+            "pressure, temperature, and dewpoint must share a length",
+        ));
+    }
+
+    let res = maybe_detach(py, nlev, || rs_mucape_profile(p_s, t_s, td_s, depth))
+        .map_err(PyValueError::new_err)?;
+    Ok((res.cape, res.cin, res.lfc_p, res.el_p))
+}
+
+/// Compute most unstable CAPE/CIN for a 3D grid of profiles.
+#[pyfunction]
+#[pyo3(signature = (pressure, temperature, dewpoint, depth=300.0))]
+fn mucape_grid<'py>(
+    py: Python<'py>,
+    pressure: &Bound<'py, PyAny>,
+    temperature: &Bound<'py, PyAny>,
+    dewpoint: &Bound<'py, PyAny>,
+    depth: f64,
+) -> PyResult<(
+    Py<PyArray2<f64>>,
+    Py<PyArray2<f64>>,
+    Py<PyArray2<f64>>,
+    Py<PyArray2<f64>>,
+)> {
+    const NDIM_ERR: &str = "pressure, temperature, and dewpoint must be 3D arrays";
+    let p = extract_f64_3d(py, pressure, NDIM_ERR)?;
+    let t = extract_f64_3d(py, temperature, NDIM_ERR)?;
+    let td = extract_f64_3d(py, dewpoint, NDIM_ERR)?;
+    let (nlev, nlat, nlon, ncols, total) = validate_3d_shapes(&p, &t, &td)?;
+
+    let p_g = p.as_grid_input();
+    let t_g = t.as_grid_input();
+    let td_g = td.as_grid_input();
+
+    let cape_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], true) };
+    let cin_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], true) };
+    let lfc_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], true) };
+    let el_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], true) };
+
+    unsafe {
+        let cape_raw = raw_uninit_mut(&cape_arr, ncols);
+        let cin_raw = raw_uninit_mut(&cin_arr, ncols);
+        let lfc_raw = raw_uninit_mut(&lfc_arr, ncols);
+        let el_raw = raw_uninit_mut(&el_arr, ncols);
+        maybe_detach(py, total, || {
+            rs_mucape_grid_into_uninit(
+                nlev, nlat, nlon, p_g, t_g, td_g, depth, cape_raw, cin_raw, lfc_raw, el_raw,
+            )
+        })
+        .map_err(PyValueError::new_err)?;
+    }
+
+    Ok((
+        cape_arr.unbind(),
+        cin_arr.unbind(),
+        lfc_arr.unbind(),
+        el_arr.unbind(),
+    ))
+}
+
+/// Register the `cape` PyO3 submodule onto `_backend_rs`.
+pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
+    let m = PyModule::new(parent.py(), "cape")?;
+    m.add_function(wrap_pyfunction!(cape_profile, &m)?)?;
+    m.add_function(wrap_pyfunction!(cape_grid, &m)?)?;
+    m.add_function(wrap_pyfunction!(parcel_profile, &m)?)?;
+    m.add_function(wrap_pyfunction!(parcel_profile_grid, &m)?)?;
+    m.add_function(wrap_pyfunction!(most_unstable_parcel, &m)?)?;
+    m.add_function(wrap_pyfunction!(most_unstable_parcel_grid, &m)?)?;
+    m.add_function(wrap_pyfunction!(mucape_profile, &m)?)?;
+    m.add_function(wrap_pyfunction!(mucape_grid, &m)?)?;
+    parent.add_submodule(&m)?;
+    Ok(())
+}

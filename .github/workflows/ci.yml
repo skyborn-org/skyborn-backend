@@ -48,14 +48,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run Rust workspace unit tests
-        run: cargo test --release -p skyborn-core -p skyborn-gridfill -p skyborn-interp -p skyborn-stats
+        run: cargo test --release --workspace --exclude skybornbackend-py
 
       - name: Check PyO3 bindings & docs
         env:
           RUSTDOCFLAGS: -D warnings
         run: |
           cargo check --release -p skybornbackend-py
-          cargo doc -p skyborn-core -p skyborn-gridfill -p skyborn-interp -p skyborn-stats --no-deps
+          cargo doc --workspace --exclude skybornbackend-py --no-deps
 
   test:
     name: Build & Test (${{ matrix.os }} / Python ${{ matrix.python-version }})
