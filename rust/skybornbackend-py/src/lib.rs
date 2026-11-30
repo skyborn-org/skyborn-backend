@@ -2,8 +2,13 @@
 
 mod causality_py;
 mod gridfill_py;
+mod int2p_py;
+mod isentropic_py;
 mod lanczos_py;
+mod rcm_py;
 mod regrid_py;
+mod triple_py;
+mod vinth2p_py;
 
 use pyo3::prelude::*;
 use skyborn_core::PAR_WORK_THRESHOLD;
@@ -30,10 +35,25 @@ fn _backend_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     regrid_py::register(m)?;
     causality_py::register(m)?;
     lanczos_py::register(m)?;
+    vinth2p_py::register(m)?;
+    int2p_py::register(m)?;
+    isentropic_py::register(m)?;
+    triple_py::register(m)?;
+    rcm_py::register(m)?;
 
     // Register PyO3 submodules in `sys.modules` so standard Python `from skybornbackend._backend_rs.<sub> import ...` works.
     let modules = m.py().import("sys")?.getattr("modules")?;
-    for name in ["gridfill", "regrid", "causality", "lanczos"] {
+    for name in [
+        "gridfill",
+        "regrid",
+        "causality",
+        "lanczos",
+        "vinth2p",
+        "int2p",
+        "isentropic",
+        "triple",
+        "rcm",
+    ] {
         let sub = m.getattr(name)?;
         modules.set_item(format!("skybornbackend._backend_rs.{name}"), sub)?;
     }
