@@ -1,4 +1,4 @@
-# Legacy Fortran / C / Cython Reference Archive (`fortran_ref/`)
+# Legacy Fortran / C / Cython Reference Archive (`legacy/`)
 
 This directory preserves a read-only archival copy of the original `skyborn-backend` `0.1.x` Fortran (F77/F90), C F2PY/extension wrappers, Cython (`_gridfill.pyx`), `.pyf` signature files, `meson.build` definitions, and `setup.py` build scripts (with full git history preserved at tag `v0.1.0`).
 
@@ -6,7 +6,7 @@ It is excluded from Pure-Rust binary wheels and source distributions via `[tool.
 
 ## Archived Modules to Pure-Rust Crate Mapping (19 Modules)
 
-| Legacy Archive Path (`fortran_ref/`) | Pure-Rust Crate (`rust/`) | Python Shim (`src/skybornbackend/`) |
+| Legacy Archive Path (`legacy/`) | Pure-Rust Crate (`rust/`) | Python Shim (`src/skybornbackend/`) |
 | :--- | :--- | :--- |
 | `gridfill/_gridfill.pyx`, `gridfill/meson.build` | `rust/skyborn-gridfill` | `gridfill/_gridfill.py` |
 | `interp/regrid_module.c`, `interp/fortran/linint2*`, `linmsg_dp.f90`, `moc_loops.pyf` | `rust/skyborn-interp` | `interp/regrid.py` |
