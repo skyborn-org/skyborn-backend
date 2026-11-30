@@ -40,6 +40,10 @@ pip install skyborn
 ./tools/with_ramdisk.sh maturin build --profile dist -m rust/skybornbackend-py/Cargo.toml
 ```
 
+## Legacy Reference Archive
+
+The original `0.1.x` Fortran, C, and Cython reference sources (plus legacy `meson.build` and `setup.py` scripts) are archived for reference under [`fortran_ref/`](fortran_ref/README.md) (and git tag `v0.1.0`) and are excluded from binary wheels and source distributions.
+
 ## License
 
 BSD 3-Clause License. See [LICENSE](LICENSE).
