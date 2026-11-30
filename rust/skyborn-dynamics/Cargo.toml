@@ -1,0 +1,9 @@
+[package]
+name = "skyborn-dynamics"
+version = "0.2.0"
+edition = "2021"
+license = "BSD-3-Clause"
+
+[dependencies]
+skyborn-core = { path = "../skyborn-core" }
+rayon = "1.12"

@@ -252,6 +252,14 @@ name = "skyborn-core"
 version = "0.2.0"
 
 [[package]]
+name = "skyborn-dynamics"
+version = "0.2.0"
+dependencies = [
+ "rayon",
+ "skyborn-core",
+]
+
+[[package]]
 name = "skyborn-gridfill"
 version = "0.2.0"
 dependencies = [
@@ -275,6 +283,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "skyborn-thermo"
+version = "0.2.0"
+dependencies = [
+ "rayon",
+ "skyborn-core",
+]
+
+[[package]]
 name = "skybornbackend-py"
 version = "0.2.0"
 dependencies = [
@@ -282,9 +298,11 @@ dependencies = [
  "pyo3",
  "rayon",
  "skyborn-core",
+ "skyborn-dynamics",
  "skyborn-gridfill",
  "skyborn-interp",
  "skyborn-stats",
+ "skyborn-thermo",
 ]
 
 [[package]]

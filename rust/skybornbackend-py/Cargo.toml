@@ -13,6 +13,8 @@ skyborn-core = { path = "../skyborn-core" }
 skyborn-gridfill = { path = "../skyborn-gridfill" }
 skyborn-interp = { path = "../skyborn-interp" }
 skyborn-stats = { path = "../skyborn-stats" }
+skyborn-thermo = { path = "../skyborn-thermo" }
+skyborn-dynamics = { path = "../skyborn-dynamics" }
 pyo3 = { version = "0.30", features = ["extension-module"] }
 numpy = "0.30"
 rayon = "1.12"

@@ -54,12 +54,6 @@ module-name = "skybornbackend._backend_rs"
 manifest-path = "rust/skybornbackend-py/Cargo.toml"
 python-source = "src"
 exclude = [
-    "**/*.f",
-    "**/*.f90",
-    "**/*.c",
-    "**/*.pyx",
-    "**/*.pyf",
-    "**/meson.build",
     "tools/**",
     "rust/target/**",
     "target/**",

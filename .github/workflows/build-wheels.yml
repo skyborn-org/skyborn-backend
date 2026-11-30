@@ -54,7 +54,7 @@ jobs:
           command: build
           manylinux: "2014"
           cache: kache
-          args: --release --out dist --compatibility pypi -i ${{ steps.py.outputs.interps }}
+          args: --profile dist --out dist --compatibility pypi -i ${{ steps.py.outputs.interps }}
 
       - uses: actions/setup-python@v6
         with:
@@ -66,7 +66,7 @@ jobs:
           WHL=$(find dist -name '*-cp312-*manylinux*.whl' | head -n 1)
           echo "Testing $WHL"
           pip install --no-deps "$WHL"
-          python -B -c "import skybornbackend._backend_rs, skybornbackend.gridfill._gridfill, skybornbackend.interp.regrid, skybornbackend.calc.causality._causality_core, skybornbackend.calc.filter._lanczos_core, skybornbackend.interp.fortran.vinth2p_kernels, skybornbackend.interp.fortran.int2p_kernels, skybornbackend.interp.fortran.isentropic_kernels, skybornbackend.interp.fortran.grid2triple, skybornbackend.interp.fortran.triple2grid, skybornbackend.interp.fortran.rcm2points, skybornbackend.interp.fortran.rcm2rgrid; print('linux wheel ok')"
+          python -B -c "import skybornbackend._backend_rs, skybornbackend.gridfill._gridfill, skybornbackend.interp.regrid, skybornbackend.calc.causality._causality_core, skybornbackend.calc.filter._lanczos_core, skybornbackend.interp.fortran.vinth2p_kernels, skybornbackend.interp.fortran.int2p_kernels, skybornbackend.interp.fortran.isentropic_kernels, skybornbackend.interp.fortran.grid2triple, skybornbackend.interp.fortran.triple2grid, skybornbackend.interp.fortran.rcm2points, skybornbackend.interp.fortran.rcm2rgrid, skybornbackend.calc.mann_kendall.mann_kendall_core, skybornbackend.calc.GPI.tropical_cyclone_potential_intensity, skybornbackend.calc.cape.cape_core, skybornbackend.calc.dcape.dcape_core, skybornbackend.calc.srh.srh_core, skybornbackend.calc.geostrophic.geostrophicwind, skybornbackend.calc.troposphere.tropopause_height, skybornbackend.calc.growth_rate.growth_rate_kernels; print('linux wheel ok')"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -147,7 +147,7 @@ jobs:
           command: build
           target: ${{ matrix.target }}
           cache: kache
-          args: --release --out dist --compatibility pypi -i ${{ steps.py.outputs.interps }}
+          args: --profile dist --out dist --compatibility pypi -i ${{ steps.py.outputs.interps }}
 
       - name: Verify macOS wheels
         shell: bash
@@ -161,7 +161,7 @@ jobs:
             "$PY312" -m pip install --upgrade pip numpy
             WHL=$(find dist -name '*-cp312-*arm64.whl' | head -n 1)
             "$PY312" -m pip install --no-deps "$WHL"
-            "$PY312" -B -c "import skybornbackend._backend_rs, skybornbackend.gridfill._gridfill, skybornbackend.interp.regrid, skybornbackend.calc.causality._causality_core, skybornbackend.calc.filter._lanczos_core, skybornbackend.interp.fortran.vinth2p_kernels, skybornbackend.interp.fortran.int2p_kernels, skybornbackend.interp.fortran.isentropic_kernels, skybornbackend.interp.fortran.grid2triple, skybornbackend.interp.fortran.triple2grid, skybornbackend.interp.fortran.rcm2points, skybornbackend.interp.fortran.rcm2rgrid; print('macos arm64 wheel ok')"
+            "$PY312" -B -c "import skybornbackend._backend_rs, skybornbackend.gridfill._gridfill, skybornbackend.interp.regrid, skybornbackend.calc.causality._causality_core, skybornbackend.calc.filter._lanczos_core, skybornbackend.interp.fortran.vinth2p_kernels, skybornbackend.interp.fortran.int2p_kernels, skybornbackend.interp.fortran.isentropic_kernels, skybornbackend.interp.fortran.grid2triple, skybornbackend.interp.fortran.triple2grid, skybornbackend.interp.fortran.rcm2points, skybornbackend.interp.fortran.rcm2rgrid, skybornbackend.calc.mann_kendall.mann_kendall_core, skybornbackend.calc.GPI.tropical_cyclone_potential_intensity, skybornbackend.calc.cape.cape_core, skybornbackend.calc.dcape.dcape_core, skybornbackend.calc.srh.srh_core, skybornbackend.calc.geostrophic.geostrophicwind, skybornbackend.calc.troposphere.tropopause_height, skybornbackend.calc.growth_rate.growth_rate_kernels; print('macos arm64 wheel ok')"
           else
             WHL=$(find dist -name '*-cp312-*x86_64.whl' | head -n 1)
             test -f "$WHL"
@@ -232,7 +232,7 @@ jobs:
           command: build
           target: x86_64-pc-windows-msvc
           cache: kache
-          args: --release --out dist --compatibility pypi -i ${{ steps.py.outputs.interps }}
+          args: --profile dist --out dist --compatibility pypi -i ${{ steps.py.outputs.interps }}
 
       - name: Smoke test Windows wheel
         shell: pwsh
@@ -241,7 +241,7 @@ jobs:
           & $py312 -m pip install --upgrade pip numpy
           $whl = (Get-ChildItem dist\*-cp312-*win_amd64.whl | Select-Object -First 1).FullName
           & $py312 -m pip install --no-deps $whl
-          & $py312 -B -c "import skybornbackend._backend_rs, skybornbackend.gridfill._gridfill, skybornbackend.interp.regrid, skybornbackend.calc.causality._causality_core, skybornbackend.calc.filter._lanczos_core, skybornbackend.interp.fortran.vinth2p_kernels, skybornbackend.interp.fortran.int2p_kernels, skybornbackend.interp.fortran.isentropic_kernels, skybornbackend.interp.fortran.grid2triple, skybornbackend.interp.fortran.triple2grid, skybornbackend.interp.fortran.rcm2points, skybornbackend.interp.fortran.rcm2rgrid; print('windows wheel ok')"
+          & $py312 -B -c "import skybornbackend._backend_rs, skybornbackend.gridfill._gridfill, skybornbackend.interp.regrid, skybornbackend.calc.causality._causality_core, skybornbackend.calc.filter._lanczos_core, skybornbackend.interp.fortran.vinth2p_kernels, skybornbackend.interp.fortran.int2p_kernels, skybornbackend.interp.fortran.isentropic_kernels, skybornbackend.interp.fortran.grid2triple, skybornbackend.interp.fortran.triple2grid, skybornbackend.interp.fortran.rcm2points, skybornbackend.interp.fortran.rcm2rgrid, skybornbackend.calc.mann_kendall.mann_kendall_core, skybornbackend.calc.GPI.tropical_cyclone_potential_intensity, skybornbackend.calc.cape.cape_core, skybornbackend.calc.dcape.dcape_core, skybornbackend.calc.srh.srh_core, skybornbackend.calc.geostrophic.geostrophicwind, skybornbackend.calc.troposphere.tropopause_height, skybornbackend.calc.growth_rate.growth_rate_kernels; print('windows wheel ok')"
 
       - uses: actions/upload-artifact@v7
         with:

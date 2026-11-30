@@ -1,4 +1,4 @@
-"""Tests verifying Phase 1 & Phase 2 Pure-Rust extension imports and smoke behavior in skybornbackend."""
+"""Tests verifying Pure-Rust extension imports and smoke behavior in skybornbackend."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ def test_version_present():
     assert skybornbackend.__version__ == "0.2.0.dev0"
 
 
-def test_phase1_and_phase2_rust_backend_extensions_importable():
+def test_all_rust_backend_extensions_importable():
     extension_modules = [
         "skybornbackend._backend_rs",
         "skybornbackend.gridfill._gridfill",
@@ -27,12 +27,20 @@ def test_phase1_and_phase2_rust_backend_extensions_importable():
         "skybornbackend.interp.fortran.triple2grid",
         "skybornbackend.interp.fortran.rcm2points",
         "skybornbackend.interp.fortran.rcm2rgrid",
+        "skybornbackend.calc.mann_kendall.mann_kendall_core",
+        "skybornbackend.calc.GPI.tropical_cyclone_potential_intensity",
+        "skybornbackend.calc.cape.cape_core",
+        "skybornbackend.calc.dcape.dcape_core",
+        "skybornbackend.calc.srh.srh_core",
+        "skybornbackend.calc.geostrophic.geostrophicwind",
+        "skybornbackend.calc.troposphere.tropopause_height",
+        "skybornbackend.calc.growth_rate.growth_rate_kernels",
     ]
     for mod_name in extension_modules:
         mod = importlib.import_module(mod_name)
         assert mod is not None
 
-    # Verify all 9 PyO3 submodules are directly importable via sys.modules
+    # Verify all 17 PyO3 submodules are directly importable via sys.modules
     for sub in (
         "gridfill",
         "regrid",
@@ -43,13 +51,17 @@ def test_phase1_and_phase2_rust_backend_extensions_importable():
         "isentropic",
         "triple",
         "rcm",
+        "mann_kendall",
+        "gpi",
+        "cape",
+        "dcape",
+        "srh",
+        "geostrophic",
+        "troposphere",
+        "growth_rate",
     ):
         sub_mod = importlib.import_module(f"skybornbackend._backend_rs.{sub}")
         assert sub_mod is not None
-
-    # Pending Phase 3–4 Pure-Rust migrations on dev/rust-backend:
-    #   Phase 3: cape_core, dcape_core, srh_core, tropopause_height, geostrophicwind
-    #   Phase 4: mann_kendall_core, growth_rate_kernels, tropical_cyclone_potential_intensity
 
 
 def test_phase1_smoke_kernels():
@@ -122,3 +134,55 @@ def test_phase2_smoke_kernels():
     assert rgrid.shape == (2, 2, 1)
     rcm = drgrid2rcm(np.array([22.0, 28.0]), np.array([102.0, 108.0]), rgrid, lat2d, lon2d)
     assert rcm.shape == (2, 2, 1)
+
+
+def test_phase3_and_phase4_smoke_kernels():
+    from skybornbackend.calc.GPI.tropical_cyclone_potential_intensity import (
+        calculate_pi_single_profile,
+    )
+    from skybornbackend.calc.cape.cape_core import cape_profile
+    from skybornbackend.calc.dcape.dcape_core import dcape_profile
+    from skybornbackend.calc.geostrophic.geostrophicwind import z2geouv
+    from skybornbackend.calc.growth_rate.growth_rate_kernels import dbarot_growth_rate_1d
+    from skybornbackend.calc.mann_kendall.mann_kendall_core import mk_score_var_sen_batch
+    from skybornbackend.calc.srh.srh_core import srh_profile
+    from skybornbackend.calc.troposphere.tropopause_height import tropopause_profile_1d
+
+    p_c = np.array([1000.0, 925.0, 850.0, 700.0, 500.0, 300.0, 200.0])
+    t_c = np.array([30.0, 24.0, 18.0, 7.0, -10.0, -35.0, -55.0])
+    td_c = np.array([24.0, 18.0, 12.0, -2.0, -20.0, -45.0, -65.0])
+    cape, cin, lfc_p, el_p = cape_profile(p_c, t_c, td_c)
+    assert cape > 0.0 and np.isfinite(cin) and lfc_p > el_p
+    assert dcape_profile(p_c, t_c, td_c) > 0.0
+
+    h_s = np.array([250.0, 700.0, 1500.0, 3100.0, 5720.0, 7120.0])
+    u_s = np.array([-1.0, 0.0, 2.0, 8.0, 16.0, 22.0])
+    v_s = np.array([2.0, 7.0, 10.0, 13.0, 19.0, 10.0])
+    srh_pos, srh_neg, srh_tot = srh_profile(h_s, u_s, v_s, 1000.0, 0.0, 7.0, 7.0)
+    assert srh_pos > 0.0 and srh_neg == 0.0 and np.isclose(srh_tot, srh_pos)
+
+    p_tr = np.array([50.0, 100.0, 150.0, 200.0, 250.0, 300.0, 400.0, 500.0, 700.0, 850.0, 1000.0])
+    t_tr = np.array([215.0, 205.0, 208.0, 214.0, 222.0, 232.0, 248.0, 260.0, 276.0, 286.0, 296.0])
+    ptrop, htrop, itrop, lr, ok = tropopause_profile_1d(len(p_tr) + 1, p_tr, t_tr, -999.0, 2.0, 0)
+    assert ok and 50.0 < ptrop < 500.0 and htrop > 5000.0
+
+    glat = np.linspace(-60.0, 60.0, 5)
+    glon = np.linspace(0.0, 270.0, 4)
+    z2 = np.asfortranarray(5500.0 + 100.0 * np.sin(np.deg2rad(glat))[:, None] * np.cos(np.deg2rad(glon))[None, :])
+    ug, vg = z2geouv(z2, -999.0, glon, glat, 1)
+    assert ug.shape == (5, 4) and vg.shape == (5, 4)
+
+    d = np.asfortranarray(np.arange(40.0).reshape(20, 2))
+    s, var_s, slope = mk_score_var_sen_batch(d, 0)
+    assert s.shape == (2,) and np.allclose(slope, 2.0)
+
+    lat_g = np.linspace(20.0, 70.0, 12)
+    u_g = 25.0 * np.exp(-((lat_g - 45.0) / 10.0) ** 2)
+    g_max, ier = dbarot_growth_rate_1d(lat_g, u_g)
+    assert ier == 0 and g_max > 0.0
+
+    p_gpi = np.array([1000.0, 850.0, 700.0, 500.0, 300.0, 100.0], dtype=np.float32)
+    t_gpi = np.array([300.0, 290.0, 280.0, 265.0, 240.0, 200.0], dtype=np.float32)
+    r_gpi = np.array([0.018, 0.012, 0.007, 0.003, 0.0005, 0.00005], dtype=np.float32)
+    pmin, vmax, flag = calculate_pi_single_profile(301.0, 101000.0, p_gpi, t_gpi, r_gpi, 6)
+    assert flag == 1 and vmax > 0.0 and pmin < 1010.0
