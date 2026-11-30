@@ -1,18 +1,11 @@
 [build-system]
-requires = [
-    "setuptools>=61.0",
-    "wheel",
-    "numpy>=1.24.0",
-    "Cython>=3.0.0",
-    "meson",
-    "ninja",
-]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
 
 [project]
 name = "skyborn-backend"
-dynamic = ["version"]
-description = "Compiled Fortran, C, and Cython computational kernels for Skyborn"
+version = "0.2.0.dev0"
+description = "Pure-Rust computational kernels for Skyborn"
 readme = "README.md"
 authors = [{ name = "Qianye Su", email = "suqianye2000@gmail.com" }]
 license = "BSD-3-Clause"
@@ -22,7 +15,7 @@ keywords = [
     "atmospheric-science",
     "meteorology",
     "climate",
-    "fortran",
+    "rust",
     "kernels",
 ]
 classifiers = [
@@ -56,33 +49,21 @@ dev = [
 "Documentation" = "https://skyborn.readthedocs.io/"
 "Bug Tracker" = "https://github.com/skyborn-org/skyborn-backend/issues"
 
-[tool.setuptools]
-package-dir = { "" = "src" }
-include-package-data = false
-
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.maturin]
+module-name = "skybornbackend._backend_rs"
+manifest-path = "rust/skybornbackend-py/Cargo.toml"
+python-source = "src"
 exclude = [
-    "*.build*",
-    "*.build*.*",
-    "*.build",
-    "*.build.*",
+    "**/*.f",
+    "**/*.f90",
+    "**/*.c",
+    "**/*.pyx",
+    "**/*.pyf",
+    "**/meson.build",
+    "tools/**",
+    "rust/target/**",
+    "target/**",
 ]
-
-[tool.setuptools.exclude-package-data]
-"*" = [
-    "*.pyc",
-    "*.pyo",
-    "__pycache__/*",
-    "build/*",
-    "build_local/*",
-    "meson-private/*",
-    "meson-logs/*",
-    "meson-info/*",
-]
-
-[tool.setuptools.dynamic]
-version = { attr = "skybornbackend.__version__" }
 
 [tool.black]
 line-length = 88

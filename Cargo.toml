@@ -1,0 +1,15 @@
+[workspace]
+members = [
+    "rust/skyborn-core",
+    "rust/skyborn-gridfill",
+    "rust/skyborn-interp",
+    "rust/skyborn-stats",
+    "rust/skybornbackend-py",
+]
+resolver = "2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

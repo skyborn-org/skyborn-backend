@@ -1,0 +1,10 @@
+[package]
+name = "skyborn-gridfill"
+version = "0.2.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Pure-Rust Poisson/Laplace grid filling for regular, Gaussian, and reduced Gaussian grids"
+
+[dependencies]
+skyborn-core = { path = "../skyborn-core" }
+rayon = "1.12"
