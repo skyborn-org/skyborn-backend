@@ -1,20 +1,33 @@
-//! PyO3 bindings for `skyborn-gridfill` (legacy Dawson parity + spherical regular/Gaussian/reduced).
+//! PyO3 bindings for `skyborn-gridfill` (legacy Dawson parity + spherical regular/Gaussian/reduced,
+//! layered PDE methods, 3D Cartesian vector wind, and reusable plans).
+
+use std::borrow::Cow;
 
 use numpy::{
-    PyArray1, PyReadonlyArray1, PyReadonlyArray3, PyReadonlyArrayDyn,
+    PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArrayDyn,
     PyReadwriteArray3, PyReadwriteArrayDyn, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList, PyTuple};
 use skyborn_gridfill::dawson::{
     poisson_fill_corder as rs_poisson_fill_corder, poisson_fill_grids_strided,
     poisson_fill_slice_inplace_with_const, DawsonOptions,
 };
-use skyborn_gridfill::reduced::reduced_gaussian_poisson_fill_batch;
-use skyborn_gridfill::spherical::{spherical_poisson_fill_batch, SphericalOptions};
-use skyborn_gridfill::InitMode;
+use skyborn_gridfill::reduced::{
+    reduced_gaussian_fill_batch, reduced_gaussian_fill_uv_batch, ReducedGridFillPlan,
+};
+use skyborn_gridfill::spherical::{
+    spherical_fill_batch, spherical_fill_uv_batch, SphericalGridFillPlan,
+};
+use skyborn_gridfill::{
+    FillMethod, GridFillInfo, GridFillOptions, InitMode, MaxIterSpec, ToleranceSpec,
+    PAR_WORK_THRESHOLD,
+};
 
 use crate::maybe_detach;
+
+const DEFAULT_SCREENED_LENGTH_RAD: f64 = 2_000_000.0 / 6_371_220.0;
 
 fn parse_init_mode(
     initialize_zonal: bool,
@@ -28,6 +41,225 @@ fn parse_init_mode(
     } else {
         InitMode::Constant(initial_value)
     }
+}
+
+fn parse_init_mode_str(init_mode: &str, initial_value: f64) -> PyResult<InitMode> {
+    match init_mode {
+        "zonal_mean" | "zonal" => Ok(InitMode::ZonalMean),
+        "zonal_linear" => Ok(InitMode::ZonalLinear),
+        "constant" => Ok(InitMode::Constant(initial_value)),
+        other => Err(PyValueError::new_err(format!(
+            "unknown init_mode '{other}', expected 'zonal_mean', 'zonal_linear', or 'constant'"
+        ))),
+    }
+}
+
+fn parse_method(
+    method: &str,
+    length_scale_rad: Option<f64>,
+    blend_alpha: f64,
+    blend_length_rad: f64,
+) -> PyResult<FillMethod> {
+    let m = match method {
+        "harmonic" | "laplace" => FillMethod::Harmonic,
+        "biharmonic" => FillMethod::Biharmonic,
+        "blend" => FillMethod::Blend {
+            alpha: blend_alpha,
+            length_scale_rad: blend_length_rad,
+        },
+        "screened" | "helmholtz" => FillMethod::Screened {
+            length_scale_rad: length_scale_rad.unwrap_or(DEFAULT_SCREENED_LENGTH_RAD),
+        },
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unknown method '{other}', expected 'harmonic', 'biharmonic', 'blend', or 'screened'"
+            )))
+        }
+    };
+    m.validate().map_err(PyValueError::new_err)?;
+    Ok(m)
+}
+
+fn parse_tol(
+    tol: Option<&Bound<'_, PyAny>>,
+    legacy_tolerance: Option<f64>,
+) -> PyResult<ToleranceSpec> {
+    if let Some(obj) = tol {
+        if !obj.is_none() {
+            if let Ok(s) = obj.extract::<String>() {
+                if s == "auto" {
+                    return Ok(ToleranceSpec::Auto);
+                }
+                return Err(PyValueError::new_err(format!(
+                    "unknown tol string '{s}', expected 'auto' or float"
+                )));
+            }
+            if let Ok(v) = obj.extract::<f64>() {
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(PyValueError::new_err(format!(
+                        "tol must be finite and > 0, got {v}"
+                    )));
+                }
+                return Ok(ToleranceSpec::Relative(v));
+            }
+            return Err(PyValueError::new_err(
+                "tol must be 'auto', a positive float, or None",
+            ));
+        }
+    }
+    match legacy_tolerance {
+        Some(t) => {
+            if !t.is_finite() || t < 0.0 {
+                return Err(PyValueError::new_err(format!(
+                    "tolerance must be finite and >= 0, got {t}"
+                )));
+            }
+            Ok(ToleranceSpec::Absolute(t))
+        }
+        None => Ok(ToleranceSpec::Auto),
+    }
+}
+
+fn parse_max_iter(
+    max_iter: Option<&Bound<'_, PyAny>>,
+    legacy_itermax: Option<u32>,
+) -> PyResult<MaxIterSpec> {
+    if let Some(obj) = max_iter {
+        if !obj.is_none() {
+            if let Ok(s) = obj.extract::<String>() {
+                if s == "auto" {
+                    return Ok(MaxIterSpec::Auto);
+                }
+                return Err(PyValueError::new_err(format!(
+                    "unknown max_iter string '{s}', expected 'auto' or non-negative int"
+                )));
+            }
+            if let Ok(n) = obj.extract::<u32>() {
+                return Ok(MaxIterSpec::Fixed(n));
+            }
+            return Err(PyValueError::new_err(
+                "max_iter must be 'auto', a non-negative integer, or None",
+            ));
+        }
+    }
+    Ok(legacy_itermax.map_or(MaxIterSpec::Auto, MaxIterSpec::Fixed))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_gridfill_options(
+    method: &str,
+    init_mode: &str,
+    initial_value: f64,
+    tol: Option<&Bound<'_, PyAny>>,
+    legacy_tolerance: Option<f64>,
+    max_iter: Option<&Bound<'_, PyAny>>,
+    legacy_itermax: Option<u32>,
+    omega: Option<f64>,
+    length_scale_rad: Option<f64>,
+    blend_alpha: f64,
+    blend_length_rad: f64,
+) -> PyResult<GridFillOptions> {
+    if let Some(om) = omega {
+        if !om.is_finite() || om <= 0.0 || om >= 2.0 {
+            return Err(PyValueError::new_err(format!(
+                "relaxation parameter omega must lie in (0, 2), got {om}"
+            )));
+        }
+    }
+    Ok(GridFillOptions {
+        method: parse_method(method, length_scale_rad, blend_alpha, blend_length_rad)?,
+        init_mode: parse_init_mode_str(init_mode, initial_value)?,
+        tol: parse_tol(tol, legacy_tolerance)?,
+        max_iter: parse_max_iter(max_iter, legacy_itermax)?,
+        omega,
+    })
+}
+
+fn iter_estimate(max_iter: MaxIterSpec) -> usize {
+    match max_iter {
+        MaxIterSpec::Auto => 100,
+        MaxIterSpec::Fixed(n) => (n.min(100)) as usize,
+    }
+}
+
+fn borrow_1d_f64<'py>(arr: &'py PyReadonlyArray1<'py, f64>) -> PyResult<Cow<'py, [f64]>> {
+    if arr.is_c_contiguous() {
+        Ok(Cow::Borrowed(arr.as_slice()?))
+    } else {
+        Ok(Cow::Owned(arr.as_array().iter().copied().collect()))
+    }
+}
+
+fn borrow_mask_dyn<'py>(
+    masks: &'py Option<PyReadonlyArrayDyn<'py, i32>>,
+    g_shape: &[usize],
+    trailing_ndim: usize,
+) -> PyResult<Option<Cow<'py, [i32]>>> {
+    let Some(ref m_arr) = masks else {
+        return Ok(None);
+    };
+    let m_shape = m_arr.shape();
+    let tail_shape = &g_shape[g_shape.len() - trailing_ndim..];
+    if m_shape != g_shape && m_shape != tail_shape {
+        return Err(PyValueError::new_err(format!(
+            "grids and masks shapes must match (or mask may match trailing {:?}), got {:?} vs {:?}",
+            tail_shape, g_shape, m_shape
+        )));
+    }
+    if m_arr.is_c_contiguous() {
+        Ok(Some(Cow::Borrowed(m_arr.as_slice()?)))
+    } else {
+        Ok(Some(Cow::Owned(m_arr.as_array().iter().copied().collect())))
+    }
+}
+
+fn info_to_pydict<'py>(py: Python<'py>, info: &GridFillInfo) -> PyResult<Py<PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("converged", info.converged)?;
+    d.set_item("n_iter", info.n_iter)?;
+    d.set_item("rel_residual", info.rel_residual)?;
+    d.set_item("abs_residual", info.abs_residual)?;
+    d.set_item("est_error", info.est_error)?;
+    d.set_item("gap_radius", info.gap_radius)?;
+    d.set_item("omega_used", info.omega_used)?;
+    d.set_item("n_missing", info.n_missing)?;
+    Ok(d.unbind())
+}
+
+fn return_fill_result(
+    py: Python<'_>,
+    infos: Vec<GridFillInfo>,
+    return_info: bool,
+    tol: ToleranceSpec,
+) -> PyResult<Py<PyAny>> {
+    if return_info {
+        let mut dicts = Vec::with_capacity(infos.len());
+        for info in &infos {
+            dicts.push(info_to_pydict(py, info)?);
+        }
+        let list = PyList::new(py, dicts)?;
+        return Ok(list.into_any().unbind());
+    }
+    let is_abs = matches!(tol, ToleranceSpec::Absolute(_));
+    let ni: Vec<u32> = infos.iter().map(|i| i.n_iter).collect();
+    let rm: Vec<f64> = infos
+        .iter()
+        .map(|i| {
+            if is_abs {
+                i.abs_residual
+            } else {
+                i.rel_residual
+            }
+        })
+        .collect();
+    let tup = PyTuple::new(
+        py,
+        [
+            PyArray1::from_vec(py, ni).into_any(),
+            PyArray1::from_vec(py, rm).into_any(),
+        ],
+    )?;
+    Ok(tup.into_any().unbind())
 }
 
 /// Exact drop-in replacement for Cython `poisson_fill_grids`:
@@ -105,7 +337,7 @@ fn poisson_fill_grids<'py>(
         })
         .map_err(PyValueError::new_err)?
     } else {
-        // Non-contiguous/strided `grids` (e.g. `rollaxis` view): pack into `(ngrid, nlat, nlon)` planes,
+        // Non-contiguous/strided `grids` (e.g. Fortran order or `rollaxis` view): pack into `(ngrid, nlat, nlon)` planes,
         // solve in parallel without GIL, then write updated missing cells back.
         let plane = nlat * nlon;
         let g_view = grids.as_array();
@@ -125,7 +357,7 @@ fn poisson_fill_grids<'py>(
             use rayon::prelude::*;
             let mut ni = vec![0_u32; ngrid];
             let mut rm = vec![0.0_f64; ngrid];
-            if ngrid >= 2 && ngrid * plane >= skyborn_core::PAR_WORK_THRESHOLD {
+            if ngrid >= 2 && ngrid * plane >= PAR_WORK_THRESHOLD {
                 packed_g
                     .par_chunks_mut(plane)
                     .zip(packed_m.par_chunks(plane))
@@ -197,6 +429,16 @@ fn split_leading_spatial(shape: &[usize], op: &str) -> PyResult<(usize, usize, u
     Ok((nt, nlat, nlon))
 }
 
+fn split_leading_reduced(shape: &[usize], npoints: usize, op: &str) -> PyResult<usize> {
+    if shape.is_empty() || shape[shape.len() - 1] != npoints {
+        return Err(PyValueError::new_err(format!(
+            "{op} expects trailing dimension {npoints}, got {:?}",
+            shape
+        )));
+    }
+    Ok(shape[..shape.len() - 1].iter().product())
+}
+
 /// Zero-copy C-order Dawson Poisson SOR on `(..., nlat, nlon)` float32/float64 grids.
 #[pyfunction]
 #[pyo3(signature = (grids, masks=None, relaxc=0.6, tolerance=1e-4, itermax=500, cyclic=true, init_mode="zonal_mean", initial_value=0.0))]
@@ -217,34 +459,22 @@ fn poisson_fill_corder<'py>(
         tolerance,
         itermax,
         cyclic,
-        init_mode: match init_mode {
-            "zonal_mean" | "zonal" => InitMode::ZonalMean,
-            "zonal_linear" => InitMode::ZonalLinear,
-            "constant" => InitMode::Constant(initial_value),
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown init_mode '{other}', expected 'zonal_mean', 'zonal_linear', or 'constant'"
-                )))
-            }
-        },
-    };
-    let mask_vec: Option<Vec<i32>> = match masks {
-        Some(ref m) => Some(m.as_array().iter().copied().collect()),
-        None => None,
+        init_mode: parse_init_mode_str(init_mode, initial_value)?,
     };
 
     if let Ok(mut g64) = grids.extract::<PyReadwriteArrayDyn<'py, f64>>() {
+        if !g64.is_c_contiguous() {
+            return Err(PyValueError::new_err(
+                "poisson_fill_corder expects C-contiguous float32 or float64 writable NumPy array",
+            ));
+        }
         let shape = g64.shape().to_vec();
         let (nt, nlat, nlon) = split_leading_spatial(&shape, "poisson_fill_corder")?;
-        if let (Some(ref mv), Some(ref m_arr)) = (&mask_vec, &masks) {
-            if m_arr.shape() != shape.as_slice() {
-                return Err(PyValueError::new_err("grids and masks shapes must match"));
-            }
-            let _ = mv;
-        }
+        let mask_cow = borrow_mask_dyn(&masks, &shape, 2)?;
         let g_slice = g64.as_slice_mut()?;
-        let m_ref = mask_vec.as_deref();
-        let (ni, rm) = maybe_detach(py, nt * nlat * nlon, || {
+        let m_ref = mask_cow.as_deref();
+        let work = (nt * nlat * nlon).saturating_mul(itermax.min(100) as usize);
+        let (ni, rm) = maybe_detach(py, work, || {
             rs_poisson_fill_corder(g_slice, m_ref, nt, nlat, nlon, &opts)
         })
         .map_err(PyValueError::new_err)?;
@@ -255,16 +485,18 @@ fn poisson_fill_corder<'py>(
     }
 
     if let Ok(mut g32) = grids.extract::<PyReadwriteArrayDyn<'py, f32>>() {
+        if !g32.is_c_contiguous() {
+            return Err(PyValueError::new_err(
+                "poisson_fill_corder expects C-contiguous float32 or float64 writable NumPy array",
+            ));
+        }
         let shape = g32.shape().to_vec();
         let (nt, nlat, nlon) = split_leading_spatial(&shape, "poisson_fill_corder")?;
-        if let Some(ref m_arr) = masks {
-            if m_arr.shape() != shape.as_slice() {
-                return Err(PyValueError::new_err("grids and masks shapes must match"));
-            }
-        }
+        let mask_cow = borrow_mask_dyn(&masks, &shape, 2)?;
         let g_slice = g32.as_slice_mut()?;
-        let m_ref = mask_vec.as_deref();
-        let (ni, rm) = maybe_detach(py, nt * nlat * nlon, || {
+        let m_ref = mask_cow.as_deref();
+        let work = (nt * nlat * nlon).saturating_mul(itermax.min(100) as usize);
+        let (ni, rm) = maybe_detach(py, work, || {
             rs_poisson_fill_corder(g_slice, m_ref, nt, nlat, nlon, &opts)
         })
         .map_err(PyValueError::new_err)?;
@@ -279,10 +511,26 @@ fn poisson_fill_corder<'py>(
     ))
 }
 
-/// Spherical-metric conservative Poisson SOR on regular (including poles) or full Gaussian grids
+/// Spherical-metric conservative solver on regular (with/without poles) or full Gaussian grids
 /// `(..., nlat, nlon)` (float32 or float64, C-contiguous).
 #[pyfunction]
-#[pyo3(signature = (grids, colat_rad, masks=None, omega=None, tolerance=1e-5, itermax=1000, init_mode="zonal_mean", initial_value=0.0))]
+#[pyo3(signature = (
+    grids,
+    colat_rad,
+    masks=None,
+    omega=None,
+    tolerance=None,
+    itermax=None,
+    init_mode="zonal_mean",
+    initial_value=0.0,
+    method="harmonic",
+    tol=None,
+    max_iter=None,
+    length_scale_rad=None,
+    blend_alpha=0.5,
+    blend_length_rad=0.05,
+    return_info=false
+))]
 #[allow(clippy::too_many_arguments)]
 fn spherical_poisson_fill<'py>(
     py: Python<'py>,
@@ -290,67 +538,69 @@ fn spherical_poisson_fill<'py>(
     colat_rad: PyReadonlyArray1<'py, f64>,
     masks: Option<PyReadonlyArrayDyn<'py, i32>>,
     omega: Option<f64>,
-    tolerance: f64,
-    itermax: u32,
+    tolerance: Option<f64>,
+    itermax: Option<u32>,
     init_mode: &str,
     initial_value: f64,
-) -> PyResult<(Py<PyArray1<u32>>, Py<PyArray1<f64>>)> {
-    let colat = colat_rad.as_slice()?;
-    let opts = SphericalOptions {
-        omega,
+    method: &str,
+    tol: Option<&Bound<'py, PyAny>>,
+    max_iter: Option<&Bound<'py, PyAny>>,
+    length_scale_rad: Option<f64>,
+    blend_alpha: f64,
+    blend_length_rad: f64,
+    return_info: bool,
+) -> PyResult<Py<PyAny>> {
+    let colat = borrow_1d_f64(&colat_rad)?;
+    let opts = build_gridfill_options(
+        method,
+        init_mode,
+        initial_value,
+        tol,
         tolerance,
+        max_iter,
         itermax,
-        init_mode: match init_mode {
-            "zonal_mean" | "zonal" => InitMode::ZonalMean,
-            "zonal_linear" => InitMode::ZonalLinear,
-            "constant" => InitMode::Constant(initial_value),
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown init_mode '{other}'"
-                )))
-            }
-        },
-    };
-    let mask_vec: Option<Vec<i32>> = masks.as_ref().map(|m| m.as_array().iter().copied().collect());
+        omega,
+        length_scale_rad,
+        blend_alpha,
+        blend_length_rad,
+    )?;
 
     if let Ok(mut g64) = grids.extract::<PyReadwriteArrayDyn<'py, f64>>() {
+        if !g64.is_c_contiguous() {
+            return Err(PyValueError::new_err(
+                "spherical_poisson_fill expects C-contiguous float32 or float64 writable NumPy array",
+            ));
+        }
         let shape = g64.shape().to_vec();
         let (nt, nlat, nlon) = split_leading_spatial(&shape, "spherical_poisson_fill")?;
-        if let Some(ref m_arr) = masks {
-            if m_arr.shape() != shape.as_slice() {
-                return Err(PyValueError::new_err("grids and masks shapes must match"));
-            }
-        }
+        let mask_cow = borrow_mask_dyn(&masks, &shape, 2)?;
         let g_slice = g64.as_slice_mut()?;
-        let m_ref = mask_vec.as_deref();
-        let (ni, rm) = maybe_detach(py, nt * nlat * nlon, || {
-            spherical_poisson_fill_batch(g_slice, m_ref, nt, nlat, nlon, colat, &opts)
+        let m_ref = mask_cow.as_deref();
+        let work = (nt * nlat * nlon).saturating_mul(iter_estimate(opts.max_iter));
+        let infos = maybe_detach(py, work, || {
+            spherical_fill_batch(g_slice, m_ref, nt, nlat, nlon, &colat, &opts)
         })
         .map_err(PyValueError::new_err)?;
-        return Ok((
-            PyArray1::from_vec(py, ni).unbind(),
-            PyArray1::from_vec(py, rm).unbind(),
-        ));
+        return return_fill_result(py, infos, return_info, opts.tol);
     }
 
     if let Ok(mut g32) = grids.extract::<PyReadwriteArrayDyn<'py, f32>>() {
+        if !g32.is_c_contiguous() {
+            return Err(PyValueError::new_err(
+                "spherical_poisson_fill expects C-contiguous float32 or float64 writable NumPy array",
+            ));
+        }
         let shape = g32.shape().to_vec();
         let (nt, nlat, nlon) = split_leading_spatial(&shape, "spherical_poisson_fill")?;
-        if let Some(ref m_arr) = masks {
-            if m_arr.shape() != shape.as_slice() {
-                return Err(PyValueError::new_err("grids and masks shapes must match"));
-            }
-        }
+        let mask_cow = borrow_mask_dyn(&masks, &shape, 2)?;
         let g_slice = g32.as_slice_mut()?;
-        let m_ref = mask_vec.as_deref();
-        let (ni, rm) = maybe_detach(py, nt * nlat * nlon, || {
-            spherical_poisson_fill_batch(g_slice, m_ref, nt, nlat, nlon, colat, &opts)
+        let m_ref = mask_cow.as_deref();
+        let work = (nt * nlat * nlon).saturating_mul(iter_estimate(opts.max_iter));
+        let infos = maybe_detach(py, work, || {
+            spherical_fill_batch(g_slice, m_ref, nt, nlat, nlon, &colat, &opts)
         })
         .map_err(PyValueError::new_err)?;
-        return Ok((
-            PyArray1::from_vec(py, ni).unbind(),
-            PyArray1::from_vec(py, rm).unbind(),
-        ));
+        return return_fill_result(py, infos, return_info, opts.tol);
     }
 
     Err(PyValueError::new_err(
@@ -358,10 +608,164 @@ fn spherical_poisson_fill<'py>(
     ))
 }
 
-/// Spherical-metric conservative Poisson SOR on packed reduced Gaussian grids `(..., sum(pl))`
+/// 3D Cartesian `(Vx, Vy, Vz)` tangent-projected vector wind fill on regular or full Gaussian grids
+/// `(..., nlat, nlon)` (float32 or float64, C-contiguous).
+#[pyfunction]
+#[pyo3(signature = (
+    u,
+    v,
+    colat_rad,
+    lon_rad,
+    masks=None,
+    masks_u=None,
+    masks_v=None,
+    omega=None,
+    tol=None,
+    max_iter=None,
+    init_mode="zonal_mean",
+    initial_value=0.0,
+    method="harmonic",
+    length_scale_rad=None,
+    blend_alpha=0.5,
+    blend_length_rad=0.05,
+    return_info=false
+))]
+#[allow(clippy::too_many_arguments)]
+fn spherical_poisson_fill_uv<'py>(
+    py: Python<'py>,
+    u: &Bound<'py, PyAny>,
+    v: &Bound<'py, PyAny>,
+    colat_rad: PyReadonlyArray1<'py, f64>,
+    lon_rad: PyReadonlyArray1<'py, f64>,
+    masks: Option<PyReadonlyArrayDyn<'py, i32>>,
+    masks_u: Option<PyReadonlyArrayDyn<'py, i32>>,
+    masks_v: Option<PyReadonlyArrayDyn<'py, i32>>,
+    omega: Option<f64>,
+    tol: Option<&Bound<'py, PyAny>>,
+    max_iter: Option<&Bound<'py, PyAny>>,
+    init_mode: &str,
+    initial_value: f64,
+    method: &str,
+    length_scale_rad: Option<f64>,
+    blend_alpha: f64,
+    blend_length_rad: f64,
+    return_info: bool,
+) -> PyResult<Py<PyAny>> {
+    let colat = borrow_1d_f64(&colat_rad)?;
+    let lon = borrow_1d_f64(&lon_rad)?;
+    let opts = build_gridfill_options(
+        method,
+        init_mode,
+        initial_value,
+        tol,
+        None,
+        max_iter,
+        None,
+        omega,
+        length_scale_rad,
+        blend_alpha,
+        blend_length_rad,
+    )?;
+
+    if let (Ok(mut u64), Ok(mut v64)) = (
+        u.extract::<PyReadwriteArrayDyn<'py, f64>>(),
+        v.extract::<PyReadwriteArrayDyn<'py, f64>>(),
+    ) {
+        if !u64.is_c_contiguous() || !v64.is_c_contiguous() {
+            return Err(PyValueError::new_err(
+                "spherical_poisson_fill_uv expects C-contiguous float32 or float64 writable NumPy arrays",
+            ));
+        }
+        let shape = u64.shape().to_vec();
+        if v64.shape() != shape.as_slice() {
+            return Err(PyValueError::new_err("u and v shapes must match"));
+        }
+        let (nt, nlat, nlon) = split_leading_spatial(&shape, "spherical_poisson_fill_uv")?;
+        let m_shared = borrow_mask_dyn(&masks, &shape, 2)?;
+        let m_u = borrow_mask_dyn(&masks_u, &shape, 2)?;
+        let m_v = borrow_mask_dyn(&masks_v, &shape, 2)?;
+        let mu_ref = m_u.as_deref().or(m_shared.as_deref());
+        let mv_ref = m_v.as_deref().or(m_shared.as_deref());
+        let u_slice = u64.as_slice_mut()?;
+        let v_slice = v64.as_slice_mut()?;
+        let work = (3 * nt * nlat * nlon).saturating_mul(iter_estimate(opts.max_iter));
+        let infos = maybe_detach(py, work, || {
+            spherical_fill_uv_batch(
+                u_slice, v_slice, mu_ref, mv_ref, nt, nlat, nlon, &colat, &lon, &opts,
+            )
+        })
+        .map_err(PyValueError::new_err)?;
+        return return_fill_result(py, infos, return_info, opts.tol);
+    }
+
+    if let (Ok(mut u32), Ok(mut v32)) = (
+        u.extract::<PyReadwriteArrayDyn<'py, f32>>(),
+        v.extract::<PyReadwriteArrayDyn<'py, f32>>(),
+    ) {
+        if !u32.is_c_contiguous() || !v32.is_c_contiguous() {
+            return Err(PyValueError::new_err(
+                "spherical_poisson_fill_uv expects C-contiguous float32 or float64 writable NumPy arrays",
+            ));
+        }
+        let shape = u32.shape().to_vec();
+        if v32.shape() != shape.as_slice() {
+            return Err(PyValueError::new_err("u and v shapes must match"));
+        }
+        let (nt, nlat, nlon) = split_leading_spatial(&shape, "spherical_poisson_fill_uv")?;
+        let m_shared = borrow_mask_dyn(&masks, &shape, 2)?;
+        let m_u = borrow_mask_dyn(&masks_u, &shape, 2)?;
+        let m_v = borrow_mask_dyn(&masks_v, &shape, 2)?;
+        let mu_ref = m_u.as_deref().or(m_shared.as_deref());
+        let mv_ref = m_v.as_deref().or(m_shared.as_deref());
+        let u_slice = u32.as_slice_mut()?;
+        let v_slice = v32.as_slice_mut()?;
+        let work = (3 * nt * nlat * nlon).saturating_mul(iter_estimate(opts.max_iter));
+        let infos = maybe_detach(py, work, || {
+            spherical_fill_uv_batch(
+                u_slice, v_slice, mu_ref, mv_ref, nt, nlat, nlon, &colat, &lon, &opts,
+            )
+        })
+        .map_err(PyValueError::new_err)?;
+        return return_fill_result(py, infos, return_info, opts.tol);
+    }
+
+    Err(PyValueError::new_err(
+        "spherical_poisson_fill_uv expects matching C-contiguous float32 or float64 writable NumPy arrays",
+    ))
+}
+
+fn parse_pl(pl: PyReadonlyArray1<'_, i64>) -> PyResult<Vec<usize>> {
+    let raw: Cow<'_, [i64]> = if pl.is_c_contiguous() {
+        Cow::Borrowed(pl.as_slice()?)
+    } else {
+        Cow::Owned(pl.as_array().iter().copied().collect())
+    };
+    raw.iter()
+        .map(|&v| usize::try_from(v).map_err(|_| PyValueError::new_err("pl entries must be >= 0")))
+        .collect()
+}
+
+/// Spherical-metric conservative solver on packed reduced Gaussian grids `(..., sum(pl))`
 /// (float32 or float64, C-contiguous).
 #[pyfunction]
-#[pyo3(signature = (grids, pl, colat_rad, masks=None, omega=None, tolerance=1e-5, itermax=1000, init_mode="zonal_mean", initial_value=0.0))]
+#[pyo3(signature = (
+    grids,
+    pl,
+    colat_rad,
+    masks=None,
+    omega=None,
+    tolerance=None,
+    itermax=None,
+    init_mode="zonal_mean",
+    initial_value=0.0,
+    method="harmonic",
+    tol=None,
+    max_iter=None,
+    length_scale_rad=None,
+    blend_alpha=0.5,
+    blend_length_rad=0.05,
+    return_info=false
+))]
 #[allow(clippy::too_many_arguments)]
 fn reduced_gaussian_poisson_fill<'py>(
     py: Python<'py>,
@@ -370,83 +774,71 @@ fn reduced_gaussian_poisson_fill<'py>(
     colat_rad: PyReadonlyArray1<'py, f64>,
     masks: Option<PyReadonlyArrayDyn<'py, i32>>,
     omega: Option<f64>,
-    tolerance: f64,
-    itermax: u32,
+    tolerance: Option<f64>,
+    itermax: Option<u32>,
     init_mode: &str,
     initial_value: f64,
-) -> PyResult<(Py<PyArray1<u32>>, Py<PyArray1<f64>>)> {
-    let pl_vec: Vec<usize> = pl
-        .as_slice()?
-        .iter()
-        .map(|&v| usize::try_from(v).map_err(|_| PyValueError::new_err("pl entries must be >= 0")))
-        .collect::<PyResult<Vec<_>>>()?;
+    method: &str,
+    tol: Option<&Bound<'py, PyAny>>,
+    max_iter: Option<&Bound<'py, PyAny>>,
+    length_scale_rad: Option<f64>,
+    blend_alpha: f64,
+    blend_length_rad: f64,
+    return_info: bool,
+) -> PyResult<Py<PyAny>> {
+    let pl_vec = parse_pl(pl)?;
     let npoints: usize = pl_vec.iter().sum();
-    let colat = colat_rad.as_slice()?;
-    let opts = SphericalOptions {
-        omega,
+    let colat = borrow_1d_f64(&colat_rad)?;
+    let opts = build_gridfill_options(
+        method,
+        init_mode,
+        initial_value,
+        tol,
         tolerance,
+        max_iter,
         itermax,
-        init_mode: match init_mode {
-            "zonal_mean" | "zonal" => InitMode::ZonalMean,
-            "zonal_linear" => InitMode::ZonalLinear,
-            "constant" => InitMode::Constant(initial_value),
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown init_mode '{other}'"
-                )))
-            }
-        },
-    };
-    let mask_vec: Option<Vec<i32>> = masks.as_ref().map(|m| m.as_array().iter().copied().collect());
-
-    let extract_nt = |shape: &[usize]| -> PyResult<usize> {
-        if shape.is_empty() || shape[shape.len() - 1] != npoints {
-            return Err(PyValueError::new_err(format!(
-                "reduced_gaussian_poisson_fill expects trailing dimension {npoints}, got {:?}",
-                shape
-            )));
-        }
-        Ok(shape[..shape.len() - 1].iter().product())
-    };
+        omega,
+        length_scale_rad,
+        blend_alpha,
+        blend_length_rad,
+    )?;
 
     if let Ok(mut g64) = grids.extract::<PyReadwriteArrayDyn<'py, f64>>() {
-        let shape = g64.shape().to_vec();
-        let nt = extract_nt(&shape)?;
-        if let Some(ref m_arr) = masks {
-            if m_arr.shape() != shape.as_slice() {
-                return Err(PyValueError::new_err("grids and masks shapes must match"));
-            }
+        if !g64.is_c_contiguous() {
+            return Err(PyValueError::new_err(
+                "reduced_gaussian_poisson_fill expects C-contiguous float32 or float64 writable NumPy array",
+            ));
         }
+        let shape = g64.shape().to_vec();
+        let nt = split_leading_reduced(&shape, npoints, "reduced_gaussian_poisson_fill")?;
+        let mask_cow = borrow_mask_dyn(&masks, &shape, 1)?;
         let g_slice = g64.as_slice_mut()?;
-        let m_ref = mask_vec.as_deref();
-        let (ni, rm) = maybe_detach(py, nt * npoints, || {
-            reduced_gaussian_poisson_fill_batch(g_slice, m_ref, nt, &pl_vec, colat, &opts)
+        let m_ref = mask_cow.as_deref();
+        let work = (nt * npoints).saturating_mul(iter_estimate(opts.max_iter));
+        let infos = maybe_detach(py, work, || {
+            reduced_gaussian_fill_batch(g_slice, m_ref, nt, &pl_vec, &colat, &opts)
         })
         .map_err(PyValueError::new_err)?;
-        return Ok((
-            PyArray1::from_vec(py, ni).unbind(),
-            PyArray1::from_vec(py, rm).unbind(),
-        ));
+        return return_fill_result(py, infos, return_info, opts.tol);
     }
 
     if let Ok(mut g32) = grids.extract::<PyReadwriteArrayDyn<'py, f32>>() {
-        let shape = g32.shape().to_vec();
-        let nt = extract_nt(&shape)?;
-        if let Some(ref m_arr) = masks {
-            if m_arr.shape() != shape.as_slice() {
-                return Err(PyValueError::new_err("grids and masks shapes must match"));
-            }
+        if !g32.is_c_contiguous() {
+            return Err(PyValueError::new_err(
+                "reduced_gaussian_poisson_fill expects C-contiguous float32 or float64 writable NumPy array",
+            ));
         }
+        let shape = g32.shape().to_vec();
+        let nt = split_leading_reduced(&shape, npoints, "reduced_gaussian_poisson_fill")?;
+        let mask_cow = borrow_mask_dyn(&masks, &shape, 1)?;
         let g_slice = g32.as_slice_mut()?;
-        let m_ref = mask_vec.as_deref();
-        let (ni, rm) = maybe_detach(py, nt * npoints, || {
-            reduced_gaussian_poisson_fill_batch(g_slice, m_ref, nt, &pl_vec, colat, &opts)
+        let m_ref = mask_cow.as_deref();
+        let work = (nt * npoints).saturating_mul(iter_estimate(opts.max_iter));
+        let infos = maybe_detach(py, work, || {
+            reduced_gaussian_fill_batch(g_slice, m_ref, nt, &pl_vec, &colat, &opts)
         })
         .map_err(PyValueError::new_err)?;
-        return Ok((
-            PyArray1::from_vec(py, ni).unbind(),
-            PyArray1::from_vec(py, rm).unbind(),
-        ));
+        return return_fill_result(py, infos, return_info, opts.tol);
     }
 
     Err(PyValueError::new_err(
@@ -454,12 +846,645 @@ fn reduced_gaussian_poisson_fill<'py>(
     ))
 }
 
+/// 3D Cartesian `(Vx, Vy, Vz)` tangent-projected vector wind fill on packed reduced Gaussian
+/// grids `(..., sum(pl))` (float32 or float64, C-contiguous).
+#[pyfunction]
+#[pyo3(signature = (
+    u,
+    v,
+    pl,
+    colat_rad,
+    lon_rad=None,
+    masks=None,
+    masks_u=None,
+    masks_v=None,
+    omega=None,
+    tol=None,
+    max_iter=None,
+    init_mode="zonal_mean",
+    initial_value=0.0,
+    method="harmonic",
+    length_scale_rad=None,
+    blend_alpha=0.5,
+    blend_length_rad=0.05,
+    return_info=false
+))]
+#[allow(clippy::too_many_arguments)]
+fn reduced_gaussian_poisson_fill_uv<'py>(
+    py: Python<'py>,
+    u: &Bound<'py, PyAny>,
+    v: &Bound<'py, PyAny>,
+    pl: PyReadonlyArray1<'py, i64>,
+    colat_rad: PyReadonlyArray1<'py, f64>,
+    lon_rad: Option<PyReadonlyArray1<'py, f64>>,
+    masks: Option<PyReadonlyArrayDyn<'py, i32>>,
+    masks_u: Option<PyReadonlyArrayDyn<'py, i32>>,
+    masks_v: Option<PyReadonlyArrayDyn<'py, i32>>,
+    omega: Option<f64>,
+    tol: Option<&Bound<'py, PyAny>>,
+    max_iter: Option<&Bound<'py, PyAny>>,
+    init_mode: &str,
+    initial_value: f64,
+    method: &str,
+    length_scale_rad: Option<f64>,
+    blend_alpha: f64,
+    blend_length_rad: f64,
+    return_info: bool,
+) -> PyResult<Py<PyAny>> {
+    let pl_vec = parse_pl(pl)?;
+    let npoints: usize = pl_vec.iter().sum();
+    let colat = borrow_1d_f64(&colat_rad)?;
+    let lon_cow = match lon_rad {
+        Some(ref l) => Some(borrow_1d_f64(l)?),
+        None => None,
+    };
+    let opts = build_gridfill_options(
+        method,
+        init_mode,
+        initial_value,
+        tol,
+        None,
+        max_iter,
+        None,
+        omega,
+        length_scale_rad,
+        blend_alpha,
+        blend_length_rad,
+    )?;
+
+    if let (Ok(mut u64), Ok(mut v64)) = (
+        u.extract::<PyReadwriteArrayDyn<'py, f64>>(),
+        v.extract::<PyReadwriteArrayDyn<'py, f64>>(),
+    ) {
+        if !u64.is_c_contiguous() || !v64.is_c_contiguous() {
+            return Err(PyValueError::new_err(
+                "reduced_gaussian_poisson_fill_uv expects C-contiguous float32 or float64 writable NumPy arrays",
+            ));
+        }
+        let shape = u64.shape().to_vec();
+        if v64.shape() != shape.as_slice() {
+            return Err(PyValueError::new_err("u and v shapes must match"));
+        }
+        let nt = split_leading_reduced(&shape, npoints, "reduced_gaussian_poisson_fill_uv")?;
+        let m_shared = borrow_mask_dyn(&masks, &shape, 1)?;
+        let m_u = borrow_mask_dyn(&masks_u, &shape, 1)?;
+        let m_v = borrow_mask_dyn(&masks_v, &shape, 1)?;
+        let mu_ref = m_u.as_deref().or(m_shared.as_deref());
+        let mv_ref = m_v.as_deref().or(m_shared.as_deref());
+        let u_slice = u64.as_slice_mut()?;
+        let v_slice = v64.as_slice_mut()?;
+        let work = (3 * nt * npoints).saturating_mul(iter_estimate(opts.max_iter));
+        let infos = maybe_detach(py, work, || {
+            reduced_gaussian_fill_uv_batch(
+                u_slice,
+                v_slice,
+                mu_ref,
+                mv_ref,
+                nt,
+                &pl_vec,
+                &colat,
+                lon_cow.as_deref(),
+                &opts,
+            )
+        })
+        .map_err(PyValueError::new_err)?;
+        return return_fill_result(py, infos, return_info, opts.tol);
+    }
+
+    if let (Ok(mut u32), Ok(mut v32)) = (
+        u.extract::<PyReadwriteArrayDyn<'py, f32>>(),
+        v.extract::<PyReadwriteArrayDyn<'py, f32>>(),
+    ) {
+        if !u32.is_c_contiguous() || !v32.is_c_contiguous() {
+            return Err(PyValueError::new_err(
+                "reduced_gaussian_poisson_fill_uv expects C-contiguous float32 or float64 writable NumPy arrays",
+            ));
+        }
+        let shape = u32.shape().to_vec();
+        if v32.shape() != shape.as_slice() {
+            return Err(PyValueError::new_err("u and v shapes must match"));
+        }
+        let nt = split_leading_reduced(&shape, npoints, "reduced_gaussian_poisson_fill_uv")?;
+        let m_shared = borrow_mask_dyn(&masks, &shape, 1)?;
+        let m_u = borrow_mask_dyn(&masks_u, &shape, 1)?;
+        let m_v = borrow_mask_dyn(&masks_v, &shape, 1)?;
+        let mu_ref = m_u.as_deref().or(m_shared.as_deref());
+        let mv_ref = m_v.as_deref().or(m_shared.as_deref());
+        let u_slice = u32.as_slice_mut()?;
+        let v_slice = v32.as_slice_mut()?;
+        let work = (3 * nt * npoints).saturating_mul(iter_estimate(opts.max_iter));
+        let infos = maybe_detach(py, work, || {
+            reduced_gaussian_fill_uv_batch(
+                u_slice,
+                v_slice,
+                mu_ref,
+                mv_ref,
+                nt,
+                &pl_vec,
+                &colat,
+                lon_cow.as_deref(),
+                &opts,
+            )
+        })
+        .map_err(PyValueError::new_err)?;
+        return return_fill_result(py, infos, return_info, opts.tol);
+    }
+
+    Err(PyValueError::new_err(
+        "reduced_gaussian_poisson_fill_uv expects matching C-contiguous float32 or float64 writable NumPy arrays",
+    ))
+}
+
+/// Reusable precomputed spherical regular/Gaussian grid-fill plan.
+#[pyclass(module = "skybornbackend._backend_rs.gridfill")]
+struct SphericalPlan {
+    inner: SphericalGridFillPlan,
+}
+
+#[pymethods]
+impl SphericalPlan {
+    #[new]
+    fn new(colat_rad: PyReadonlyArray1<'_, f64>, mask: PyReadonlyArray2<'_, i32>) -> PyResult<Self> {
+        let shape = mask.shape();
+        let (nlat, nlon) = (shape[0], shape[1]);
+        let colat = borrow_1d_f64(&colat_rad)?;
+        let mask_cow: Cow<'_, [i32]> = if mask.is_c_contiguous() {
+            Cow::Borrowed(mask.as_slice()?)
+        } else {
+            Cow::Owned(mask.as_array().iter().copied().collect())
+        };
+        let inner = SphericalGridFillPlan::new(nlat, nlon, &colat, &mask_cow)
+            .map_err(PyValueError::new_err)?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn nlat(&self) -> usize {
+        self.inner.nlat()
+    }
+
+    #[getter]
+    fn nlon(&self) -> usize {
+        self.inner.nlon()
+    }
+
+    #[getter]
+    fn gap_radius(&self) -> u32 {
+        self.inner.gap_radius()
+    }
+
+    #[getter]
+    fn n_missing(&self) -> usize {
+        self.inner.n_missing()
+    }
+
+    #[pyo3(signature = (
+        grids,
+        method="harmonic",
+        init_mode="zonal_mean",
+        initial_value=0.0,
+        tol=None,
+        max_iter=None,
+        omega=None,
+        length_scale_rad=None,
+        blend_alpha=0.5,
+        blend_length_rad=0.05,
+        return_info=false
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn fill<'py>(
+        &self,
+        py: Python<'py>,
+        grids: &Bound<'py, PyAny>,
+        method: &str,
+        init_mode: &str,
+        initial_value: f64,
+        tol: Option<&Bound<'py, PyAny>>,
+        max_iter: Option<&Bound<'py, PyAny>>,
+        omega: Option<f64>,
+        length_scale_rad: Option<f64>,
+        blend_alpha: f64,
+        blend_length_rad: f64,
+        return_info: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let opts = build_gridfill_options(
+            method,
+            init_mode,
+            initial_value,
+            tol,
+            None,
+            max_iter,
+            None,
+            omega,
+            length_scale_rad,
+            blend_alpha,
+            blend_length_rad,
+        )?;
+        let expected_lat = self.inner.nlat();
+        let expected_lon = self.inner.nlon();
+
+        if let Ok(mut g64) = grids.extract::<PyReadwriteArrayDyn<'py, f64>>() {
+            if !g64.is_c_contiguous() {
+                return Err(PyValueError::new_err(
+                    "SphericalPlan.fill expects C-contiguous float32 or float64 writable NumPy array",
+                ));
+            }
+            let shape = g64.shape().to_vec();
+            let (nt, nlat, nlon) = split_leading_spatial(&shape, "SphericalPlan.fill")?;
+            if nlat != expected_lat || nlon != expected_lon {
+                return Err(PyValueError::new_err(format!(
+                    "expected trailing shape ({expected_lat}, {expected_lon}), got ({nlat}, {nlon})"
+                )));
+            }
+            let g_slice = g64.as_slice_mut()?;
+            let work = (nt * nlat * nlon).saturating_mul(iter_estimate(opts.max_iter));
+            let infos = maybe_detach(py, work, || self.inner.fill_batch(g_slice, nt, &opts))
+                .map_err(PyValueError::new_err)?;
+            return return_fill_result(py, infos, return_info, opts.tol);
+        }
+
+        if let Ok(mut g32) = grids.extract::<PyReadwriteArrayDyn<'py, f32>>() {
+            if !g32.is_c_contiguous() {
+                return Err(PyValueError::new_err(
+                    "SphericalPlan.fill expects C-contiguous float32 or float64 writable NumPy array",
+                ));
+            }
+            let shape = g32.shape().to_vec();
+            let (nt, nlat, nlon) = split_leading_spatial(&shape, "SphericalPlan.fill")?;
+            if nlat != expected_lat || nlon != expected_lon {
+                return Err(PyValueError::new_err(format!(
+                    "expected trailing shape ({expected_lat}, {expected_lon}), got ({nlat}, {nlon})"
+                )));
+            }
+            let g_slice = g32.as_slice_mut()?;
+            let work = (nt * nlat * nlon).saturating_mul(iter_estimate(opts.max_iter));
+            let infos = maybe_detach(py, work, || self.inner.fill_batch(g_slice, nt, &opts))
+                .map_err(PyValueError::new_err)?;
+            return return_fill_result(py, infos, return_info, opts.tol);
+        }
+
+        Err(PyValueError::new_err(
+            "SphericalPlan.fill expects C-contiguous float32 or float64 writable NumPy array",
+        ))
+    }
+
+    #[pyo3(signature = (
+        u,
+        v,
+        lon_rad,
+        method="harmonic",
+        init_mode="zonal_mean",
+        initial_value=0.0,
+        tol=None,
+        max_iter=None,
+        omega=None,
+        length_scale_rad=None,
+        blend_alpha=0.5,
+        blend_length_rad=0.05,
+        return_info=false
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn fill_uv<'py>(
+        &self,
+        py: Python<'py>,
+        u: &Bound<'py, PyAny>,
+        v: &Bound<'py, PyAny>,
+        lon_rad: PyReadonlyArray1<'py, f64>,
+        method: &str,
+        init_mode: &str,
+        initial_value: f64,
+        tol: Option<&Bound<'py, PyAny>>,
+        max_iter: Option<&Bound<'py, PyAny>>,
+        omega: Option<f64>,
+        length_scale_rad: Option<f64>,
+        blend_alpha: f64,
+        blend_length_rad: f64,
+        return_info: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let lon = borrow_1d_f64(&lon_rad)?;
+        let opts = build_gridfill_options(
+            method,
+            init_mode,
+            initial_value,
+            tol,
+            None,
+            max_iter,
+            None,
+            omega,
+            length_scale_rad,
+            blend_alpha,
+            blend_length_rad,
+        )?;
+        let expected_lat = self.inner.nlat();
+        let expected_lon = self.inner.nlon();
+
+        if let (Ok(mut u64), Ok(mut v64)) = (
+            u.extract::<PyReadwriteArrayDyn<'py, f64>>(),
+            v.extract::<PyReadwriteArrayDyn<'py, f64>>(),
+        ) {
+            if !u64.is_c_contiguous() || !v64.is_c_contiguous() {
+                return Err(PyValueError::new_err(
+                    "SphericalPlan.fill_uv expects C-contiguous float32 or float64 writable NumPy arrays",
+                ));
+            }
+            let shape = u64.shape().to_vec();
+            if v64.shape() != shape.as_slice() {
+                return Err(PyValueError::new_err("u and v shapes must match"));
+            }
+            let (nt, nlat, nlon) = split_leading_spatial(&shape, "SphericalPlan.fill_uv")?;
+            if nlat != expected_lat || nlon != expected_lon {
+                return Err(PyValueError::new_err(format!(
+                    "expected trailing shape ({expected_lat}, {expected_lon}), got ({nlat}, {nlon})"
+                )));
+            }
+            let u_slice = u64.as_slice_mut()?;
+            let v_slice = v64.as_slice_mut()?;
+            let work = (3 * nt * nlat * nlon).saturating_mul(iter_estimate(opts.max_iter));
+            let infos = maybe_detach(py, work, || {
+                self.inner.fill_uv_batch(u_slice, v_slice, &lon, nt, &opts)
+            })
+            .map_err(PyValueError::new_err)?;
+            return return_fill_result(py, infos, return_info, opts.tol);
+        }
+
+        if let (Ok(mut u32), Ok(mut v32)) = (
+            u.extract::<PyReadwriteArrayDyn<'py, f32>>(),
+            v.extract::<PyReadwriteArrayDyn<'py, f32>>(),
+        ) {
+            if !u32.is_c_contiguous() || !v32.is_c_contiguous() {
+                return Err(PyValueError::new_err(
+                    "SphericalPlan.fill_uv expects C-contiguous float32 or float64 writable NumPy arrays",
+                ));
+            }
+            let shape = u32.shape().to_vec();
+            if v32.shape() != shape.as_slice() {
+                return Err(PyValueError::new_err("u and v shapes must match"));
+            }
+            let (nt, nlat, nlon) = split_leading_spatial(&shape, "SphericalPlan.fill_uv")?;
+            if nlat != expected_lat || nlon != expected_lon {
+                return Err(PyValueError::new_err(format!(
+                    "expected trailing shape ({expected_lat}, {expected_lon}), got ({nlat}, {nlon})"
+                )));
+            }
+            let u_slice = u32.as_slice_mut()?;
+            let v_slice = v32.as_slice_mut()?;
+            let work = (3 * nt * nlat * nlon).saturating_mul(iter_estimate(opts.max_iter));
+            let infos = maybe_detach(py, work, || {
+                self.inner.fill_uv_batch(u_slice, v_slice, &lon, nt, &opts)
+            })
+            .map_err(PyValueError::new_err)?;
+            return return_fill_result(py, infos, return_info, opts.tol);
+        }
+
+        Err(PyValueError::new_err(
+            "SphericalPlan.fill_uv expects matching C-contiguous float32 or float64 writable NumPy arrays",
+        ))
+    }
+}
+
+/// Reusable precomputed reduced Gaussian grid-fill plan.
+#[pyclass(module = "skybornbackend._backend_rs.gridfill")]
+struct ReducedPlan {
+    inner: ReducedGridFillPlan,
+}
+
+#[pymethods]
+impl ReducedPlan {
+    #[new]
+    fn new(
+        pl: PyReadonlyArray1<'_, i64>,
+        colat_rad: PyReadonlyArray1<'_, f64>,
+        mask: PyReadonlyArray1<'_, i32>,
+    ) -> PyResult<Self> {
+        let pl_vec = parse_pl(pl)?;
+        let colat = borrow_1d_f64(&colat_rad)?;
+        let mask_cow: Cow<'_, [i32]> = if mask.is_c_contiguous() {
+            Cow::Borrowed(mask.as_slice()?)
+        } else {
+            Cow::Owned(mask.as_array().iter().copied().collect())
+        };
+        let inner = ReducedGridFillPlan::new(&pl_vec, &colat, &mask_cow)
+            .map_err(PyValueError::new_err)?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn nlat(&self) -> usize {
+        self.inner.nlat()
+    }
+
+    #[getter]
+    fn npoints(&self) -> usize {
+        self.inner.npoints()
+    }
+
+    #[getter]
+    fn gap_radius(&self) -> u32 {
+        self.inner.gap_radius()
+    }
+
+    #[getter]
+    fn n_missing(&self) -> usize {
+        self.inner.n_missing()
+    }
+
+    #[pyo3(signature = (
+        grids,
+        method="harmonic",
+        init_mode="zonal_mean",
+        initial_value=0.0,
+        tol=None,
+        max_iter=None,
+        omega=None,
+        length_scale_rad=None,
+        blend_alpha=0.5,
+        blend_length_rad=0.05,
+        return_info=false
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn fill<'py>(
+        &self,
+        py: Python<'py>,
+        grids: &Bound<'py, PyAny>,
+        method: &str,
+        init_mode: &str,
+        initial_value: f64,
+        tol: Option<&Bound<'py, PyAny>>,
+        max_iter: Option<&Bound<'py, PyAny>>,
+        omega: Option<f64>,
+        length_scale_rad: Option<f64>,
+        blend_alpha: f64,
+        blend_length_rad: f64,
+        return_info: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let opts = build_gridfill_options(
+            method,
+            init_mode,
+            initial_value,
+            tol,
+            None,
+            max_iter,
+            None,
+            omega,
+            length_scale_rad,
+            blend_alpha,
+            blend_length_rad,
+        )?;
+        let npoints = self.inner.npoints();
+
+        if let Ok(mut g64) = grids.extract::<PyReadwriteArrayDyn<'py, f64>>() {
+            if !g64.is_c_contiguous() {
+                return Err(PyValueError::new_err(
+                    "ReducedPlan.fill expects C-contiguous float32 or float64 writable NumPy array",
+                ));
+            }
+            let shape = g64.shape().to_vec();
+            let nt = split_leading_reduced(&shape, npoints, "ReducedPlan.fill")?;
+            let g_slice = g64.as_slice_mut()?;
+            let work = (nt * npoints).saturating_mul(iter_estimate(opts.max_iter));
+            let infos = maybe_detach(py, work, || self.inner.fill_batch(g_slice, nt, &opts))
+                .map_err(PyValueError::new_err)?;
+            return return_fill_result(py, infos, return_info, opts.tol);
+        }
+
+        if let Ok(mut g32) = grids.extract::<PyReadwriteArrayDyn<'py, f32>>() {
+            if !g32.is_c_contiguous() {
+                return Err(PyValueError::new_err(
+                    "ReducedPlan.fill expects C-contiguous float32 or float64 writable NumPy array",
+                ));
+            }
+            let shape = g32.shape().to_vec();
+            let nt = split_leading_reduced(&shape, npoints, "ReducedPlan.fill")?;
+            let g_slice = g32.as_slice_mut()?;
+            let work = (nt * npoints).saturating_mul(iter_estimate(opts.max_iter));
+            let infos = maybe_detach(py, work, || self.inner.fill_batch(g_slice, nt, &opts))
+                .map_err(PyValueError::new_err)?;
+            return return_fill_result(py, infos, return_info, opts.tol);
+        }
+
+        Err(PyValueError::new_err(
+            "ReducedPlan.fill expects C-contiguous float32 or float64 writable NumPy array",
+        ))
+    }
+
+    #[pyo3(signature = (
+        u,
+        v,
+        lon_rad=None,
+        method="harmonic",
+        init_mode="zonal_mean",
+        initial_value=0.0,
+        tol=None,
+        max_iter=None,
+        omega=None,
+        length_scale_rad=None,
+        blend_alpha=0.5,
+        blend_length_rad=0.05,
+        return_info=false
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn fill_uv<'py>(
+        &self,
+        py: Python<'py>,
+        u: &Bound<'py, PyAny>,
+        v: &Bound<'py, PyAny>,
+        lon_rad: Option<PyReadonlyArray1<'py, f64>>,
+        method: &str,
+        init_mode: &str,
+        initial_value: f64,
+        tol: Option<&Bound<'py, PyAny>>,
+        max_iter: Option<&Bound<'py, PyAny>>,
+        omega: Option<f64>,
+        length_scale_rad: Option<f64>,
+        blend_alpha: f64,
+        blend_length_rad: f64,
+        return_info: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let lon_cow = match lon_rad {
+            Some(ref l) => Some(borrow_1d_f64(l)?),
+            None => None,
+        };
+        let opts = build_gridfill_options(
+            method,
+            init_mode,
+            initial_value,
+            tol,
+            None,
+            max_iter,
+            None,
+            omega,
+            length_scale_rad,
+            blend_alpha,
+            blend_length_rad,
+        )?;
+        let npoints = self.inner.npoints();
+
+        if let (Ok(mut u64), Ok(mut v64)) = (
+            u.extract::<PyReadwriteArrayDyn<'py, f64>>(),
+            v.extract::<PyReadwriteArrayDyn<'py, f64>>(),
+        ) {
+            if !u64.is_c_contiguous() || !v64.is_c_contiguous() {
+                return Err(PyValueError::new_err(
+                    "ReducedPlan.fill_uv expects C-contiguous float32 or float64 writable NumPy arrays",
+                ));
+            }
+            let shape = u64.shape().to_vec();
+            if v64.shape() != shape.as_slice() {
+                return Err(PyValueError::new_err("u and v shapes must match"));
+            }
+            let nt = split_leading_reduced(&shape, npoints, "ReducedPlan.fill_uv")?;
+            let u_slice = u64.as_slice_mut()?;
+            let v_slice = v64.as_slice_mut()?;
+            let work = (3 * nt * npoints).saturating_mul(iter_estimate(opts.max_iter));
+            let infos = maybe_detach(py, work, || {
+                self.inner
+                    .fill_uv_batch(u_slice, v_slice, lon_cow.as_deref(), nt, &opts)
+            })
+            .map_err(PyValueError::new_err)?;
+            return return_fill_result(py, infos, return_info, opts.tol);
+        }
+
+        if let (Ok(mut u32), Ok(mut v32)) = (
+            u.extract::<PyReadwriteArrayDyn<'py, f32>>(),
+            v.extract::<PyReadwriteArrayDyn<'py, f32>>(),
+        ) {
+            if !u32.is_c_contiguous() || !v32.is_c_contiguous() {
+                return Err(PyValueError::new_err(
+                    "ReducedPlan.fill_uv expects C-contiguous float32 or float64 writable NumPy arrays",
+                ));
+            }
+            let shape = u32.shape().to_vec();
+            if v32.shape() != shape.as_slice() {
+                return Err(PyValueError::new_err("u and v shapes must match"));
+            }
+            let nt = split_leading_reduced(&shape, npoints, "ReducedPlan.fill_uv")?;
+            let u_slice = u32.as_slice_mut()?;
+            let v_slice = v32.as_slice_mut()?;
+            let work = (3 * nt * npoints).saturating_mul(iter_estimate(opts.max_iter));
+            let infos = maybe_detach(py, work, || {
+                self.inner
+                    .fill_uv_batch(u_slice, v_slice, lon_cow.as_deref(), nt, &opts)
+            })
+            .map_err(PyValueError::new_err)?;
+            return return_fill_result(py, infos, return_info, opts.tol);
+        }
+
+        Err(PyValueError::new_err(
+            "ReducedPlan.fill_uv expects matching C-contiguous float32 or float64 writable NumPy arrays",
+        ))
+    }
+}
+
 pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let m = PyModule::new(parent.py(), "gridfill")?;
     m.add_function(wrap_pyfunction!(poisson_fill_grids, &m)?)?;
     m.add_function(wrap_pyfunction!(poisson_fill_corder, &m)?)?;
     m.add_function(wrap_pyfunction!(spherical_poisson_fill, &m)?)?;
+    m.add_function(wrap_pyfunction!(spherical_poisson_fill_uv, &m)?)?;
     m.add_function(wrap_pyfunction!(reduced_gaussian_poisson_fill, &m)?)?;
+    m.add_function(wrap_pyfunction!(reduced_gaussian_poisson_fill_uv, &m)?)?;
+    m.add_class::<SphericalPlan>()?;
+    m.add_class::<ReducedPlan>()?;
     parent.add_submodule(&m)?;
     Ok(())
 }
