@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "skyborn-backend"
-version = "0.2.0.dev0"
+version = "0.2.0"
 description = "Pure-Rust computational kernels for Skyborn"
 readme = "README.md"
 authors = [{ name = "Qianye Su", email = "suqianye2000@gmail.com" }]

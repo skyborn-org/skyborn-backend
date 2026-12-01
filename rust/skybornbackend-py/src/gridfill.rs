@@ -1,4 +1,4 @@
-//! PyO3 bindings for `skyborn-gridfill` (legacy Dawson parity + spherical regular/Gaussian/reduced,
+//! PyO3 bindings for `skyborn-gridfill` (planar 5-point Poisson SOR + spherical regular/Gaussian/reduced,
 //! layered PDE methods, 3D Cartesian vector wind, and reusable plans).
 
 use std::borrow::Cow;
@@ -10,9 +10,9 @@ use numpy::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
-use skyborn_gridfill::dawson::{
+use skyborn_gridfill::poisson::{
     poisson_fill_corder as rs_poisson_fill_corder, poisson_fill_grids_strided,
-    poisson_fill_slice_inplace_with_const, DawsonOptions,
+    poisson_fill_slice_inplace_with_const, PoissonOptions,
 };
 use skyborn_gridfill::reduced::{
     reduced_gaussian_fill_batch, reduced_gaussian_fill_uv_batch, ReducedGridFillPlan,
@@ -293,7 +293,7 @@ fn poisson_fill_grids<'py>(
         )));
     }
 
-    let opts = DawsonOptions {
+    let opts = PoissonOptions {
         relaxc,
         tolerance,
         itermax,
@@ -439,7 +439,7 @@ fn split_leading_reduced(shape: &[usize], npoints: usize, op: &str) -> PyResult<
     Ok(shape[..shape.len() - 1].iter().product())
 }
 
-/// Zero-copy C-order Dawson Poisson SOR on `(..., nlat, nlon)` float32/float64 grids.
+/// Zero-copy C-order planar 5-point Poisson SOR on `(..., nlat, nlon)` float32/float64 grids.
 #[pyfunction]
 #[pyo3(signature = (grids, masks=None, relaxc=0.6, tolerance=1e-4, itermax=500, cyclic=true, init_mode="zonal_mean", initial_value=0.0))]
 #[allow(clippy::too_many_arguments)]
@@ -454,7 +454,7 @@ fn poisson_fill_corder<'py>(
     init_mode: &str,
     initial_value: f64,
 ) -> PyResult<(Py<PyArray1<u32>>, Py<PyArray1<f64>>)> {
-    let opts = DawsonOptions {
+    let opts = PoissonOptions {
         relaxc,
         tolerance,
         itermax,

@@ -1,4 +1,4 @@
-"""Comprehensive v2 tests for skyborn-backend gridfill (Dawson parity + dynamic PDE + UV + plans)."""
+"""Comprehensive v2 tests for skyborn-backend gridfill (Poisson SOR parity + dynamic PDE + UV + plans)."""
 
 from __future__ import annotations
 
@@ -106,14 +106,14 @@ def _lap_fd_sphere(field: np.ndarray, colat_rad: np.ndarray) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# 1. Dawson v0.1.0 Cython exact differential parity (single & shared-mask batch)
+# 1. Planar 5-point Poisson SOR v0.1.0 Cython differential parity (single & shared-mask batch)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("ngrid", [1, 4, 9])
 @pytest.mark.parametrize("cyclic", [0, 1])
 @pytest.mark.parametrize("shared_mask", [True, False])
-def test_dawson_shared_and_varying_mask_oracle_parity(ngrid, cyclic, shared_mask):
+def test_poisson_shared_and_varying_mask_oracle_parity(ngrid, cyclic, shared_mask):
     oracle = _load_oracle("gridfill/_gridfill*.so")
     rng = np.random.default_rng(100 + ngrid * 7 + cyclic)
     nlat, nlon = 24, 48
@@ -153,7 +153,7 @@ def test_dawson_shared_and_varying_mask_oracle_parity(ngrid, cyclic, shared_mask
     assert np.max(np.abs(np.transpose(c_r, (1, 2, 0)) - g_o)) <= 1e-13
 
 
-def test_dawson_edge_cases_all_masked_zero_missing_and_noncontig():
+def test_poisson_edge_cases_all_masked_zero_missing_and_noncontig():
     oracle = _load_oracle("gridfill/_gridfill*.so")
     nlat, nlon, ngrid = 16, 32, 4
     rng = np.random.default_rng(7)
