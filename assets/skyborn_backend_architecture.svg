@@ -1,0 +1,137 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="572" viewBox="0 0 880 572">
+  <title>skyborn-backend Pure-Rust Workspace &amp; Python Extension Architecture</title>
+  <defs>
+    <marker id="arrow-down" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8 5 L 1 8.5 z" fill="#1D4E89"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="880" height="572" rx="12" fill="#ffffff"/>
+  <rect x="16" y="10" width="848" height="52" rx="9" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="30" y="32" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#0f172a">Pure-Rust Workspace &amp; Python Extension Architecture</text>
+  <text x="30" y="50" font-family="Arial, Helvetica, sans-serif" font-size="11" fill="#475569">skyborn-backend v0.2.1 · 7 Cargo crates compiled via PyO3 + maturin into one self-contained _backend_rs binary</text>
+  <rect x="734" y="21" width="116" height="26" rx="13" fill="#e8f1fa" stroke="#1D4E89" stroke-width="1"/>
+  <text x="792" y="38" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.5" font-weight="700" fill="#1D4E89">Zero C / Fortran</text>
+  <rect x="16" y="74" width="848" height="96" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="30" y="94" font-family="Arial, Helvetica, sans-serif" font-size="11.5" font-weight="700" fill="#1D4E89">1. Python Package Layer (src/skybornbackend/)</text>
+  <text x="850" y="94" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.2" fill="#475569">Typed via _backend_rs.pyi · Runtime dep: numpy &gt;= 1.24</text>
+  <rect x="28" y="103" width="224" height="56" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="28" y="103" width="4" height="56" rx="2" fill="#1D4E89"/>
+  <text x="41" y="121" font-family="Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#0f172a">skybornbackend.gridfill</text>
+  <text x="41" y="136" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#334155">Poisson, Biharmonic &amp; Screened-Poisson</text>
+  <text x="41" y="150" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#64748b">SphericalPlan · ReducedPlan · UV winds</text>
+  <rect x="264" y="103" width="286" height="56" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="264" y="103" width="4" height="56" rx="2" fill="#2E86AB"/>
+  <text x="277" y="121" font-family="Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#0f172a">skybornbackend.interp</text>
+  <text x="277" y="136" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#334155">Vertical hybrid/pressure/isentropic kernels</text>
+  <text x="277" y="150" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#64748b">regrid (bilinear/conserving) · rcm · triple2grid</text>
+  <rect x="562" y="103" width="290" height="56" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="562" y="103" width="4" height="56" rx="2" fill="#1B9E77"/>
+  <text x="575" y="121" font-family="Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#0f172a">skybornbackend.calc</text>
+  <text x="575" y="136" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#334155">GPI · CAPE/DCAPE/SRH · Mann–Kendall</text>
+  <text x="575" y="150" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#64748b">Causality · Lanczos · Geostrophic · Growth Rate</text>
+  <line x1="140" y1="170" x2="140" y2="188" stroke="#1D4E89" stroke-width="1.6" marker-end="url(#arrow-down)"/>
+  <line x1="407" y1="170" x2="407" y2="188" stroke="#1D4E89" stroke-width="1.6" marker-end="url(#arrow-down)"/>
+  <line x1="707" y1="170" x2="707" y2="188" stroke="#1D4E89" stroke-width="1.6" marker-end="url(#arrow-down)"/>
+  <rect x="16" y="192" width="848" height="74" rx="10" fill="#eef6fc" stroke="#2E86AB" stroke-width="1.2"/>
+  <text x="30" y="213" font-family="Arial, Helvetica, sans-serif" font-size="12" font-weight="700" fill="#1D4E89">2. Unified PyO3 FFI Bridge (rust/skybornbackend-py → _backend_rs)</text>
+  <text x="850" y="213" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#2E86AB">PyO3 0.30 · rust-numpy 0.30</text>
+  <rect x="30" y="225" width="198" height="28" rx="14" fill="#ffffff" stroke="#1D4E89" stroke-width="1"/>
+  <text x="129.0" y="243" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.3" font-weight="700" fill="#1D4E89">17 sys.modules Submodules</text>
+  <rect x="238" y="225" width="206" height="28" rx="14" fill="#ffffff" stroke="#2E86AB" stroke-width="1"/>
+  <text x="341.0" y="243" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.3" font-weight="700" fill="#2E86AB">Adaptive GIL Detach (≥ 16,384)</text>
+  <rect x="454" y="225" width="212" height="28" rx="14" fill="#ffffff" stroke="#1B9E77" stroke-width="1"/>
+  <text x="560.0" y="243" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.3" font-weight="700" fill="#1B9E77">Zero-Copy f32/f64 C &amp; F Strides</text>
+  <rect x="676" y="225" width="174" height="28" rx="14" fill="#ffffff" stroke="#D95F02" stroke-width="1"/>
+  <text x="763.0" y="243" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.3" font-weight="700" fill="#D95F02">Rayon Work-Stealing</text>
+  <line x1="106" y1="266" x2="106" y2="284" stroke="#1D4E89" stroke-width="1.6" marker-end="url(#arrow-down)"/>
+  <line x1="273" y1="266" x2="273" y2="284" stroke="#1D4E89" stroke-width="1.6" marker-end="url(#arrow-down)"/>
+  <line x1="440" y1="266" x2="440" y2="284" stroke="#1D4E89" stroke-width="1.6" marker-end="url(#arrow-down)"/>
+  <line x1="607" y1="266" x2="607" y2="284" stroke="#1D4E89" stroke-width="1.6" marker-end="url(#arrow-down)"/>
+  <line x1="774" y1="266" x2="774" y2="284" stroke="#1D4E89" stroke-width="1.6" marker-end="url(#arrow-down)"/>
+  <rect x="16" y="288" width="848" height="208" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="30" y="308" font-family="Arial, Helvetica, sans-serif" font-size="11.5" font-weight="700" fill="#1D4E89">3. Pure-Rust Numerical Workspace Crates (rust/skyborn-*)</text>
+  <text x="850" y="308" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.2" fill="#475569">Cargo workspace · Edition 2021 · Fat LTO</text>
+  <rect x="28" y="318" width="156" height="128" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <path d="M 35 318 H 177 Q 184 318 184 325 V 329 H 28 V 325 Q 28 318 35 318 Z" fill="#1D4E89"/>
+  <text x="106.0" y="346" text-anchor="middle" font-family="Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#0f172a">skyborn-gridfill</text>
+  <text x="106.0" y="361" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.5" font-weight="700" fill="#1D4E89">Gap-Filling PDEs</text>
+  <line x1="40" y1="369" x2="172" y2="369" stroke="#e2e8f0" stroke-width="1"/>
+  <circle cx="43" cy="382" r="2.2" fill="#1D4E89"/>
+  <text x="51" y="385" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#334155">Planar Poisson SOR</text>
+  <circle cx="43" cy="398" r="2.2" fill="#1D4E89"/>
+  <text x="51" y="401" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#334155">Spherical FVM + PCG</text>
+  <circle cx="43" cy="414" r="2.2" fill="#1D4E89"/>
+  <text x="51" y="417" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#334155">Reduced Gaussian</text>
+  <circle cx="43" cy="430" r="2.2" fill="#1D4E89"/>
+  <text x="51" y="433" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#334155">3D Cartesian UV</text>
+  <rect x="195" y="318" width="156" height="128" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <path d="M 202 318 H 344 Q 351 318 351 325 V 329 H 195 V 325 Q 195 318 202 318 Z" fill="#2E86AB"/>
+  <text x="273.0" y="346" text-anchor="middle" font-family="Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#0f172a">skyborn-interp</text>
+  <text x="273.0" y="361" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.5" font-weight="700" fill="#2E86AB">Regridding &amp; Vertical</text>
+  <line x1="207" y1="369" x2="339" y2="369" stroke="#e2e8f0" stroke-width="1"/>
+  <circle cx="210" cy="382" r="2.2" fill="#2E86AB"/>
+  <text x="218" y="385" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#334155">vinth2p hybrid-sigma</text>
+  <circle cx="210" cy="398" r="2.2" fill="#2E86AB"/>
+  <text x="218" y="401" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#334155">int2p &amp; isentropic</text>
+  <circle cx="210" cy="414" r="2.2" fill="#2E86AB"/>
+  <text x="218" y="417" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#334155">Bilinear &amp; Conserv.</text>
+  <circle cx="210" cy="430" r="2.2" fill="#2E86AB"/>
+  <text x="218" y="433" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#334155">rcm2rgrid / triple</text>
+  <rect x="362" y="318" width="156" height="128" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <path d="M 369 318 H 511 Q 518 318 518 325 V 329 H 362 V 325 Q 362 318 369 318 Z" fill="#1B9E77"/>
+  <text x="440.0" y="346" text-anchor="middle" font-family="Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#0f172a">skyborn-stats</text>
+  <text x="440.0" y="361" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.5" font-weight="700" fill="#1B9E77">Climate Time Series</text>
+  <line x1="374" y1="369" x2="506" y2="369" stroke="#e2e8f0" stroke-width="1"/>
+  <circle cx="377" cy="382" r="2.2" fill="#1B9E77"/>
+  <text x="385" y="385" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#334155">Mann–Kendall v2</text>
+  <circle cx="377" cy="398" r="2.2" fill="#1B9E77"/>
+  <text x="385" y="401" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#334155">Sen's slope &amp; ties</text>
+  <circle cx="377" cy="414" r="2.2" fill="#1B9E77"/>
+  <text x="385" y="417" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#334155">Liang–Kleeman flow</text>
+  <circle cx="377" cy="430" r="2.2" fill="#1B9E77"/>
+  <text x="385" y="433" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#334155">Lanczos 1D/2D/3D</text>
+  <rect x="529" y="318" width="156" height="128" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <path d="M 536 318 H 678 Q 685 318 685 325 V 329 H 529 V 325 Q 529 318 536 318 Z" fill="#D95F02"/>
+  <text x="607.0" y="346" text-anchor="middle" font-family="Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#0f172a">skyborn-thermo</text>
+  <text x="607.0" y="361" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.5" font-weight="700" fill="#D95F02">Convection &amp; TC PI</text>
+  <line x1="541" y1="369" x2="673" y2="369" stroke="#e2e8f0" stroke-width="1"/>
+  <circle cx="544" cy="382" r="2.2" fill="#D95F02"/>
+  <text x="552" y="385" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#334155">Emanuel GPI / PCmin</text>
+  <circle cx="544" cy="398" r="2.2" fill="#D95F02"/>
+  <text x="552" y="401" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#334155">CAPE / CIN / MUCAPE</text>
+  <circle cx="544" cy="414" r="2.2" fill="#D95F02"/>
+  <text x="552" y="417" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#334155">Downdraft DCAPE</text>
+  <circle cx="544" cy="430" r="2.2" fill="#D95F02"/>
+  <text x="552" y="433" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#334155">Storm-Rel. Helicity</text>
+  <rect x="696" y="318" width="156" height="128" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <path d="M 703 318 H 845 Q 852 318 852 325 V 329 H 696 V 325 Q 696 318 703 318 Z" fill="#334155"/>
+  <text x="774.0" y="346" text-anchor="middle" font-family="Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#0f172a">skyborn-dynamics</text>
+  <text x="774.0" y="361" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.5" font-weight="700" fill="#334155">Geophysical Fluid</text>
+  <line x1="708" y1="369" x2="840" y2="369" stroke="#e2e8f0" stroke-width="1"/>
+  <circle cx="711" cy="382" r="2.2" fill="#334155"/>
+  <text x="719" y="385" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#334155">Geostrophic 2D–4D</text>
+  <circle cx="711" cy="398" r="2.2" fill="#334155"/>
+  <text x="719" y="401" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#334155">WMO Tropopause</text>
+  <circle cx="711" cy="414" r="2.2" fill="#334155"/>
+  <text x="719" y="417" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#334155">Eady Baroclinic QZ</text>
+  <circle cx="711" cy="430" r="2.2" fill="#334155"/>
+  <text x="719" y="433" font-family="Arial, Helvetica, sans-serif" font-size="9.6" fill="#334155">Barotropic Growth</text>
+  <rect x="28" y="454" width="824" height="32" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1"/>
+  <rect x="28" y="454" width="6" height="32" rx="2" fill="#1D4E89"/>
+  <text x="44" y="474" font-family="Menlo, Consolas, monospace" font-size="10.8" font-weight="700" fill="#1D4E89">skyborn-core</text>
+  <text x="148" y="474" font-family="Arial, Helvetica, sans-serif" font-size="10.2" fill="#334155">Shared BackendFloat (f32 / f64 generic traits) · PAR_WORK_THRESHOLD = 16,384 · Zero external C/Fortran libs</text>
+  <rect x="748" y="460" width="94" height="20" rx="10" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
+  <text x="795" y="474" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.8" font-weight="700" fill="#1B9E77">rayon 1.12</text>
+  <rect x="16" y="506" width="848" height="54" rx="9" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="30" y="527" font-family="Arial, Helvetica, sans-serif" font-size="11.5" font-weight="700" fill="#0f172a">Prebuilt Binary Wheels (maturin --profile dist)</text>
+  <text x="30" y="546" font-family="Arial, Helvetica, sans-serif" font-size="10" fill="#475569">Self-contained .so / .pyd · No compiler or runtime library setup</text>
+  <rect x="430" y="519" width="102" height="28" rx="6" fill="#e8f1fa" stroke="#1D4E89" stroke-width="1"/>
+  <text x="481.0" y="537" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">Python 3.9–3.15</text>
+  <rect x="540" y="519" width="126" height="28" rx="6" fill="#ecfdf5" stroke="#1B9E77" stroke-width="1"/>
+  <text x="603.0" y="537" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1B9E77">manylinux2014 x86_64</text>
+  <rect x="674" y="519" width="100" height="28" rx="6" fill="#eef6fc" stroke="#2E86AB" stroke-width="1"/>
+  <text x="724.0" y="537" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#2E86AB">macOS arm64/x64</text>
+  <rect x="782" y="519" width="72" height="28" rx="6" fill="#fff7ed" stroke="#D95F02" stroke-width="1"/>
+  <text x="818.0" y="537" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#D95F02">win_amd64</text>
+</svg>
