@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="1028" viewBox="0 0 880 1028">
-  <title>skyborn-backend v0.2.1 Observed Pure-Rust Performance Benchmarks</title>
+  <title>skyborn-backend Observed Pure-Rust Performance Benchmarks</title>
   <defs>
     <linearGradient id="rust-grad" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#2E86AB"/>
@@ -13,21 +13,21 @@
   </defs>
   <rect x="0" y="0" width="880" height="1028" rx="12" fill="#ffffff"/>
   <rect x="16" y="10" width="848" height="72" rx="9" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="30" y="32" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#0f172a">skyborn-backend v0.2.1: Observed Pure-Rust Performance Benchmarks</text>
-  <text x="30" y="49" font-family="Arial, Helvetica, sans-serif" font-size="10.8" fill="#475569">Apple M5 (arm64, 10 CPU, 32 GB) · Python 3.13.18 (v0.2.1) vs. v0.1.0 (Python 3.12.16) &amp; External Libraries · Warmed median</text>
+  <text x="30" y="32" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#0f172a">skyborn-backend: Observed Pure-Rust Performance Benchmarks</text>
+  <text x="30" y="49" font-family="Arial, Helvetica, sans-serif" font-size="10.8" fill="#475569">Apple M5 (arm64, 10 CPU, 32 GB) · Pure-Rust Cores vs. Legacy Fortran/C &amp; External Python Libraries · Warmed median</text>
   <g transform="translate(30, 59)">
     <rect x="0" y="2" width="16" height="11" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
-    <text x="22" y="11.5" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#1D4E89">skyborn-backend 0.2.1 (Pure-Rust)</text>
-    <rect x="228" y="2" width="16" height="11" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
-    <text x="250" y="11.5" font-family="Arial, Helvetica, sans-serif" font-size="10.8" fill="#475569">Baseline (v0.1.0 / External)</text>
-    <rect x="424" y="0" width="96" height="16" rx="8" fill="#fff7ed" stroke="#D95F02" stroke-width="0.9"/>
-    <text x="472" y="11.5" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#D95F02">Speedup (×)</text>
-    <rect x="530" y="0" width="136" height="16" rx="8" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
-    <text x="598" y="11.5" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1B9E77">Max Abs Difference</text>
+    <text x="22" y="11.5" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#1D4E89">skyborn-backend (Pure-Rust)</text>
+    <rect x="206" y="2" width="16" height="11" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
+    <text x="228" y="11.5" font-family="Arial, Helvetica, sans-serif" font-size="10.8" fill="#475569">Baseline (Legacy / External)</text>
+    <rect x="404" y="0" width="96" height="16" rx="8" fill="#fff7ed" stroke="#D95F02" stroke-width="0.9"/>
+    <text x="452" y="11.5" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#D95F02">Speedup (×)</text>
+    <rect x="510" y="0" width="136" height="16" rx="8" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
+    <text x="578" y="11.5" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1B9E77">Max Abs Difference</text>
   </g>
   <rect x="16" y="94" width="848" height="252" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
   <text x="30" y="117" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#0f172a">a</text>
-  <text x="48" y="117" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#0f172a">vs. External Python / Numba Libraries (pymannkendall 1.4.3 &amp; tcpyPI 1.5.0)</text>
+  <text x="48" y="117" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#0f172a">vs. External Python / Numba Libraries (pymannkendall &amp; tcpyPI)</text>
   <text x="850" y="117" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.5" fill="#64748b">Log scale · shorter is faster</text>
   <rect x="26" y="174" width="828" height="40" rx="5" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.6"/>
   <rect x="26" y="262" width="828" height="40" rx="5" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.6"/>
@@ -47,7 +47,7 @@
   <text x="640.00" y="322" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">3,000 ms</text>
   <line x1="252.00" y1="308" x2="640.00" y2="308" stroke="#94a3b8" stroke-width="1"/>
   <text x="242" y="145" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">Mann–Kendall Original (60×2000)</text>
-  <text x="242" y="159" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">vs pymannkendall 1.4.3</text>
+  <text x="242" y="159" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">vs pymannkendall</text>
   <rect x="252.00" y="135" width="182.21" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
   <text x="440.21" y="144.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">2.59 ms</text>
   <rect x="252.00" y="151" width="367.11" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
@@ -57,7 +57,7 @@
   <rect x="760" y="138" width="90" height="21" rx="10.5" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
   <text x="805" y="152" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">z/τ diff 0.0</text>
   <text x="242" y="189" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">Mann–Kendall Hamed–Rao (60×500)</text>
-  <text x="242" y="203" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">vs pymannkendall 1.4.3</text>
+  <text x="242" y="203" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">vs pymannkendall</text>
   <rect x="252.00" y="179" width="141.18" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
   <text x="399.18" y="188.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">0.63 ms</text>
   <rect x="252.00" y="195" width="329.31" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
@@ -67,17 +67,17 @@
   <rect x="760" y="182" width="90" height="21" rx="10.5" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
   <text x="805" y="196" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">τ diff 0.0</text>
   <text x="242" y="233" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">TC GPI Gridded (8×32×64, 2,048 prof.)</text>
-  <text x="242" y="247" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">vs tcpyPI 1.5.0</text>
-  <rect x="252.00" y="223" width="188.29" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
-  <text x="446.29" y="232.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">3.18 ms</text>
-  <rect x="252.00" y="239" width="260.17" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
-  <text x="518.17" y="248.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">37.45 ms</text>
+  <text x="242" y="247" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">vs tcpyPI (Emanuel JMIN)</text>
+  <rect x="252.00" y="223" width="179.18" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
+  <text x="437.18" y="232.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">2.33 ms</text>
+  <rect x="252.00" y="239" width="249.73" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
+  <text x="507.73" y="248.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">26.18 ms</text>
   <rect x="688" y="226" width="66" height="21" rx="10.5" fill="#fff7ed" stroke="#D95F02" stroke-width="0.9"/>
-  <text x="721" y="240" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">11.76×</text>
+  <text x="721" y="240" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">11.22×</text>
   <rect x="760" y="226" width="90" height="21" rx="10.5" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
-  <text x="805" y="240" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">vmax Δ 0.365 m/s</text>
+  <text x="805" y="240" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">vmax Δ 1.6e-4</text>
   <text x="242" y="277" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">TC GPI Single Profile (8 levels)</text>
-  <text x="242" y="291" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">vs tcpyPI 1.5.0</text>
+  <text x="242" y="291" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">vs tcpyPI (Emanuel JMIN)</text>
   <rect x="252.00" y="267" width="14.90" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
   <text x="272.90" y="276.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">0.0083 ms</text>
   <rect x="252.00" y="283" width="39.47" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
@@ -85,10 +85,10 @@
   <rect x="688" y="270" width="66" height="21" rx="10.5" fill="#fff7ed" stroke="#D95F02" stroke-width="0.9"/>
   <text x="721" y="284" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">2.32×</text>
   <rect x="760" y="270" width="90" height="21" rx="10.5" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
-  <text x="805" y="284" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">vmax Δ 0.051 m/s</text>
+  <text x="805" y="284" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">vmax Δ 7.6e-6</text>
   <rect x="16" y="358" width="848" height="538" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
   <text x="30" y="381" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#0f172a">b</text>
-  <text x="48" y="381" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#0f172a">Pure-Rust v0.2.1 vs. Legacy v0.1.0 (Fortran / C / Cython)</text>
+  <text x="48" y="381" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#0f172a">Pure-Rust vs. Legacy Core (Fortran / C / Cython)</text>
   <text x="850" y="381" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.5" fill="#64748b">Log scale · shorter is faster</text>
   <rect x="26" y="436" width="828" height="38" rx="5" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.6"/>
   <rect x="26" y="520" width="828" height="38" rx="5" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.6"/>
@@ -224,7 +224,7 @@
   <text x="805" y="836" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 1.7e−13</text>
   <rect x="16" y="908" width="848" height="108" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
   <text x="30" y="931" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#0f172a">c</text>
-  <text x="48" y="931" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#0f172a">New Pure-Rust v0.2 Capabilities (Zero-Copy C-Order &amp; Spherical Solvers)</text>
+  <text x="48" y="931" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#0f172a">New Pure-Rust Capabilities (Zero-Copy C-Order &amp; Spherical Solvers)</text>
   <text x="850" y="931" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.5" fill="#64748b">Observed median wall time</text>
   <rect x="29" y="941" width="198" height="64" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
   <rect x="29" y="941" width="4" height="64" rx="2" fill="#D95F02"/>
