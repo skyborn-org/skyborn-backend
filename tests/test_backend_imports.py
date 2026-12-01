@@ -10,7 +10,7 @@ import numpy as np
 def test_version_present():
     import skybornbackend
 
-    assert skybornbackend.__version__ == "0.2.0.dev0"
+    assert skybornbackend.__version__ == "0.2.0"
 
 
 def test_all_rust_backend_extensions_importable():

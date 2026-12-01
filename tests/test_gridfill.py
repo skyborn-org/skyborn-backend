@@ -14,7 +14,7 @@ from skybornbackend.gridfill._gridfill import (
 )
 
 
-def test_gridfill_dawson_edge_cases_and_corder():
+def test_gridfill_poisson_edge_cases_and_corder():
     grids, masks = sample_gridfill_case(101, nlat=18, nlon=36, ngrid=2)
     # Zero missing fast path
     clean = grids.copy()
