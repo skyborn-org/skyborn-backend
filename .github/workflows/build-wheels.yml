@@ -41,23 +41,52 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Select Python interpreters
-        id: py
+      - name: Build wheels in manylinux2014 container
         shell: bash
         run: |
-          if [ "${{ env.FULL_MATRIX }}" = "true" ]; then
-            echo "interps=python3.9 python3.10 python3.11 python3.12 python3.13 python3.14" >> "$GITHUB_OUTPUT"
-          else
-            echo "interps=python3.12" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Build wheels with maturin-action
-        uses: PyO3/maturin-action@v1
-        with:
-          command: build
-          manylinux: "2014"
-          cache: kache
-          args: --profile dist --out dist --compatibility pypi -i ${{ steps.py.outputs.interps }}
+          set -euo pipefail
+          IMAGE="quay.io/pypa/manylinux2014_x86_64:latest"
+          for attempt in 1 2 3; do
+            if docker pull "$IMAGE"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+          docker run --rm \
+            -e FULL_MATRIX="${{ env.FULL_MATRIX }}" \
+            -e CARGO_TARGET_DIR="/tmp/cargo-target" \
+            -e CARGO_TERM_COLOR="always" \
+            -v "$PWD:/io" \
+            -w /io \
+            "$IMAGE" \
+            bash -euxo pipefail -c '
+              curl --tlsv1.2 -sSf --retry 5 --retry-delay 2 https://sh.rustup.rs | sh -s -- -y --profile minimal
+              export PATH="$HOME/.cargo/bin:$PATH"
+              rustc --version
+              cargo --version
+              /opt/python/cp312-cp312/bin/pip install --no-cache-dir --only-binary=:all: "maturin>=1.0,<2.0"
+              /opt/python/cp312-cp312/bin/maturin --version
+              if [ "$FULL_MATRIX" = "true" ]; then
+                TAGS="cp39-cp39 cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314"
+              else
+                TAGS="cp312-cp312"
+              fi
+              INTERPS=()
+              for tag in $TAGS; do
+                py="/opt/python/${tag}/bin/python"
+                if [ ! -x "$py" ]; then
+                  echo "Missing interpreter $py" >&2
+                  ls -la /opt/python >&2
+                  exit 1
+                fi
+                INTERPS+=("$py")
+              done
+              /opt/python/cp312-cp312/bin/maturin build --profile dist --out dist --compatibility pypi -i "${INTERPS[@]}"
+              chmod -R a+rX dist
+            '
 
       - uses: actions/setup-python@v6
         with:
@@ -149,7 +178,6 @@ jobs:
         with:
           command: build
           target: ${{ matrix.target }}
-          cache: kache
           args: --profile dist --out dist --compatibility pypi -i ${{ steps.py.outputs.interps }}
 
       - name: Verify macOS wheels
@@ -234,7 +262,6 @@ jobs:
         with:
           command: build
           target: x86_64-pc-windows-msvc
-          cache: kache
           args: --profile dist --out dist --compatibility pypi -i ${{ steps.py.outputs.interps }}
 
       - name: Smoke test Windows wheel
