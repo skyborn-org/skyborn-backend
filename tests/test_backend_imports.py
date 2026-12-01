@@ -8,9 +8,12 @@ import numpy as np
 
 
 def test_version_present():
+    from importlib import metadata
     import skybornbackend
+    from skybornbackend import _backend_rs
 
-    assert skybornbackend.__version__ == "0.2.0"
+    assert skybornbackend.__version__ == _backend_rs.__version__
+    assert skybornbackend.__version__ == metadata.version("skyborn-backend")
 
 
 def test_all_rust_backend_extensions_importable():
