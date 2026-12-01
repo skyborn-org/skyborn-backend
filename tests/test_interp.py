@@ -1,13 +1,11 @@
-"""Comprehensive Phase 2 Pure-Rust interpolation tests and differential parity verification."""
+"""Pure-Rust interpolation & regrid kernel tests and differential parity checks."""
 
 from __future__ import annotations
-
-import importlib.util
-from pathlib import Path
 
 import numpy as np
 import pytest
 
+from _oracle_helpers import load_oracle, sample_curvilinear_grid, sample_hybrid_profile
 from skybornbackend.interp.fortran.grid2triple import grid2triple
 from skybornbackend.interp.fortran.int2p_kernels import (
     dinterp_pressure_1d,
@@ -41,80 +39,105 @@ from skybornbackend.interp.fortran.vinth2p_kernels import (
     interp_hybrid_to_pressure_nd,
     interp_hybrid_to_pressure_reduce_nd,
 )
+from skybornbackend.interp.regrid import (
+    bilinear_regrid,
+    bilinear_regrid_nd,
+    conservative_latitude_weights,
+    conservative_longitude_weights,
+    conservative_regrid,
+    nearest_neighbor_indices,
+    nearest_regrid_apply,
+)
 
 
-def _find_legacy_so(rel_glob: str) -> Path | None:
-    """Locate pre-migration v0.1.0 extension in installed site-packages, if present."""
-    for base in [
-        Path("/Users/suqianye/Python/envs/skyborn/lib"),
-    ]:
-        matches = sorted(base.glob(f"python*/site-packages/skybornbackend/{rel_glob}"))
-        if matches:
-            return matches[0]
-    return None
+def test_regrid_functional():
+    # Conservative weights sum to 1 along source dimension inside interior domain
+    slon = np.linspace(0.0, 355.0, 72)
+    slat = np.linspace(-87.5, 87.5, 36)
+    tlon = np.linspace(5.0, 350.0, 36)
+    tlat = np.linspace(-80.0, 80.0, 17)
+    lw = conservative_longitude_weights(slon, tlon)
+    aw = conservative_latitude_weights(slat, tlat)
+    assert np.allclose(lw.sum(axis=1), 1.0, atol=1e-12)
+    assert np.allclose(aw.sum(axis=1), 1.0, atol=1e-12)
+
+    field = np.full((2, len(slon), len(slat)), 4.5, dtype=np.float64)
+    out_cons = conservative_regrid(field, lw, aw)
+    assert out_cons.shape == (2, len(tlon), len(tlat))
+    assert np.allclose(out_cons, 4.5, atol=1e-12)
+
+    out_bilin = bilinear_regrid_nd(field, slon, slat, tlon, tlat)
+    assert out_bilin.shape == (2, len(tlon), len(tlat))
+    assert np.allclose(out_bilin, 4.5, atol=1e-12)
+
+    idx = nearest_neighbor_indices(slon, slat, tlon, tlat)
+    for dt in (np.float64, np.float32, np.int32, bool):
+        src_t = np.ones((2, len(slon), len(slat)), dtype=dt)
+        res_t = nearest_regrid_apply(src_t, idx, len(tlon), len(tlat))
+        assert res_t.dtype == dt and res_t.shape == (2, len(tlon), len(tlat))
 
 
-def _load_oracle(rel_glob: str):
-    so_path = _find_legacy_so(rel_glob)
-    if so_path is None:
-        pytest.skip(f"Legacy oracle '{rel_glob}' not installed locally (CI environment)")
-    init_name = so_path.name.split(".", 1)[0]
-    spec = importlib.util.spec_from_file_location(init_name, str(so_path))
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+def test_differential_oracle_regrid():
+    oracle = load_oracle("interp/regrid*.so")
+    rng = np.random.default_rng(77)
+    slon = np.linspace(0.0, 355.0, 72)
+    slat = np.linspace(-88.0, 88.0, 36)
+    tlon = np.linspace(2.5, 352.5, 40)
+    tlat = np.linspace(-85.0, 85.0, 21)
 
+    lw_r = conservative_longitude_weights(slon, tlon)
+    lw_o = oracle.conservative_longitude_weights(slon, tlon)
+    assert np.max(np.abs(lw_r - lw_o)) <= 1e-13
 
-def _sample_hybrid_profile(nlev: int = 12, ncol: int = 6, seed: int = 123):
-    rng = np.random.default_rng(seed)
-    # Construct smooth ECMWF-like hybrid interface coefficients (top -> surface)
-    eta_i = np.linspace(0.0, 1.0, nlev + 1)
-    hybi = np.where(eta_i > 0.2, (np.maximum(eta_i - 0.2, 0.0) / 0.8) ** 1.6, 0.0)
-    hybi[0] = 0.0
-    hybi[-1] = 1.0
-    p0 = 100000.0
-    hyai = (eta_i - hybi) * p0
-    hyam = 0.5 * (hyai[:-1] + hyai[1:])
-    hybm = 0.5 * (hybi[:-1] + hybi[1:])
+    aw_r = conservative_latitude_weights(slat, tlat)
+    aw_o = oracle.conservative_latitude_weights(slat, tlat)
+    assert np.max(np.abs(aw_r - aw_o)) <= 1e-13
 
-    psfc = 96000.0 + 6000.0 * rng.random(ncol)
-    phis = 2000.0 * rng.random(ncol)
-    # Temperature and specific humidity profiles (nlev, ncol) in Fortran order
-    lev_idx = np.linspace(0.0, 1.0, nlev)[:, None]
-    temp = np.asfortranarray(210.0 + 75.0 * lev_idx + 3.0 * rng.standard_normal((nlev, ncol)))
-    q = np.asfortranarray(np.clip(0.012 * (lev_idx**2) + 0.001 * rng.random((nlev, ncol)), 1e-6, 0.03))
-    tbot = temp[-1, :].copy()
-    return {
-        "p0": 1.0,  # hyai/hyam already in Pa
-        "hyai": hyai,
-        "hybi": hybi,
-        "hyam": hyam,
-        "hybm": hybm,
-        "psfc": psfc,
-        "phis": phis,
-        "temp": temp,
-        "q": q,
-        "tbot": tbot,
-    }
+    field_2d = rng.standard_normal((len(slon), len(slat)))
+    field_3d = rng.standard_normal((4, len(slon), len(slat)))
+    field_3d[1, 5:10, 8:14] = np.nan
 
+    assert (
+        np.max(
+            np.abs(
+                np.nan_to_num(conservative_regrid(field_3d, lw_r, aw_r))
+                - np.nan_to_num(oracle.conservative_regrid(field_3d, lw_o, aw_o))
+            )
+        )
+        <= 1e-13
+    )
+    assert np.array_equal(
+        np.isnan(conservative_regrid(field_3d, lw_r, aw_r)),
+        np.isnan(oracle.conservative_regrid(field_3d, lw_o, aw_o)),
+    )
 
-def _sample_curvilinear_grid(nlat: int = 10, nlon: int = 12):
-    j = np.linspace(0.0, 1.0, nlat)[:, None]
-    i = np.linspace(0.0, 1.0, nlon)[None, :]
-    lat2d = 20.0 + 25.0 * j + 1.5 * np.sin(np.pi * i)
-    lon2d = 100.0 + 30.0 * i + 1.5 * np.sin(np.pi * j)
-    field = np.sin(np.deg2rad(lat2d)) * 10.0 + np.cos(np.deg2rad(lon2d)) * 5.0
-    return lat2d, lon2d, field
+    b2_r = bilinear_regrid(field_2d, slon, slat, tlon, tlat)
+    b2_o = oracle.bilinear_regrid(field_2d, slon, slat, tlon, tlat)
+    assert np.max(np.abs(b2_r - b2_o)) <= 1e-13
 
+    bn_r = bilinear_regrid_nd(field_3d, slon, slat, tlon, tlat)
+    bn_o = oracle.bilinear_regrid_nd(field_3d, slon, slat, tlon, tlat)
+    assert np.max(np.abs(np.nan_to_num(bn_r) - np.nan_to_num(bn_o))) <= 1e-13
+    assert np.array_equal(np.isnan(bn_r), np.isnan(bn_o))
 
-# ---------------------------------------------------------------------------
-# CI-safe functional, generality, layout, dtype, and edge-case tests
-# ---------------------------------------------------------------------------
+    idx_r = nearest_neighbor_indices(slon, slat, tlon, tlat)
+    idx_o = oracle.nearest_neighbor_indices(slon, slat, tlon, tlat)
+    assert np.array_equal(idx_r, idx_o)
+
+    for arr in (
+        field_3d,
+        field_3d.astype(np.float32),
+        rng.integers(-50, 50, size=field_3d.shape, dtype=np.int32),
+        rng.random(field_3d.shape) > 0.5,
+    ):
+        a_r = nearest_regrid_apply(arr, idx_r, len(tlon), len(tlat))
+        a_o = oracle.nearest_regrid_apply(arr, idx_o, len(tlon), len(tlat))
+        assert a_r.dtype == a_o.dtype
+        assert np.array_equal(a_r, a_o, equal_nan=True)
 
 
 def test_vinth2p_hybrid_pressures_and_geopotential_ci():
-    case = _sample_hybrid_profile(nlev=14, ncol=8, seed=11)
+    case = sample_hybrid_profile(nlev=14, ncol=8, seed=11)
     p0 = case["p0"]
     hyai, hybi = case["hyai"], case["hybi"]
     hyam, hybm = case["hyam"], case["hybm"]
@@ -194,7 +217,7 @@ def test_vinth2p_hybrid_pressures_and_geopotential_ci():
 
 
 def test_vinth2p_interp_sigma2hybrid_and_streaming_reduce_ci():
-    case = _sample_hybrid_profile(nlev=16, ncol=12, seed=21)
+    case = sample_hybrid_profile(nlev=16, ncol=12, seed=21)
     p0 = case["p0"]
     hyam, hybm = case["hyam"], case["hybm"]
     psfc = case["psfc"]
@@ -338,7 +361,7 @@ def test_triple_and_rcm_ci():
     assert np.isclose(grid[0, 0], z[0, 0], atol=1e-12)
     assert grid[1, 1] == -99.0
 
-    lat2d, lon2d, field = _sample_curvilinear_grid(10, 12)
+    lat2d, lon2d, field = sample_curvilinear_grid(10, 12)
     lat2d_f = np.asfortranarray(lat2d.T)
     lon2d_f = np.asfortranarray(lon2d.T)
     fi_f = np.asfortranarray(field.T[:, :, None])
@@ -356,16 +379,11 @@ def test_triple_and_rcm_ci():
     assert fo_rcm.shape == (12, 10, 1)
 
 
-# ---------------------------------------------------------------------------
-# Live Differential Parity vs ALL 7 Legacy v0.1.0 Fortran .so Oracles
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("intyp", [1, 2, 3])
 @pytest.mark.parametrize("kxtrp", [0, 1])
 def test_differential_oracle_vinth2p_all_14(intyp, kxtrp):
-    oracle = _load_oracle("interp/fortran/vinth2p_kernels*.so")
-    case = _sample_hybrid_profile(nlev=18, ncol=12, seed=202)
+    oracle = load_oracle("interp/fortran/vinth2p_kernels*.so")
+    case = sample_hybrid_profile(nlev=18, ncol=12, seed=202)
     p0 = case["p0"]
     hyai, hybi = case["hyai"], case["hybi"]
     hyam, hybm = case["hyam"], case["hybm"]
@@ -403,12 +421,30 @@ def test_differential_oracle_vinth2p_all_14(intyp, kxtrp):
     z_r = np.empty_like(t_c)
     z_o = np.empty_like(t_c)
     dgeopotential_height_hybrid_corder_pa_into(
-        t_c.reshape(-1), q_c.reshape(-1), z_r.reshape(-1), psfc, phis, hyai, hybi, p0,
-        nouter=nouter, nlev=nlev, ninner=ninner,
+        t_c.reshape(-1),
+        q_c.reshape(-1),
+        z_r.reshape(-1),
+        psfc,
+        phis,
+        hyai,
+        hybi,
+        p0,
+        nouter=nouter,
+        nlev=nlev,
+        ninner=ninner,
     )
     oracle.dgeopotential_height_hybrid_corder_pa_into(
-        t_c.reshape(-1), q_c.reshape(-1), z_o.reshape(-1), psfc, phis, hyai, hybi, p0,
-        nouter=nouter, nlev=nlev, ninner=ninner,
+        t_c.reshape(-1),
+        q_c.reshape(-1),
+        z_o.reshape(-1),
+        psfc,
+        phis,
+        hyai,
+        hybi,
+        p0,
+        nouter=nouter,
+        nlev=nlev,
+        ninner=ninner,
     )
     assert np.allclose(z_r, z_o, rtol=1e-13, atol=1e-12)
 
@@ -426,17 +462,43 @@ def test_differential_oracle_vinth2p_all_14(intyp, kxtrp):
     vc_r = np.empty((nouter, len(plevo), ninner), dtype=np.float64)
     vc_o = np.empty((nouter, len(plevo), ninner), dtype=np.float64)
     dvinth2p_nodes_corder_pa_into(
-        t_c.reshape(-1), vc_r.reshape(-1), hyam, hybm, p0, plevo, intyp, psfc, spvl, kxtrp, nouter, ninner
+        t_c.reshape(-1),
+        vc_r.reshape(-1),
+        hyam,
+        hybm,
+        p0,
+        plevo,
+        intyp,
+        psfc,
+        spvl,
+        kxtrp,
+        nouter,
+        ninner,
     )
     oracle.dvinth2p_nodes_corder_pa_into(
-        t_c.reshape(-1), vc_o.reshape(-1), hyam, hybm, p0, plevo, intyp, psfc, spvl, kxtrp, nouter, ninner
+        t_c.reshape(-1),
+        vc_o.reshape(-1),
+        hyam,
+        hybm,
+        p0,
+        plevo,
+        intyp,
+        psfc,
+        spvl,
+        kxtrp,
+        nouter,
+        ninner,
     )
     assert np.allclose(vc_r, vc_o, rtol=1e-13, atol=1e-12)
 
     # 9-11: dvinth2p_ecmwf_nodes_pa, _into, _corder_pa_into across varflg in (-1, 0, 1)
     for varflg in (-1, 0, 1):
-        ve_r = dvinth2p_ecmwf_nodes_pa(temp, hyam, hybm, p0, plevo, intyp, psfc, spvl, kxtrp, varflg, tbot, phis)
-        ve_o = oracle.dvinth2p_ecmwf_nodes_pa(temp, hyam, hybm, p0, plevo, intyp, psfc, spvl, kxtrp, varflg, tbot, phis)
+        ve_r = dvinth2p_ecmwf_nodes_pa(
+            temp, hyam, hybm, p0, plevo, intyp, psfc, spvl, kxtrp, varflg, tbot, phis
+        )
+        ve_o = oracle.dvinth2p_ecmwf_nodes_pa(
+            temp, hyam, hybm, p0, plevo, intyp, psfc, spvl, kxtrp, varflg, tbot, phis
+        )
         assert np.allclose(ve_r, ve_o, rtol=1e-13, atol=1e-12)
 
         ve_into_r = np.empty_like(ve_r, order="F")
@@ -452,12 +514,38 @@ def test_differential_oracle_vinth2p_all_14(intyp, kxtrp):
         vec_r = np.empty((nouter, len(plevo), ninner), dtype=np.float64)
         vec_o = np.empty((nouter, len(plevo), ninner), dtype=np.float64)
         dvinth2p_ecmwf_nodes_corder_pa_into(
-            t_c.reshape(-1), vec_r.reshape(-1), hyam, hybm, p0, plevo, intyp, psfc, spvl, kxtrp,
-            nouter, ninner, varflg, tbot, phis,
+            t_c.reshape(-1),
+            vec_r.reshape(-1),
+            hyam,
+            hybm,
+            p0,
+            plevo,
+            intyp,
+            psfc,
+            spvl,
+            kxtrp,
+            nouter,
+            ninner,
+            varflg,
+            tbot,
+            phis,
         )
         oracle.dvinth2p_ecmwf_nodes_corder_pa_into(
-            t_c.reshape(-1), vec_o.reshape(-1), hyam, hybm, p0, plevo, intyp, psfc, spvl, kxtrp,
-            nouter, ninner, varflg, tbot, phis,
+            t_c.reshape(-1),
+            vec_o.reshape(-1),
+            hyam,
+            hybm,
+            p0,
+            plevo,
+            intyp,
+            psfc,
+            spvl,
+            kxtrp,
+            nouter,
+            ninner,
+            varflg,
+            tbot,
+            phis,
         )
         assert np.allclose(vec_r, vec_o, rtol=1e-13, atol=1e-12)
 
@@ -477,10 +565,32 @@ def test_differential_oracle_vinth2p_all_14(intyp, kxtrp):
     sc_r = np.empty((nouter, nlev, ninner), dtype=np.float64)
     sc_o = np.empty((nouter, nlev, ninner), dtype=np.float64)
     dsigma2hybrid_nodes_corder_into(
-        t_c.reshape(-1), sc_r.reshape(-1), sigmai, hyam, hybm, p0, psfc, intyp, spvl, nouter, ninner, nlev
+        t_c.reshape(-1),
+        sc_r.reshape(-1),
+        sigmai,
+        hyam,
+        hybm,
+        p0,
+        psfc,
+        intyp,
+        spvl,
+        nouter,
+        ninner,
+        nlev,
     )
     oracle.dsigma2hybrid_nodes_corder_into(
-        t_c.reshape(-1), sc_o.reshape(-1), sigmai, hyam, hybm, p0, psfc, intyp, spvl, nouter, ninner, nlev
+        t_c.reshape(-1),
+        sc_o.reshape(-1),
+        sigmai,
+        hyam,
+        hybm,
+        p0,
+        psfc,
+        intyp,
+        spvl,
+        nouter,
+        ninner,
+        nlev,
     )
     assert np.allclose(sc_r, sc_o, rtol=1e-13, atol=1e-12)
 
@@ -504,7 +614,17 @@ def test_differential_oracle_vinth2p_all_14(intyp, kxtrp):
     ps_era5 = np.ascontiguousarray(ps_2d[:, :, None])
     out_era5 = np.empty((nouter, ninner, 1, len(plevo)), dtype=np.float64)
     interp_hybrid_to_pressure_nd(
-        t_era5, ps_era5, hyam, hybm, plevo, p0=p0, lev_axis=-1, intyp=intyp, kxtrp=bool(kxtrp), spvl=spvl, out=out_era5
+        t_era5,
+        ps_era5,
+        hyam,
+        hybm,
+        plevo,
+        p0=p0,
+        lev_axis=-1,
+        intyp=intyp,
+        kxtrp=bool(kxtrp),
+        spvl=spvl,
+        out=out_era5,
     )
     assert np.allclose(out_era5[:, :, 0, :], vc_o.transpose(0, 2, 1), rtol=1e-13, atol=1e-12)
 
@@ -516,8 +636,18 @@ def test_differential_oracle_vinth2p_all_14(intyp, kxtrp):
     assert np.allclose(phi_fused[:, :, 0, :], (z_o * 9.80665).transpose(0, 2, 1), rtol=1e-13, atol=1e-12)
 
     sum_stream = interp_hybrid_to_pressure_reduce_nd(
-        t_era5, ps_era5, hyam, hybm, plevo, p0=p0, lev_axis=-1, reduce_axis=1, reduction="sum",
-        intyp=intyp, kxtrp=bool(kxtrp), spvl=None,
+        t_era5,
+        ps_era5,
+        hyam,
+        hybm,
+        plevo,
+        p0=p0,
+        lev_axis=-1,
+        reduce_axis=1,
+        reduction="sum",
+        intyp=intyp,
+        kxtrp=bool(kxtrp),
+        spvl=None,
     )
     vc_masked = np.where(vc_o == spvl, np.nan, vc_o)
     valid_cnt = np.sum(~np.isnan(vc_masked), axis=2)
@@ -528,7 +658,7 @@ def test_differential_oracle_vinth2p_all_14(intyp, kxtrp):
 
 @pytest.mark.parametrize("linlog", [1, 2, -1, -2])
 def test_differential_oracle_int2p(linlog):
-    oracle = _load_oracle("interp/fortran/int2p_kernels*.so")
+    oracle = load_oracle("interp/fortran/int2p_kernels*.so")
     rng = np.random.default_rng(305 + linlog)
     pin = np.array([1000.0, 925.0, 850.0, 700.0, 500.0, 300.0, 200.0, 100.0])
     xin = 250.0 + 30.0 * np.sin(pin / 300.0) + rng.normal(0.0, 0.5, size=len(pin))
@@ -542,16 +672,20 @@ def test_differential_oracle_int2p(linlog):
     assert np.max(np.abs(r_out - o_out)) <= 1e-13
 
     # Reversed pressure order
-    r_rev, r_rev_ier = dinterp_pressure_1d(pin[::-1].copy(), xin[::-1].copy(), pout[::-1].copy(), linlog, xmsg)
-    o_rev, o_rev_ier = oracle.dinterp_pressure_1d(pin[::-1].copy(), xin[::-1].copy(), pout[::-1].copy(), linlog, xmsg)
+    r_rev, r_rev_ier = dinterp_pressure_1d(
+        pin[::-1].copy(), xin[::-1].copy(), pout[::-1].copy(), linlog, xmsg
+    )
+    o_rev, o_rev_ier = oracle.dinterp_pressure_1d(
+        pin[::-1].copy(), xin[::-1].copy(), pout[::-1].copy(), linlog, xmsg
+    )
     assert r_rev_ier == o_rev_ier == 0
     assert np.max(np.abs(r_rev - o_rev)) <= 1e-13
 
 
 @pytest.mark.parametrize("kxtrp", [0, 1])
 def test_differential_oracle_isentropic(kxtrp):
-    oracle = _load_oracle("interp/fortran/isentropic_kernels*.so")
-    case = _sample_hybrid_profile(nlev=12, ncol=6, seed=409 + kxtrp)
+    oracle = load_oracle("interp/fortran/isentropic_kernels*.so")
+    case = sample_hybrid_profile(nlev=12, ncol=6, seed=409 + kxtrp)
     nouter, nlev, ninner = 2, 12, 3
     p_f = dpressure_at_hybrid_levels_pa(case["psfc"], case["hyam"], case["hybm"], case["p0"])
     p_c = np.ascontiguousarray(p_f.reshape(nlev, nouter, ninner).transpose(1, 0, 2))
@@ -563,19 +697,39 @@ def test_differential_oracle_isentropic(kxtrp):
     out_r = np.empty((nouter, len(theta_levels), ninner), dtype=np.float64)
     out_o = np.empty((nouter, len(theta_levels), ninner), dtype=np.float64)
     dinterp_to_isentropic_corder_into(
-        d_c.reshape(-1), t_c.reshape(-1), p_c.reshape(-1), theta_levels, out_r.reshape(-1),
-        100000.0, 0.2854, spvl, kxtrp, nouter, nlev, ninner,
+        d_c.reshape(-1),
+        t_c.reshape(-1),
+        p_c.reshape(-1),
+        theta_levels,
+        out_r.reshape(-1),
+        100000.0,
+        0.2854,
+        spvl,
+        kxtrp,
+        nouter,
+        nlev,
+        ninner,
     )
     oracle.dinterp_to_isentropic_corder_into(
-        d_c.reshape(-1), t_c.reshape(-1), p_c.reshape(-1), theta_levels, out_o.reshape(-1),
-        100000.0, 0.2854, spvl, kxtrp, nouter, nlev, ninner,
+        d_c.reshape(-1),
+        t_c.reshape(-1),
+        p_c.reshape(-1),
+        theta_levels,
+        out_o.reshape(-1),
+        100000.0,
+        0.2854,
+        spvl,
+        kxtrp,
+        nouter,
+        nlev,
+        ninner,
     )
     assert np.max(np.abs(out_r - out_o)) <= 1e-12
 
 
 def test_differential_oracle_grid2triple_and_triple2grid():
-    g2t_oracle = _load_oracle("interp/fortran/grid2triple*.so")
-    t2g_oracle = _load_oracle("interp/fortran/triple2grid*.so")
+    g2t_oracle = load_oracle("interp/fortran/grid2triple*.so")
+    t2g_oracle = load_oracle("interp/fortran/triple2grid*.so")
 
     rng = np.random.default_rng(501)
     x = np.linspace(-10.0, 20.0, 11)
@@ -596,12 +750,26 @@ def test_differential_oracle_grid2triple_and_triple2grid():
     for domain in (0.0, 1.0, 2.0):
         for distmx in (1000.0, 1.0e20):
             gr_r = triple2grid1(
-                d_r[:ld_r, 0], d_r[:ld_r, 1], d_r[:ld_r, 2], gx, gy,
-                zmsg=zmsg, domain=domain, method=1, distmx=distmx,
+                d_r[:ld_r, 0],
+                d_r[:ld_r, 1],
+                d_r[:ld_r, 2],
+                gx,
+                gy,
+                zmsg=zmsg,
+                domain=domain,
+                method=1,
+                distmx=distmx,
             )
             gr_o = t2g_oracle.triple2grid1(
-                d_o[:ld_o, 0], d_o[:ld_o, 1], d_o[:ld_o, 2], gx, gy,
-                zmsg=zmsg, domain=domain, method=1, distmx=distmx,
+                d_o[:ld_o, 0],
+                d_o[:ld_o, 1],
+                d_o[:ld_o, 2],
+                gx,
+                gy,
+                zmsg=zmsg,
+                domain=domain,
+                method=1,
+                distmx=distmx,
             )
             assert np.max(np.abs(gr_r - gr_o)) <= 1e-13
 
@@ -611,21 +779,35 @@ def test_differential_oracle_grid2triple_and_triple2grid():
     for method in (0, 1):
         for domain in (0.0, 1.0, 2.0):
             gr_r = triple2grid1(
-                d_r[:ld_r, 0], d_r[:ld_r, 1], d_r[:ld_r, 2], gx_nu, gy_nu,
-                zmsg=zmsg, domain=domain, method=method, distmx=1000.0,
+                d_r[:ld_r, 0],
+                d_r[:ld_r, 1],
+                d_r[:ld_r, 2],
+                gx_nu,
+                gy_nu,
+                zmsg=zmsg,
+                domain=domain,
+                method=method,
+                distmx=1000.0,
             )
             gr_o = t2g_oracle.triple2grid1(
-                d_o[:ld_o, 0], d_o[:ld_o, 1], d_o[:ld_o, 2], gx_nu, gy_nu,
-                zmsg=zmsg, domain=domain, method=method, distmx=1000.0,
+                d_o[:ld_o, 0],
+                d_o[:ld_o, 1],
+                d_o[:ld_o, 2],
+                gx_nu,
+                gy_nu,
+                zmsg=zmsg,
+                domain=domain,
+                method=method,
+                distmx=1000.0,
             )
             assert np.max(np.abs(gr_r - gr_o)) <= 1e-13
 
 
 def test_differential_oracle_rcm2points_and_rcm2rgrid():
-    p_oracle = _load_oracle("interp/fortran/rcm2points*.so")
-    r_oracle = _load_oracle("interp/fortran/rcm2rgrid*.so")
+    p_oracle = load_oracle("interp/fortran/rcm2points*.so")
+    r_oracle = load_oracle("interp/fortran/rcm2rgrid*.so")
 
-    lat2d, lon2d, field = _sample_curvilinear_grid(14, 16)
+    lat2d, lon2d, field = sample_curvilinear_grid(14, 16)
     lat2d_f = np.asfortranarray(lat2d.T)
     lon2d_f = np.asfortranarray(lon2d.T)
     fi_2 = np.asfortranarray(np.stack([field, field * 1.5 + 3.0], axis=0).transpose(2, 1, 0))
@@ -657,7 +839,7 @@ def test_differential_oracle_rcm2points_and_rcm2rgrid():
 
 def test_regression_fortran_order_zero_lev_and_rcm_empty_trailing():
     # 1) F-contiguous inputs & F-contiguous `out=` buffers in vinth2p ND APIs
-    case = _sample_hybrid_profile(nlev=10, ncol=6, seed=707)
+    case = sample_hybrid_profile(nlev=10, ncol=6, seed=707)
     nouter, nlev, ninner = 2, 10, 3
     p0 = case["p0"]
     hyai, hybi = case["hyai"], case["hybi"]
@@ -690,7 +872,9 @@ def test_regression_fortran_order_zero_lev_and_rcm_empty_trailing():
     v_from_f = interp_hybrid_to_pressure_nd(t_f, ps_f, hyam, hybm, plevo, p0=p0, lev_axis=1, intyp=1, kxtrp=False)
     assert np.allclose(v_from_f, v_ref, rtol=1e-14, atol=1e-14, equal_nan=True)
     v_out_f = np.empty(v_ref.shape, dtype=np.float64, order="F")
-    interp_hybrid_to_pressure_nd(t_f, ps_f, hyam, hybm, plevo, p0=p0, lev_axis=1, intyp=1, kxtrp=False, out=v_out_f)
+    interp_hybrid_to_pressure_nd(
+        t_f, ps_f, hyam, hybm, plevo, p0=p0, lev_axis=1, intyp=1, kxtrp=False, out=v_out_f
+    )
     assert np.allclose(v_out_f, v_ref, rtol=1e-14, atol=1e-14, equal_nan=True)
 
     r_ref = interp_hybrid_to_pressure_reduce_nd(
@@ -708,14 +892,31 @@ def test_regression_fortran_order_zero_lev_and_rcm_empty_trailing():
     assert out0_nd.shape == (2, 1, 3) and np.all(np.isnan(out0_nd))
 
     out0_leg = dvinth2p_nodes_pa(
-        np.zeros((0, 5000), order="F"), np.array([]), np.array([]), 1.0, np.array([5e4, 7e4, 8.5e4, 1e5]), 1,
-        np.full(5000, 1e5), -999.0, 0,
+        np.zeros((0, 5000), order="F"),
+        np.array([]),
+        np.array([]),
+        1.0,
+        np.array([5e4, 7e4, 8.5e4, 1e5]),
+        1,
+        np.full(5000, 1e5),
+        -999.0,
+        0,
     )
     assert out0_leg.shape == (4, 5000) and np.all(out0_leg == -999.0)
 
     out0_ecmwf = dvinth2p_ecmwf_nodes_pa(
-        np.zeros((0, 5000), order="F"), np.array([]), np.array([]), 1.0, np.array([5e4, 7e4]), 1,
-        np.full(5000, 1e5), -999.0, 1, 0, np.full(5000, 280.0), np.zeros(5000),
+        np.zeros((0, 5000), order="F"),
+        np.array([]),
+        np.array([]),
+        1.0,
+        np.array([5e4, 7e4]),
+        1,
+        np.full(5000, 1e5),
+        -999.0,
+        1,
+        0,
+        np.full(5000, 280.0),
+        np.zeros(5000),
     )
     assert out0_ecmwf.shape == (2, 5000) and np.all(out0_ecmwf == -999.0)
 
