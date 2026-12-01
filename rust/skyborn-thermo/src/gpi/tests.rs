@@ -206,3 +206,33 @@ fn test_4d_parallel_matches_single_profile() {
     assert!((t0[n_surf - 1] - 231.67411).abs() < 2e-3);
     assert!((otl[n_surf - 1] - 249.97206).abs() < 2e-3);
 }
+
+#[test]
+fn test_cape_jmin_ignores_levels_below_parcel() {
+    let p = [1000.0_f32, 950.0, 925.0, 850.0, 700.0, 500.0, 300.0, 150.0];
+    let t_base = [298.0_f32, 294.0, 291.5, 286.0, 275.0, 256.0, 230.0, 204.0];
+    let q_base = [0.016_f32, 0.014, 0.013, 0.010, 0.006, 0.002, 0.0003, 0.00002];
+
+    let mut t_pert = t_base;
+    let mut q_pert = q_base;
+    // Perturb levels strictly below the parcel (P > 940.0 hPa)
+    t_pert[0] += 8.0;
+    t_pert[1] -= 6.0;
+    q_pert[0] = 0.025;
+    q_pert[1] = 0.002;
+
+    let res_base = cape(301.0, 0.020, 940.0, &t_base, &q_base, &p, p.len(), 0.0).unwrap();
+    let res_pert = cape(301.0, 0.020, 940.0, &t_pert, &q_pert, &p, p.len(), 0.0).unwrap();
+    assert_eq!(res_base.error_flag, 1);
+    assert!(res_base.cape > 0.0);
+    assert_eq!(res_base.cape, res_pert.cape);
+    assert_eq!(res_base.outflow_temp, res_pert.outflow_temp);
+    assert_eq!(res_base.outflow_level, res_pert.outflow_level);
+
+    // Buoyant only at jmin (level 2 = 925 hPa, all higher levels cold) -> zero CAPE
+    let t_cap = [298.0_f32, 294.0, 280.0, 315.0, 310.0, 300.0, 290.0, 280.0];
+    let res_zero = cape(301.0, 0.020, 940.0, &t_cap, &q_base, &p, p.len(), 0.0).unwrap();
+    assert_eq!(res_zero.error_flag, 1);
+    assert_eq!(res_zero.cape, 0.0);
+    assert_eq!(res_zero.outflow_level, 0.0);
+}

@@ -140,11 +140,28 @@ fn cape_from_cached_environment(
     let chi = parcel_temp_dp / (1669.0 - 122.0 * relative_humidity - parcel_temp_dp);
     let lifted_condensation_pressure = parcel_pressure_dp * relative_humidity.powf(chi);
 
+    // Emanuel (2017) / tcpyPI 1.5 JMIN fix: start at the lowest profile level at or above parcel_pressure.
+    let mut jmin = num_points;
+    for level in 0..num_points {
+        if scratch.pres_dp[level] <= parcel_pressure_dp {
+            jmin = level;
+            break;
+        }
+    }
+    if jmin == num_points {
+        return CapeResult {
+            cape: 0.0,
+            outflow_temp: default_outflow_temp,
+            outflow_level: 0.0,
+            error_flag: 1,
+        };
+    }
+
     let vtdiff = &mut scratch.vtdiff[..num_points];
     vtdiff.fill(0.0);
 
     // Dry adiabatic ascent below LCL
-    for level in 0..num_points {
+    for level in jmin..num_points {
         let p = scratch.pres_dp[level];
         if p >= MIN_PRESSURE_THRESHOLD && p >= lifted_condensation_pressure {
             let parcel_temp_lifted = parcel_temp_dp * (p / parcel_pressure_dp).powf(RD_OVER_CPD);
@@ -157,7 +174,7 @@ fn cape_from_cached_environment(
     }
 
     // Moist adiabatic ascent above LCL
-    for level in 0..num_points {
+    for level in jmin..num_points {
         let p = scratch.pres_dp[level];
         if p < MIN_PRESSURE_THRESHOLD {
             break;
@@ -230,15 +247,15 @@ fn cape_from_cached_environment(
         }
     }
 
-    let mut level_neutral_buoyancy = 0usize;
-    for level in (0..num_points).rev() {
+    let mut level_neutral_buoyancy = jmin;
+    for level in ((jmin + 1)..num_points).rev() {
         if vtdiff[level] > 0.0 {
             level_neutral_buoyancy = level;
             break;
         }
     }
 
-    if level_neutral_buoyancy == 0 {
+    if level_neutral_buoyancy == jmin {
         return CapeResult {
             cape: 0.0,
             outflow_temp: default_outflow_temp,
@@ -249,16 +266,16 @@ fn cape_from_cached_environment(
 
     let mut positive_area = 0.0_f64;
     let mut negative_area = 0.0_f64;
-    for level in 1..=level_neutral_buoyancy {
+    for level in (jmin + 1)..=level_neutral_buoyancy {
         let pressure_factor = (vtdiff[level] + vtdiff[level - 1]) * scratch.p_layer_factor[level];
         positive_area += pressure_factor.max(0.0);
         negative_area -= pressure_factor.min(0.0);
     }
 
-    let p0 = scratch.pres_dp[0];
-    let pressure_factor = RD * (parcel_pressure_dp - p0) / (parcel_pressure_dp + p0);
-    positive_area += pressure_factor * vtdiff[0].max(0.0);
-    negative_area -= pressure_factor * vtdiff[0].min(0.0);
+    let pjmin = scratch.pres_dp[jmin];
+    let pressure_factor = RD * (parcel_pressure_dp - pjmin) / (parcel_pressure_dp + pjmin);
+    positive_area += pressure_factor * vtdiff[jmin].max(0.0);
+    negative_area -= pressure_factor * vtdiff[jmin].min(0.0);
 
     let mut area_above_lnb = 0.0_f64;
     let mut outflow_temp_dp = scratch.temp_dp[level_neutral_buoyancy];

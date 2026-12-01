@@ -73,6 +73,19 @@ def test_thermo_ci_and_layouts():
     mp, mw, err = calculate_pi_gridded_data(sst3, psl3, plevs, t3, r3)
     assert err in (0, 1) and mp.shape == sst3.shape and mw.shape == sst3.shape
 
+    # Emanuel (2017) / tcpyPI 1.5 JMIN invariance: levels below PP must not enter CAPE
+    p_jmin = np.array([1000.0, 950.0, 925.0, 850.0, 700.0, 500.0, 300.0, 150.0], dtype=np.float32)
+    t_jmin = np.array([298.0, 294.0, 291.5, 286.0, 275.0, 256.0, 230.0, 204.0], dtype=np.float32)
+    q_jmin = np.array([0.016, 0.014, 0.013, 0.010, 0.006, 0.002, 0.0003, 0.00002], dtype=np.float32)
+    t_jmin_pert = t_jmin.copy()
+    q_jmin_pert = q_jmin.copy()
+    t_jmin_pert[:2] += np.array([8.0, -6.0], dtype=np.float32)
+    q_jmin_pert[:2] = np.array([0.025, 0.002], dtype=np.float32)
+    c1 = gpi_cape(301.0, 0.020, 940.0, t_jmin, q_jmin, p_jmin, len(p_jmin), 0.0)
+    c2 = gpi_cape(301.0, 0.020, 940.0, t_jmin_pert, q_jmin_pert, p_jmin, len(p_jmin), 0.0)
+    assert c1[3] == 1 and c1[0] > 0.0
+    assert c1[:3] == c2[:3]
+
 
 def test_differential_oracle_gpi_all_11():
     oracle = load_oracle("calc/GPI/tropical_cyclone_potential_intensity*.so")
