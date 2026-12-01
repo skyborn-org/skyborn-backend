@@ -54,7 +54,7 @@ module-name = "skybornbackend._backend_rs"
 manifest-path = "rust/skybornbackend-py/Cargo.toml"
 python-source = "src"
 exclude = [
-    "fortran_ref/**",
+    "legacy/**",
     "tools/**",
     "rust/target/**",
     "target/**",
