@@ -1,6 +1,6 @@
 # skyborn-backend (`skybornbackend`)
 
-Prebuilt Fortran, C, and Cython numerical computation kernels powering the [**Skyborn**](https://github.com/skyborn-org/Skyborn) atmospheric and climate science ecosystem.
+Prebuilt Pure-Rust numerical computation kernels powering the [**Skyborn**](https://github.com/skyborn-org/Skyborn) atmospheric and climate science ecosystem.
 
 Part of the [**Skyborn** (`skyborn-org`)](https://github.com/skyborn-org) organization.
 
@@ -12,7 +12,7 @@ Part of the [**Skyborn** (`skyborn-org`)](https://github.com/skyborn-org) organi
   - `GPI`: Potential intensity kernels (`tropical_cyclone_potential_intensity`)
   - `cape` & `dcape`: Convective and downdraft CAPE kernels
   - `causality`: Batch Liang–Kleeman information flow & AR(1) kernels
-  - `filter`: Lanczos filtering Fortran kernels
+  - `filter`: Lanczos filtering kernels
   - `geostrophic`: Geostrophic wind solver (`geostrophicwind`)
   - `growth_rate`: Eady baroclinic & barotropic growth rate kernels
   - `mann_kendall`: Vectorized multidimensional Mann–Kendall & Theil–Sen kernels
@@ -30,12 +30,19 @@ pip install skyborn
 ## Developer Incremental Build Tips
 
 ```bash
-# First inplace build compiles all 12 Meson modules:
-python setup.py build_ext --inplace
+# Run Rust workspace unit tests & doc check (uses RAM disk on macOS):
+./tools/with_ramdisk.sh cargo test --release --workspace --exclude skybornbackend-py
 
-# Subsequent edits reuse Ninja caches; optionally target a single module:
-SKYBORN_BUILD_ONLY=calc.mann_kendall python setup.py build_ext --inplace
+# Build a fast incremental wheel (Thin LTO):
+./tools/with_ramdisk.sh maturin build --release -m rust/skybornbackend-py/Cargo.toml
+
+# Build a release distribution wheel (Fat LTO):
+./tools/with_ramdisk.sh maturin build --profile dist -m rust/skybornbackend-py/Cargo.toml
 ```
+
+## Legacy Reference Archive
+
+The original `0.1.x` Fortran, C, and Cython reference sources (plus legacy `meson.build` and `setup.py` scripts) are archived for reference under [`legacy/`](legacy/README.md) (and git tag `v0.1.0`) and are excluded from binary wheels and source distributions.
 
 ## License
 

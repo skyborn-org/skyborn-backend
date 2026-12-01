@@ -1,0 +1,20 @@
+[package]
+name = "skybornbackend-py"
+version = "0.2.0"
+edition = "2021"
+license = "BSD-3-Clause"
+
+[lib]
+name = "_backend_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+skyborn-core = { path = "../skyborn-core" }
+skyborn-gridfill = { path = "../skyborn-gridfill" }
+skyborn-interp = { path = "../skyborn-interp" }
+skyborn-stats = { path = "../skyborn-stats" }
+skyborn-thermo = { path = "../skyborn-thermo" }
+skyborn-dynamics = { path = "../skyborn-dynamics" }
+pyo3 = { version = "0.30", features = ["extension-module"] }
+numpy = "0.30"
+rayon = "1.12"

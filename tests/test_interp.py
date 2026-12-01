@@ -1,0 +1,932 @@
+"""Pure-Rust interpolation & regrid kernel tests and differential parity checks."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from _oracle_helpers import load_oracle, sample_curvilinear_grid, sample_hybrid_profile
+from skybornbackend.interp.fortran.grid2triple import grid2triple
+from skybornbackend.interp.fortran.int2p_kernels import (
+    dinterp_pressure_1d,
+    interp_pressure_nd,
+)
+from skybornbackend.interp.fortran.isentropic_kernels import (
+    dinterp_to_isentropic_corder_into,
+    interp_to_isentropic_nd,
+)
+from skybornbackend.interp.fortran.rcm2points import drcm2points
+from skybornbackend.interp.fortran.rcm2rgrid import drcm2rgrid, drgrid2rcm
+from skybornbackend.interp.fortran.triple2grid import triple2grid1
+from skybornbackend.interp.fortran.vinth2p_kernels import (
+    ddelta_pressure_hybrid_pa,
+    ddelta_pressure_hybrid_pa_into,
+    delta_pressure_hybrid_nd,
+    dgeopotential_height_hybrid_corder_pa_into,
+    dpressure_at_hybrid_levels_pa,
+    dpressure_at_hybrid_levels_pa_into,
+    dsigma2hybrid_nodes,
+    dsigma2hybrid_nodes_corder_into,
+    dsigma2hybrid_nodes_into,
+    dvinth2p_ecmwf_nodes_corder_pa_into,
+    dvinth2p_ecmwf_nodes_pa,
+    dvinth2p_ecmwf_nodes_pa_into,
+    dvinth2p_nodes_corder_pa_into,
+    dvinth2p_nodes_pa,
+    dvinth2p_nodes_pa_into,
+    geopotential_height_hybrid_nd,
+    hybrid_hydrostatic_nd,
+    interp_hybrid_to_pressure_nd,
+    interp_hybrid_to_pressure_reduce_nd,
+)
+from skybornbackend.interp.regrid import (
+    bilinear_regrid,
+    bilinear_regrid_nd,
+    conservative_latitude_weights,
+    conservative_longitude_weights,
+    conservative_regrid,
+    nearest_neighbor_indices,
+    nearest_regrid_apply,
+)
+
+
+def test_regrid_functional():
+    # Conservative weights sum to 1 along source dimension inside interior domain
+    slon = np.linspace(0.0, 355.0, 72)
+    slat = np.linspace(-87.5, 87.5, 36)
+    tlon = np.linspace(5.0, 350.0, 36)
+    tlat = np.linspace(-80.0, 80.0, 17)
+    lw = conservative_longitude_weights(slon, tlon)
+    aw = conservative_latitude_weights(slat, tlat)
+    assert np.allclose(lw.sum(axis=1), 1.0, atol=1e-12)
+    assert np.allclose(aw.sum(axis=1), 1.0, atol=1e-12)
+
+    field = np.full((2, len(slon), len(slat)), 4.5, dtype=np.float64)
+    out_cons = conservative_regrid(field, lw, aw)
+    assert out_cons.shape == (2, len(tlon), len(tlat))
+    assert np.allclose(out_cons, 4.5, atol=1e-12)
+
+    out_bilin = bilinear_regrid_nd(field, slon, slat, tlon, tlat)
+    assert out_bilin.shape == (2, len(tlon), len(tlat))
+    assert np.allclose(out_bilin, 4.5, atol=1e-12)
+
+    idx = nearest_neighbor_indices(slon, slat, tlon, tlat)
+    for dt in (np.float64, np.float32, np.int32, bool):
+        src_t = np.ones((2, len(slon), len(slat)), dtype=dt)
+        res_t = nearest_regrid_apply(src_t, idx, len(tlon), len(tlat))
+        assert res_t.dtype == dt and res_t.shape == (2, len(tlon), len(tlat))
+
+
+def test_differential_oracle_regrid():
+    oracle = load_oracle("interp/regrid*.so")
+    rng = np.random.default_rng(77)
+    slon = np.linspace(0.0, 355.0, 72)
+    slat = np.linspace(-88.0, 88.0, 36)
+    tlon = np.linspace(2.5, 352.5, 40)
+    tlat = np.linspace(-85.0, 85.0, 21)
+
+    lw_r = conservative_longitude_weights(slon, tlon)
+    lw_o = oracle.conservative_longitude_weights(slon, tlon)
+    assert np.max(np.abs(lw_r - lw_o)) <= 1e-13
+
+    aw_r = conservative_latitude_weights(slat, tlat)
+    aw_o = oracle.conservative_latitude_weights(slat, tlat)
+    assert np.max(np.abs(aw_r - aw_o)) <= 1e-13
+
+    field_2d = rng.standard_normal((len(slon), len(slat)))
+    field_3d = rng.standard_normal((4, len(slon), len(slat)))
+    field_3d[1, 5:10, 8:14] = np.nan
+
+    assert (
+        np.max(
+            np.abs(
+                np.nan_to_num(conservative_regrid(field_3d, lw_r, aw_r))
+                - np.nan_to_num(oracle.conservative_regrid(field_3d, lw_o, aw_o))
+            )
+        )
+        <= 1e-13
+    )
+    assert np.array_equal(
+        np.isnan(conservative_regrid(field_3d, lw_r, aw_r)),
+        np.isnan(oracle.conservative_regrid(field_3d, lw_o, aw_o)),
+    )
+
+    b2_r = bilinear_regrid(field_2d, slon, slat, tlon, tlat)
+    b2_o = oracle.bilinear_regrid(field_2d, slon, slat, tlon, tlat)
+    assert np.max(np.abs(b2_r - b2_o)) <= 1e-13
+
+    bn_r = bilinear_regrid_nd(field_3d, slon, slat, tlon, tlat)
+    bn_o = oracle.bilinear_regrid_nd(field_3d, slon, slat, tlon, tlat)
+    assert np.max(np.abs(np.nan_to_num(bn_r) - np.nan_to_num(bn_o))) <= 1e-13
+    assert np.array_equal(np.isnan(bn_r), np.isnan(bn_o))
+
+    idx_r = nearest_neighbor_indices(slon, slat, tlon, tlat)
+    idx_o = oracle.nearest_neighbor_indices(slon, slat, tlon, tlat)
+    assert np.array_equal(idx_r, idx_o)
+
+    for arr in (
+        field_3d,
+        field_3d.astype(np.float32),
+        rng.integers(-50, 50, size=field_3d.shape, dtype=np.int32),
+        rng.random(field_3d.shape) > 0.5,
+    ):
+        a_r = nearest_regrid_apply(arr, idx_r, len(tlon), len(tlat))
+        a_o = oracle.nearest_regrid_apply(arr, idx_o, len(tlon), len(tlat))
+        assert a_r.dtype == a_o.dtype
+        assert np.array_equal(a_r, a_o, equal_nan=True)
+
+
+def test_vinth2p_hybrid_pressures_and_geopotential_ci():
+    case = sample_hybrid_profile(nlev=14, ncol=8, seed=11)
+    p0 = case["p0"]
+    hyai, hybi = case["hyai"], case["hybi"]
+    hyam, hybm = case["hyam"], case["hybm"]
+    psfc = case["psfc"]
+
+    p_mid = dpressure_at_hybrid_levels_pa(psfc, hyam, hybm, p0)
+    assert p_mid.shape == (14, 8)
+    assert np.all(np.diff(p_mid, axis=0) > 0.0)
+
+    p_buf = np.empty((14, 8), dtype=np.float64, order="F")
+    dpressure_at_hybrid_levels_pa_into(psfc, p_buf, hyam, hybm, p0)
+    assert np.allclose(p_mid, p_buf, atol=1e-14)
+
+    dp = ddelta_pressure_hybrid_pa(psfc, hyai, hybi, p0)
+    assert dp.shape == (13 + 1, 8)
+    assert np.allclose(dp.sum(axis=0), psfc, atol=1e-11)
+
+    dp_buf = np.empty((14, 8), dtype=np.float64, order="F")
+    ddelta_pressure_hybrid_pa_into(psfc, dp_buf, hyai, hybi, p0)
+    assert np.allclose(dp, dp_buf, atol=1e-14)
+
+    # C-order geopotential height consistency with fused ND API
+    nouter, nlev, ninner = 2, 14, 4
+    t_c = np.ascontiguousarray(case["temp"].reshape(nlev, nouter, ninner).transpose(1, 0, 2))
+    q_c = np.ascontiguousarray(case["q"].reshape(nlev, nouter, ninner).transpose(1, 0, 2))
+    z3_c = np.empty_like(t_c)
+    dgeopotential_height_hybrid_corder_pa_into(
+        t_c.reshape(-1),
+        q_c.reshape(-1),
+        z3_c.reshape(-1),
+        psfc,
+        case["phis"],
+        hyai,
+        hybi,
+        p0,
+        nouter=nouter,
+        nlev=nlev,
+        ninner=ninner,
+    )
+    assert np.all(np.diff(z3_c, axis=1) < 0.0)
+
+    # Modern ND APIs: float64 & float32, negative lev_axis, ERA5 (lat, lon, 1, lev) layout
+    ps_2d = psfc.reshape(nouter, ninner)
+    phis_2d = case["phis"].reshape(nouter, ninner)
+    dp_nd = delta_pressure_hybrid_nd(ps_2d, hyai, hybi, p0=p0, lev_axis=1)
+    assert dp_nd.shape == (nouter, nlev, ninner)
+    assert np.allclose(dp_nd, dp.T.reshape(nouter, ninner, nlev).transpose(0, 2, 1), atol=1e-12)
+
+    z_nd = geopotential_height_hybrid_nd(
+        t_c, q_c, ps_2d, phis_2d, hyai, hybi, p0=p0, lev_axis=1, return_geopotential=False
+    )
+    assert np.allclose(z_nd, z3_c, atol=1e-12)
+
+    # ERA5 (lat, lon, time, hybrid) float32 zero-transpose test
+    t_era5 = np.ascontiguousarray(t_c.transpose(0, 2, 1)[:, :, None, :].astype(np.float32))
+    q_era5 = np.ascontiguousarray(q_c.transpose(0, 2, 1)[:, :, None, :].astype(np.float32))
+    ps_era5 = ps_2d[:, :, None].astype(np.float32)
+    dp_era5, phi_era5 = hybrid_hydrostatic_nd(
+        t_era5,
+        q_era5,
+        ps_era5,
+        phis_2d.astype(np.float32),
+        hyai,
+        hybi,
+        p0=p0,
+        lev_axis=-1,
+        return_geopotential=True,
+    )
+    assert dp_era5.dtype == np.float32 and phi_era5.dtype == np.float32
+    assert dp_era5.shape == t_era5.shape and phi_era5.shape == t_era5.shape
+    assert np.allclose(
+        phi_era5[:, :, 0, :],
+        (z3_c * 9.80665).transpose(0, 2, 1),
+        rtol=1e-5,
+        atol=1e-1,
+    )
+
+
+def test_vinth2p_interp_sigma2hybrid_and_streaming_reduce_ci():
+    case = sample_hybrid_profile(nlev=16, ncol=12, seed=21)
+    p0 = case["p0"]
+    hyam, hybm = case["hyam"], case["hybm"]
+    psfc = case["psfc"]
+    plevo = np.array([10000.0, 25000.0, 50000.0, 70000.0, 85000.0, 92500.0, 100000.0])
+    spvl = -999.0
+
+    out_lin = dvinth2p_nodes_pa(case["temp"], hyam, hybm, p0, plevo, 1, psfc, spvl, 0)
+    assert out_lin.shape == (len(plevo), 12)
+    out_log = dvinth2p_nodes_pa(case["temp"], hyam, hybm, p0, plevo, 2, psfc, spvl, 1)
+    assert np.all(out_log != spvl)
+
+    out_ecmwf = dvinth2p_ecmwf_nodes_pa(
+        case["temp"], hyam, hybm, p0, plevo, 2, psfc, spvl, 1, 1, case["tbot"], case["phis"]
+    )
+    assert out_ecmwf.shape == (len(plevo), 12)
+
+    # Sigma2hybrid
+    sigmai = np.linspace(0.05, 0.99, 16)
+    sigmao = (hyam[:, None] * p0 + hybm[:, None] * psfc[None, :]) / psfc[None, :]
+    s2h = dsigma2hybrid_nodes(case["temp"], sigmai, np.asfortranarray(sigmao), 1, spvl)
+    assert s2h.shape == (16, 12)
+
+    # ERA5-style (lat=3, lon=4, time=1, lev=16) interp + streaming reduction
+    t_era5 = np.ascontiguousarray(case["temp"].T.reshape(3, 4, 1, 16))
+    ps_era5 = psfc.reshape(3, 4, 1)
+    p_nd = interp_hybrid_to_pressure_nd(
+        t_era5, ps_era5, hyam, hybm, plevo, p0=p0, lev_axis=-1, intyp=1, kxtrp=False
+    )
+    assert p_nd.shape == (3, 4, 1, len(plevo))
+
+    # Compare streaming zonal sum & mean (reduce_axis=1) against explicit NaN-aware reductions
+    sum_stream = interp_hybrid_to_pressure_reduce_nd(
+        t_era5,
+        ps_era5,
+        hyam,
+        hybm,
+        plevo,
+        p0=p0,
+        lev_axis=-1,
+        reduce_axis=1,
+        reduction="sum",
+        intyp=1,
+        kxtrp=False,
+    )
+    mean_stream = interp_hybrid_to_pressure_reduce_nd(
+        t_era5,
+        ps_era5,
+        hyam,
+        hybm,
+        plevo,
+        p0=p0,
+        lev_axis=-1,
+        reduce_axis=1,
+        reduction="mean",
+        intyp=1,
+        kxtrp=False,
+    )
+    valid_count = np.sum(~np.isnan(p_nd), axis=1)
+    expected_sum = np.where(valid_count > 0, np.nansum(p_nd, axis=1), np.nan)
+    expected_mean = np.where(valid_count > 0, np.nansum(p_nd, axis=1) / np.maximum(valid_count, 1), np.nan)
+    assert np.array_equal(np.isnan(sum_stream), np.isnan(expected_sum))
+    assert np.allclose(np.nan_to_num(sum_stream), np.nan_to_num(expected_sum), atol=1e-12)
+    assert np.allclose(np.nan_to_num(mean_stream), np.nan_to_num(expected_mean), atol=1e-12)
+
+
+def test_int2p_and_isentropic_ci():
+    pin = np.array([1000.0, 850.0, 700.0, 500.0, 300.0, 100.0])
+    xin = 290.0 - 0.08 * (1000.0 - pin)
+    pout = np.array([925.0, 775.0, 400.0, 50.0])
+    xmsg = -9999.0
+
+    xxout, ier = dinterp_pressure_1d(pin, xin, pout, 1, xmsg)
+    assert ier == 0
+    assert xxout.shape == pout.shape
+    assert np.isclose(xxout[0], 0.5 * (xin[0] + xin[1]), atol=1e-12)
+    assert xxout[-1] == xmsg
+
+    # ND pressure interp across f32 & f64 with lev_axis=1 and lev_axis=-1
+    data_nd = np.broadcast_to(xin[None, :, None], (3, len(pin), 4)).copy()
+    out_nd = interp_pressure_nd(pin, data_nd, pout, lev_axis=1, linlog=1)
+    assert out_nd.shape == (3, len(pout), 4)
+    assert np.isnan(out_nd[:, -1, :]).all()
+    assert np.allclose(out_nd[:, :3, :], xxout[:3][None, :, None], atol=1e-12)
+
+    out_nd_f32 = interp_pressure_nd(
+        pin.astype(np.float32),
+        data_nd.transpose(0, 2, 1).astype(np.float32),
+        pout.astype(np.float32),
+        lev_axis=-1,
+        linlog=2,
+    )
+    assert out_nd_f32.dtype == np.float32 and out_nd_f32.shape == (3, 4, len(pout))
+
+    # Isentropic interpolation
+    nouter, nlev, ninner = 2, 6, 3
+    p_3d = np.broadcast_to((pin * 100.0)[None, :, None], (nouter, nlev, ninner)).copy()
+    t_3d = np.broadcast_to((295.0 - 0.05 * (1000.0 - pin))[None, :, None], (nouter, nlev, ninner)).copy()
+    theta_levels = np.array([295.0, 310.0, 330.0])
+    out_iso = np.empty((nouter, len(theta_levels), ninner), dtype=np.float64)
+    dinterp_to_isentropic_corder_into(
+        t_3d.reshape(-1),
+        t_3d.reshape(-1),
+        p_3d.reshape(-1),
+        theta_levels,
+        out_iso.reshape(-1),
+        100000.0,
+        0.2854,
+        -9999.0,
+        0,
+        nouter,
+        nlev,
+        ninner,
+    )
+    assert out_iso.shape == (nouter, len(theta_levels), ninner)
+
+    out_iso_nd = interp_to_isentropic_nd(
+        t_3d,
+        t_3d,
+        p_3d,
+        theta_levels,
+        lev_axis=1,
+        p0=100000.0,
+        kappa=0.2854,
+        extrapolate=False,
+        spvl=-9999.0,
+    )
+    assert np.allclose(out_iso_nd, out_iso, atol=1e-12)
+
+
+def test_triple_and_rcm_ci():
+    x = np.linspace(0.0, 3.0, 4)
+    y = np.linspace(10.0, 12.0, 3)
+    z = np.asfortranarray(np.arange(12.0, dtype=np.float64).reshape(4, 3))
+    z[1, 1] = -99.0
+    d, ld = grid2triple(x, y, z, -99.0)
+    assert ld == 11
+    assert d.shape == (12, 3)
+
+    grid = triple2grid1(d[:ld, 0], d[:ld, 1], d[:ld, 2], x, y, zmsg=-99.0, domain=1.0, method=1)
+    assert grid.shape == (4, 3)
+    assert np.isclose(grid[0, 0], z[0, 0], atol=1e-12)
+    assert grid[1, 1] == -99.0
+
+    lat2d, lon2d, field = sample_curvilinear_grid(10, 12)
+    lat2d_f = np.asfortranarray(lat2d.T)
+    lon2d_f = np.asfortranarray(lon2d.T)
+    fi_f = np.asfortranarray(field.T[:, :, None])
+    pts_lat = np.array([28.0, 34.0])
+    pts_lon = np.array([110.0, 118.0])
+    fo_pts = drcm2points(lat2d_f, lon2d_f, fi_f, pts_lat, pts_lon, xmsg=-999.0, opt=0)
+    assert fo_pts.shape == (2, 1) and np.all(np.isfinite(fo_pts))
+
+    lat1d = np.linspace(22.0, 42.0, 6)
+    lon1d = np.linspace(102.0, 126.0, 7)
+    fo_reg = drcm2rgrid(lat2d_f, lon2d_f, fi_f, lat1d, lon1d, xmsg=-999.0, ncrit=1, opt=1)
+    assert fo_reg.shape == (7, 6, 1)
+
+    fo_rcm = drgrid2rcm(lat1d, lon1d, fo_reg, lat2d_f, lon2d_f, xmsg=-999.0, ncrit=1, opt=1)
+    assert fo_rcm.shape == (12, 10, 1)
+
+
+@pytest.mark.parametrize("intyp", [1, 2, 3])
+@pytest.mark.parametrize("kxtrp", [0, 1])
+def test_differential_oracle_vinth2p_all_14(intyp, kxtrp):
+    oracle = load_oracle("interp/fortran/vinth2p_kernels*.so")
+    case = sample_hybrid_profile(nlev=18, ncol=12, seed=202)
+    p0 = case["p0"]
+    hyai, hybi = case["hyai"], case["hybi"]
+    hyam, hybm = case["hyam"], case["hybm"]
+    psfc, phis, tbot = case["psfc"], case["phis"], case["tbot"]
+    temp, q = case["temp"], case["q"]
+    plevo = np.array([5000.0, 15000.0, 30000.0, 50000.0, 70000.0, 85000.0, 100000.0, 105000.0])
+    spvl = -999.0
+
+    # 1-2: pressure_at_hybrid_levels (_pa and _pa_into)
+    p_r = dpressure_at_hybrid_levels_pa(psfc, hyam, hybm, p0)
+    p_o = oracle.dpressure_at_hybrid_levels_pa(psfc, hyam, hybm, p0)
+    assert np.allclose(p_r, p_o, rtol=1e-13, atol=1e-13)
+
+    p_into_r = np.empty_like(p_r, order="F")
+    p_into_o = np.empty_like(p_o, order="F")
+    dpressure_at_hybrid_levels_pa_into(psfc, p_into_r, hyam, hybm, p0, ncol=12, nlev=18)
+    oracle.dpressure_at_hybrid_levels_pa_into(psfc, p_into_o, hyam, hybm, p0, ncol=12, nlev=18)
+    assert np.allclose(p_into_r, p_into_o, rtol=1e-13, atol=1e-13)
+
+    # 3-4: delta_pressure_hybrid (_pa and _pa_into)
+    dp_r = ddelta_pressure_hybrid_pa(psfc, hyai, hybi, p0, nlevo=18, ncol=12, nlev=19)
+    dp_o = oracle.ddelta_pressure_hybrid_pa(psfc, hyai, hybi, p0, nlevo=18, ncol=12, nlev=19)
+    assert np.allclose(dp_r, dp_o, rtol=1e-13, atol=1e-13)
+
+    dp_into_r = np.empty_like(dp_r, order="F")
+    dp_into_o = np.empty_like(dp_o, order="F")
+    ddelta_pressure_hybrid_pa_into(psfc, dp_into_r, hyai, hybi, p0, nlevo=18, ncol=12, nlev=19)
+    oracle.ddelta_pressure_hybrid_pa_into(psfc, dp_into_o, hyai, hybi, p0, nlevo=18, ncol=12, nlev=19)
+    assert np.allclose(dp_into_r, dp_into_o, rtol=1e-13, atol=1e-13)
+
+    # 5: geopotential_height_hybrid_corder_pa_into
+    nouter, nlev, ninner = 3, 18, 4
+    t_c = np.ascontiguousarray(temp.reshape(nlev, nouter, ninner).transpose(1, 0, 2))
+    q_c = np.ascontiguousarray(q.reshape(nlev, nouter, ninner).transpose(1, 0, 2))
+    z_r = np.empty_like(t_c)
+    z_o = np.empty_like(t_c)
+    dgeopotential_height_hybrid_corder_pa_into(
+        t_c.reshape(-1),
+        q_c.reshape(-1),
+        z_r.reshape(-1),
+        psfc,
+        phis,
+        hyai,
+        hybi,
+        p0,
+        nouter=nouter,
+        nlev=nlev,
+        ninner=ninner,
+    )
+    oracle.dgeopotential_height_hybrid_corder_pa_into(
+        t_c.reshape(-1),
+        q_c.reshape(-1),
+        z_o.reshape(-1),
+        psfc,
+        phis,
+        hyai,
+        hybi,
+        p0,
+        nouter=nouter,
+        nlev=nlev,
+        ninner=ninner,
+    )
+    assert np.allclose(z_r, z_o, rtol=1e-13, atol=1e-12)
+
+    # 6-8: dvinth2p_nodes_pa, _into, _corder_pa_into
+    v_r = dvinth2p_nodes_pa(temp, hyam, hybm, p0, plevo, intyp, psfc, spvl, kxtrp)
+    v_o = oracle.dvinth2p_nodes_pa(temp, hyam, hybm, p0, plevo, intyp, psfc, spvl, kxtrp)
+    assert np.allclose(v_r, v_o, rtol=1e-13, atol=1e-12)
+
+    v_into_r = np.empty_like(v_r, order="F")
+    v_into_o = np.empty_like(v_o, order="F")
+    dvinth2p_nodes_pa_into(temp, v_into_r, hyam, hybm, p0, plevo, intyp, psfc, spvl, kxtrp)
+    oracle.dvinth2p_nodes_pa_into(temp, v_into_o, hyam, hybm, p0, plevo, intyp, psfc, spvl, kxtrp)
+    assert np.allclose(v_into_r, v_into_o, rtol=1e-13, atol=1e-12)
+
+    vc_r = np.empty((nouter, len(plevo), ninner), dtype=np.float64)
+    vc_o = np.empty((nouter, len(plevo), ninner), dtype=np.float64)
+    dvinth2p_nodes_corder_pa_into(
+        t_c.reshape(-1),
+        vc_r.reshape(-1),
+        hyam,
+        hybm,
+        p0,
+        plevo,
+        intyp,
+        psfc,
+        spvl,
+        kxtrp,
+        nouter,
+        ninner,
+    )
+    oracle.dvinth2p_nodes_corder_pa_into(
+        t_c.reshape(-1),
+        vc_o.reshape(-1),
+        hyam,
+        hybm,
+        p0,
+        plevo,
+        intyp,
+        psfc,
+        spvl,
+        kxtrp,
+        nouter,
+        ninner,
+    )
+    assert np.allclose(vc_r, vc_o, rtol=1e-13, atol=1e-12)
+
+    # 9-11: dvinth2p_ecmwf_nodes_pa, _into, _corder_pa_into across varflg in (-1, 0, 1)
+    for varflg in (-1, 0, 1):
+        ve_r = dvinth2p_ecmwf_nodes_pa(
+            temp, hyam, hybm, p0, plevo, intyp, psfc, spvl, kxtrp, varflg, tbot, phis
+        )
+        ve_o = oracle.dvinth2p_ecmwf_nodes_pa(
+            temp, hyam, hybm, p0, plevo, intyp, psfc, spvl, kxtrp, varflg, tbot, phis
+        )
+        assert np.allclose(ve_r, ve_o, rtol=1e-13, atol=1e-12)
+
+        ve_into_r = np.empty_like(ve_r, order="F")
+        ve_into_o = np.empty_like(ve_o, order="F")
+        dvinth2p_ecmwf_nodes_pa_into(
+            temp, ve_into_r, hyam, hybm, p0, plevo, intyp, psfc, spvl, kxtrp, varflg, tbot, phis
+        )
+        oracle.dvinth2p_ecmwf_nodes_pa_into(
+            temp, ve_into_o, hyam, hybm, p0, plevo, intyp, psfc, spvl, kxtrp, varflg, tbot, phis
+        )
+        assert np.allclose(ve_into_r, ve_into_o, rtol=1e-13, atol=1e-12)
+
+        vec_r = np.empty((nouter, len(plevo), ninner), dtype=np.float64)
+        vec_o = np.empty((nouter, len(plevo), ninner), dtype=np.float64)
+        dvinth2p_ecmwf_nodes_corder_pa_into(
+            t_c.reshape(-1),
+            vec_r.reshape(-1),
+            hyam,
+            hybm,
+            p0,
+            plevo,
+            intyp,
+            psfc,
+            spvl,
+            kxtrp,
+            nouter,
+            ninner,
+            varflg,
+            tbot,
+            phis,
+        )
+        oracle.dvinth2p_ecmwf_nodes_corder_pa_into(
+            t_c.reshape(-1),
+            vec_o.reshape(-1),
+            hyam,
+            hybm,
+            p0,
+            plevo,
+            intyp,
+            psfc,
+            spvl,
+            kxtrp,
+            nouter,
+            ninner,
+            varflg,
+            tbot,
+            phis,
+        )
+        assert np.allclose(vec_r, vec_o, rtol=1e-13, atol=1e-12)
+
+    # 12-14: dsigma2hybrid_nodes, _into, _corder_into
+    sigmai = np.linspace(0.02, 0.995, nlev)
+    sigmao = np.asfortranarray((hyam[:, None] * p0 + hybm[:, None] * psfc[None, :]) / psfc[None, :])
+    s_r = dsigma2hybrid_nodes(temp, sigmai, sigmao, intyp, spvl, nlevo=nlev)
+    s_o = oracle.dsigma2hybrid_nodes(temp, sigmai, sigmao, intyp, spvl, nlevo=nlev)
+    assert np.allclose(s_r, s_o, rtol=1e-13, atol=1e-12)
+
+    s_into_r = np.empty_like(s_r, order="F")
+    s_into_o = np.empty_like(s_o, order="F")
+    dsigma2hybrid_nodes_into(temp, s_into_r, sigmai, sigmao, intyp, spvl, nlevo=nlev)
+    oracle.dsigma2hybrid_nodes_into(temp, s_into_o, sigmai, sigmao, intyp, spvl, nlevo=nlev)
+    assert np.allclose(s_into_r, s_into_o, rtol=1e-13, atol=1e-12)
+
+    sc_r = np.empty((nouter, nlev, ninner), dtype=np.float64)
+    sc_o = np.empty((nouter, nlev, ninner), dtype=np.float64)
+    dsigma2hybrid_nodes_corder_into(
+        t_c.reshape(-1),
+        sc_r.reshape(-1),
+        sigmai,
+        hyam,
+        hybm,
+        p0,
+        psfc,
+        intyp,
+        spvl,
+        nouter,
+        ninner,
+        nlev,
+    )
+    oracle.dsigma2hybrid_nodes_corder_into(
+        t_c.reshape(-1),
+        sc_o.reshape(-1),
+        sigmai,
+        hyam,
+        hybm,
+        p0,
+        psfc,
+        intyp,
+        spvl,
+        nouter,
+        ninner,
+        nlev,
+    )
+    assert np.allclose(sc_r, sc_o, rtol=1e-13, atol=1e-12)
+
+    # Verify modern ND APIs against legacy C-order oracles (both lev_axis=1 and ERA5 lev_axis=-1)
+    ps_2d = psfc.reshape(nouter, ninner)
+    phis_2d = phis.reshape(nouter, ninner)
+    dp_nd = delta_pressure_hybrid_nd(ps_2d, hyai, hybi, p0=p0, lev_axis=1)
+    assert np.allclose(dp_nd, dp_o.T.reshape(nouter, ninner, nlev).transpose(0, 2, 1), rtol=1e-13, atol=1e-12)
+
+    z_nd = geopotential_height_hybrid_nd(t_c, q_c, ps_2d, phis_2d, hyai, hybi, p0=p0, lev_axis=1)
+    assert np.allclose(z_nd, z_o, rtol=1e-13, atol=1e-12)
+
+    v_nd = interp_hybrid_to_pressure_nd(
+        t_c, ps_2d, hyam, hybm, plevo, p0=p0, lev_axis=1, intyp=intyp, kxtrp=bool(kxtrp), spvl=spvl
+    )
+    assert np.allclose(v_nd, vc_o, rtol=1e-13, atol=1e-12)
+
+    # ERA5 (nouter, ninner, 1, nlev) non-trivial out= and negative lev_axis=-1
+    t_era5 = np.ascontiguousarray(t_c.transpose(0, 2, 1)[:, :, None, :])
+    q_era5 = np.ascontiguousarray(q_c.transpose(0, 2, 1)[:, :, None, :])
+    ps_era5 = np.ascontiguousarray(ps_2d[:, :, None])
+    out_era5 = np.empty((nouter, ninner, 1, len(plevo)), dtype=np.float64)
+    interp_hybrid_to_pressure_nd(
+        t_era5,
+        ps_era5,
+        hyam,
+        hybm,
+        plevo,
+        p0=p0,
+        lev_axis=-1,
+        intyp=intyp,
+        kxtrp=bool(kxtrp),
+        spvl=spvl,
+        out=out_era5,
+    )
+    assert np.allclose(out_era5[:, :, 0, :], vc_o.transpose(0, 2, 1), rtol=1e-13, atol=1e-12)
+
+    # Fused hybrid_hydrostatic_nd & streaming interp_hybrid_to_pressure_reduce_nd parity vs oracle
+    dp_fused, phi_fused = hybrid_hydrostatic_nd(
+        t_era5, q_era5, ps_era5, phis_2d, hyai, hybi, p0=p0, lev_axis=-1, return_geopotential=True
+    )
+    assert np.allclose(dp_fused[:, :, 0, :], dp_o.T.reshape(nouter, ninner, nlev), rtol=1e-13, atol=1e-12)
+    assert np.allclose(phi_fused[:, :, 0, :], (z_o * 9.80665).transpose(0, 2, 1), rtol=1e-13, atol=1e-12)
+
+    sum_stream = interp_hybrid_to_pressure_reduce_nd(
+        t_era5,
+        ps_era5,
+        hyam,
+        hybm,
+        plevo,
+        p0=p0,
+        lev_axis=-1,
+        reduce_axis=1,
+        reduction="sum",
+        intyp=intyp,
+        kxtrp=bool(kxtrp),
+        spvl=None,
+    )
+    vc_masked = np.where(vc_o == spvl, np.nan, vc_o)
+    valid_cnt = np.sum(~np.isnan(vc_masked), axis=2)
+    expected_sum = np.where(valid_cnt > 0, np.nansum(vc_masked, axis=2), np.nan)[:, None, :]
+    assert np.array_equal(np.isnan(sum_stream), np.isnan(expected_sum))
+    assert np.allclose(np.nan_to_num(sum_stream), np.nan_to_num(expected_sum), rtol=1e-13, atol=1e-12)
+
+
+@pytest.mark.parametrize("linlog", [1, 2, -1, -2])
+def test_differential_oracle_int2p(linlog):
+    oracle = load_oracle("interp/fortran/int2p_kernels*.so")
+    rng = np.random.default_rng(305 + linlog)
+    pin = np.array([1000.0, 925.0, 850.0, 700.0, 500.0, 300.0, 200.0, 100.0])
+    xin = 250.0 + 30.0 * np.sin(pin / 300.0) + rng.normal(0.0, 0.5, size=len(pin))
+    xin[3] = 1e36  # xmsg missing test
+    pout = np.array([1050.0, 950.0, 800.0, 600.0, 400.0, 150.0, 50.0])
+    xmsg = 1e36
+
+    r_out, r_ier = dinterp_pressure_1d(pin, xin, pout, linlog, xmsg)
+    o_out, o_ier = oracle.dinterp_pressure_1d(pin, xin, pout, linlog, xmsg)
+    assert r_ier == o_ier == 0
+    assert np.max(np.abs(r_out - o_out)) <= 1e-13
+
+    # Reversed pressure order
+    r_rev, r_rev_ier = dinterp_pressure_1d(
+        pin[::-1].copy(), xin[::-1].copy(), pout[::-1].copy(), linlog, xmsg
+    )
+    o_rev, o_rev_ier = oracle.dinterp_pressure_1d(
+        pin[::-1].copy(), xin[::-1].copy(), pout[::-1].copy(), linlog, xmsg
+    )
+    assert r_rev_ier == o_rev_ier == 0
+    assert np.max(np.abs(r_rev - o_rev)) <= 1e-13
+
+
+@pytest.mark.parametrize("kxtrp", [0, 1])
+def test_differential_oracle_isentropic(kxtrp):
+    oracle = load_oracle("interp/fortran/isentropic_kernels*.so")
+    case = sample_hybrid_profile(nlev=12, ncol=6, seed=409 + kxtrp)
+    nouter, nlev, ninner = 2, 12, 3
+    p_f = dpressure_at_hybrid_levels_pa(case["psfc"], case["hyam"], case["hybm"], case["p0"])
+    p_c = np.ascontiguousarray(p_f.reshape(nlev, nouter, ninner).transpose(1, 0, 2))
+    t_c = np.ascontiguousarray(case["temp"].reshape(nlev, nouter, ninner).transpose(1, 0, 2))
+    d_c = np.ascontiguousarray(case["q"].reshape(nlev, nouter, ninner).transpose(1, 0, 2))
+    theta_levels = np.array([285.0, 300.0, 315.0, 330.0, 350.0, 380.0])
+    spvl = -9999.0
+
+    out_r = np.empty((nouter, len(theta_levels), ninner), dtype=np.float64)
+    out_o = np.empty((nouter, len(theta_levels), ninner), dtype=np.float64)
+    dinterp_to_isentropic_corder_into(
+        d_c.reshape(-1),
+        t_c.reshape(-1),
+        p_c.reshape(-1),
+        theta_levels,
+        out_r.reshape(-1),
+        100000.0,
+        0.2854,
+        spvl,
+        kxtrp,
+        nouter,
+        nlev,
+        ninner,
+    )
+    oracle.dinterp_to_isentropic_corder_into(
+        d_c.reshape(-1),
+        t_c.reshape(-1),
+        p_c.reshape(-1),
+        theta_levels,
+        out_o.reshape(-1),
+        100000.0,
+        0.2854,
+        spvl,
+        kxtrp,
+        nouter,
+        nlev,
+        ninner,
+    )
+    assert np.max(np.abs(out_r - out_o)) <= 1e-12
+
+
+def test_differential_oracle_grid2triple_and_triple2grid():
+    g2t_oracle = load_oracle("interp/fortran/grid2triple*.so")
+    t2g_oracle = load_oracle("interp/fortran/triple2grid*.so")
+
+    rng = np.random.default_rng(501)
+    x = np.linspace(-10.0, 20.0, 11)
+    y = np.linspace(30.0, 50.0, 9)
+    z = np.asfortranarray(rng.standard_normal((11, 9)))
+    zmsg = -999.0
+    z[2, 3] = zmsg
+    z[7, 0] = zmsg
+
+    d_r, ld_r = grid2triple(x, y, z, zmsg)
+    d_o, ld_o = g2t_oracle.grid2triple(x, y, z, zmsg)
+    assert ld_r == ld_o
+    assert np.max(np.abs(d_r[:ld_r] - d_o[:ld_o])) <= 1e-13
+
+    # Uniform grid with great-circle distance (method=1) across domain and distmx
+    gx = np.linspace(-12.0, 22.0, 13)
+    gy = np.linspace(28.0, 52.0, 10)
+    for domain in (0.0, 1.0, 2.0):
+        for distmx in (1000.0, 1.0e20):
+            gr_r = triple2grid1(
+                d_r[:ld_r, 0],
+                d_r[:ld_r, 1],
+                d_r[:ld_r, 2],
+                gx,
+                gy,
+                zmsg=zmsg,
+                domain=domain,
+                method=1,
+                distmx=distmx,
+            )
+            gr_o = t2g_oracle.triple2grid1(
+                d_o[:ld_o, 0],
+                d_o[:ld_o, 1],
+                d_o[:ld_o, 2],
+                gx,
+                gy,
+                zmsg=zmsg,
+                domain=domain,
+                method=1,
+                distmx=distmx,
+            )
+            assert np.max(np.abs(gr_r - gr_o)) <= 1e-13
+
+    # Non-uniform grid (mflag=0, nflag=0) exercises both method=0 and method=1 cleanly
+    gx_nu = np.array([-12.0, -9.0, -5.5, -2.0, 1.5, 5.2, 9.0, 13.5, 18.0, 22.0])
+    gy_nu = np.array([28.0, 30.5, 33.0, 36.2, 39.5, 43.0, 47.0, 52.0])
+    for method in (0, 1):
+        for domain in (0.0, 1.0, 2.0):
+            gr_r = triple2grid1(
+                d_r[:ld_r, 0],
+                d_r[:ld_r, 1],
+                d_r[:ld_r, 2],
+                gx_nu,
+                gy_nu,
+                zmsg=zmsg,
+                domain=domain,
+                method=method,
+                distmx=1000.0,
+            )
+            gr_o = t2g_oracle.triple2grid1(
+                d_o[:ld_o, 0],
+                d_o[:ld_o, 1],
+                d_o[:ld_o, 2],
+                gx_nu,
+                gy_nu,
+                zmsg=zmsg,
+                domain=domain,
+                method=method,
+                distmx=1000.0,
+            )
+            assert np.max(np.abs(gr_r - gr_o)) <= 1e-13
+
+
+def test_differential_oracle_rcm2points_and_rcm2rgrid():
+    p_oracle = load_oracle("interp/fortran/rcm2points*.so")
+    r_oracle = load_oracle("interp/fortran/rcm2rgrid*.so")
+
+    lat2d, lon2d, field = sample_curvilinear_grid(14, 16)
+    lat2d_f = np.asfortranarray(lat2d.T)
+    lon2d_f = np.asfortranarray(lon2d.T)
+    fi_2 = np.asfortranarray(np.stack([field, field * 1.5 + 3.0], axis=0).transpose(2, 1, 0))
+    xmsg = -999.0
+    fi_2[3, 4, 0] = xmsg
+
+    pts_lat = np.array([25.0, 32.5, 40.0, 5.0])  # includes out-of-domain point
+    pts_lon = np.array([108.0, 116.0, 124.0, 90.0])
+
+    for opt in (0, 1, 2):
+        po_r = drcm2points(lat2d_f, lon2d_f, fi_2, pts_lat, pts_lon, xmsg=xmsg, opt=opt)
+        po_o = p_oracle.drcm2points(lat2d_f, lon2d_f, fi_2, pts_lat, pts_lon, xmsg=xmsg, opt=opt)
+        assert np.max(np.abs(po_r - po_o)) <= 1e-13
+
+    lat1d = np.linspace(22.0, 42.0, 8)
+    lon1d = np.linspace(102.0, 126.0, 9)
+    for opt in (0, 1):
+        ro_r = drcm2rgrid(lat2d_f, lon2d_f, fi_2, lat1d, lon1d, xmsg=xmsg, ncrit=1, opt=opt)
+        ro_o = r_oracle.drcm2rgrid(lat2d_f, lon2d_f, fi_2, lat1d, lon1d, xmsg=xmsg, ncrit=1, opt=opt)
+        assert np.max(np.abs(ro_r - ro_o)) <= 1e-13
+
+    reg_fi = np.asfortranarray(
+        (np.sin(np.deg2rad(lat1d))[None, :] + np.cos(np.deg2rad(lon1d))[:, None])[:, :, None]
+    )
+    rcm_r = drgrid2rcm(lat1d, lon1d, reg_fi, lat2d_f, lon2d_f, xmsg=xmsg, ncrit=1, opt=1)
+    rcm_o = r_oracle.drgrid2rcm(lat1d, lon1d, reg_fi, lat2d_f, lon2d_f, xmsg=xmsg, ncrit=1, opt=1)
+    assert np.max(np.abs(rcm_r - rcm_o)) <= 1e-13
+
+
+def test_regression_fortran_order_zero_lev_and_rcm_empty_trailing():
+    # 1) F-contiguous inputs & F-contiguous `out=` buffers in vinth2p ND APIs
+    case = sample_hybrid_profile(nlev=10, ncol=6, seed=707)
+    nouter, nlev, ninner = 2, 10, 3
+    p0 = case["p0"]
+    hyai, hybi = case["hyai"], case["hybi"]
+    hyam, hybm = case["hyam"], case["hybm"]
+    ps_c = np.ascontiguousarray(case["psfc"].reshape(nouter, ninner))
+    ps_f = np.asfortranarray(ps_c)
+    phis_c = np.ascontiguousarray(case["phis"].reshape(nouter, ninner))
+    phis_f = np.asfortranarray(phis_c)
+    t_c = np.ascontiguousarray(case["temp"].reshape(nlev, nouter, ninner).transpose(1, 0, 2))
+    t_f = np.asfortranarray(t_c)
+    q_c = np.ascontiguousarray(case["q"].reshape(nlev, nouter, ninner).transpose(1, 0, 2))
+    q_f = np.asfortranarray(q_c)
+    plevo = np.array([20000.0, 50000.0, 85000.0])
+
+    dp_ref = delta_pressure_hybrid_nd(ps_c, hyai, hybi, p0=p0, lev_axis=1)
+    dp_from_f = delta_pressure_hybrid_nd(ps_f, hyai, hybi, p0=p0, lev_axis=1)
+    assert np.allclose(dp_from_f, dp_ref, rtol=1e-14, atol=1e-14)
+    dp_out_f = np.empty(dp_ref.shape, dtype=np.float64, order="F")
+    delta_pressure_hybrid_nd(ps_f, hyai, hybi, p0=p0, lev_axis=1, out=dp_out_f)
+    assert np.allclose(dp_out_f, dp_ref, rtol=1e-14, atol=1e-14)
+
+    z_ref = geopotential_height_hybrid_nd(t_c, q_c, ps_c, phis_c, hyai, hybi, p0=p0, lev_axis=1)
+    z_from_f = geopotential_height_hybrid_nd(t_f, q_f, ps_f, phis_f, hyai, hybi, p0=p0, lev_axis=1)
+    assert np.allclose(z_from_f, z_ref, rtol=1e-14, atol=1e-14)
+    z_out_f = np.empty(z_ref.shape, dtype=np.float64, order="F")
+    geopotential_height_hybrid_nd(t_f, q_f, ps_f, phis_f, hyai, hybi, p0=p0, lev_axis=1, out=z_out_f)
+    assert np.allclose(z_out_f, z_ref, rtol=1e-14, atol=1e-14)
+
+    v_ref = interp_hybrid_to_pressure_nd(t_c, ps_c, hyam, hybm, plevo, p0=p0, lev_axis=1, intyp=1, kxtrp=False)
+    v_from_f = interp_hybrid_to_pressure_nd(t_f, ps_f, hyam, hybm, plevo, p0=p0, lev_axis=1, intyp=1, kxtrp=False)
+    assert np.allclose(v_from_f, v_ref, rtol=1e-14, atol=1e-14, equal_nan=True)
+    v_out_f = np.empty(v_ref.shape, dtype=np.float64, order="F")
+    interp_hybrid_to_pressure_nd(
+        t_f, ps_f, hyam, hybm, plevo, p0=p0, lev_axis=1, intyp=1, kxtrp=False, out=v_out_f
+    )
+    assert np.allclose(v_out_f, v_ref, rtol=1e-14, atol=1e-14, equal_nan=True)
+
+    r_ref = interp_hybrid_to_pressure_reduce_nd(
+        t_c, ps_c, hyam, hybm, plevo, p0=p0, lev_axis=1, reduce_axis=2, reduction="sum", intyp=1, kxtrp=False
+    )
+    r_from_f = interp_hybrid_to_pressure_reduce_nd(
+        t_f, ps_f, hyam, hybm, plevo, p0=p0, lev_axis=1, reduce_axis=2, reduction="sum", intyp=1, kxtrp=False
+    )
+    assert np.allclose(r_from_f, r_ref, rtol=1e-14, atol=1e-14, equal_nan=True)
+
+    # 2) nlevi == 0 must not panic in legacy or ND vinth2p kernels
+    out0_nd = interp_hybrid_to_pressure_nd(
+        np.zeros((2, 0, 3)), np.full((2, 3), 1e5), np.array([]), np.array([]), np.array([5e4]), p0=1.0, lev_axis=1
+    )
+    assert out0_nd.shape == (2, 1, 3) and np.all(np.isnan(out0_nd))
+
+    out0_leg = dvinth2p_nodes_pa(
+        np.zeros((0, 5000), order="F"),
+        np.array([]),
+        np.array([]),
+        1.0,
+        np.array([5e4, 7e4, 8.5e4, 1e5]),
+        1,
+        np.full(5000, 1e5),
+        -999.0,
+        0,
+    )
+    assert out0_leg.shape == (4, 5000) and np.all(out0_leg == -999.0)
+
+    out0_ecmwf = dvinth2p_ecmwf_nodes_pa(
+        np.zeros((0, 5000), order="F"),
+        np.array([]),
+        np.array([]),
+        1.0,
+        np.array([5e4, 7e4]),
+        1,
+        np.full(5000, 1e5),
+        -999.0,
+        1,
+        0,
+        np.full(5000, 280.0),
+        np.zeros(5000),
+    )
+    assert out0_ecmwf.shape == (2, 5000) and np.all(out0_ecmwf == -999.0)
+
+    # 3) 4D+ fi with zero-length trailing axis in rcm kernels must raise ValueError cleanly (no panic)
+    lat2d = np.array([[20.0, 20.0, 20.0], [25.0, 25.0, 25.0], [30.0, 30.0, 30.0]], order="F")
+    lon2d = np.array([[100.0, 105.0, 110.0], [100.0, 105.0, 110.0], [100.0, 105.0, 110.0]], order="F")
+    bad_fi = np.ones((3, 3, 2, 0))
+    with pytest.raises(ValueError):
+        drcm2points(lat2d, lon2d, bad_fi, np.array([22.5]), np.array([102.5]))
+    with pytest.raises(ValueError):
+        drcm2rgrid(lat2d, lon2d, bad_fi, np.array([22.0, 26.0]), np.array([102.0, 106.0]))
+    with pytest.raises(ValueError):
+        drgrid2rcm(np.array([22.0, 26.0, 28.0]), np.array([102.0, 105.0, 108.0]), bad_fi, lat2d, lon2d)

@@ -2,48 +2,137 @@ name: CI
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main, "dev/rust-backend"]
+    paths-ignore:
+      - "**.md"
+      - "assets/**"
+      - "legacy/**"
+      - "tools/**"
+      - "benchmarks/**"
+      - "LICENSE*"
   pull_request:
-    branches: [main]
+    branches: [main, "dev/rust-backend"]
+    paths-ignore:
+      - "**.md"
+      - "assets/**"
+      - "legacy/**"
+      - "tools/**"
+      - "benchmarks/**"
+      - "LICENSE*"
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
+  rust-check:
+    name: Rust Unit Tests & Doc Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      run_rust: ${{ steps.changes.outputs.run_rust }}
+
+    steps:
+      - name: Select test matrix
+        id: set-matrix
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo 'matrix={"include":[{"os":"ubuntu-latest","python-version":"3.10"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.14"}]}' >> "$GITHUB_OUTPUT"
+          else
+            echo 'matrix={"include":[{"os":"ubuntu-latest","python-version":"3.10"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.14"},{"os":"macos-15","python-version":"3.12"},{"os":"macos-15","python-version":"3.14"}]}' >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect Rust and crate changes
+        id: changes
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.base_ref }}" ]; then
+            git fetch --no-tags origin "${{ github.base_ref }}"
+            CHANGED=$(git diff --name-only "FETCH_HEAD...HEAD" || true)
+            if [ -z "$CHANGED" ] || printf '%s\n' "$CHANGED" | grep -qE '^(Cargo\.toml$|Cargo\.lock$|pyproject\.toml$|\.github/workflows/ci\.yml$|rust/skyborn-core/)'; then
+              echo "run_rust=true" >> "$GITHUB_OUTPUT"
+              echo "crate_args=--workspace --exclude skybornbackend-py" >> "$GITHUB_OUTPUT"
+            elif printf '%s\n' "$CHANGED" | grep -qE '^rust/'; then
+              echo "run_rust=true" >> "$GITHUB_OUTPUT"
+              CRATES=$(printf '%s\n' "$CHANGED" | sed -nE 's|^rust/(skyborn-[^/]+)/.*|\1|p' | grep -vx 'skybornbackend-py' | sort -u || true)
+              if [ -n "$CRATES" ]; then
+                CARGS=$(printf '%s\n' "$CRATES" | sed 's/^/-p /' | paste -sd ' ' -)
+                echo "crate_args=$CARGS" >> "$GITHUB_OUTPUT"
+                echo "Partial Rust check: $CARGS"
+              else
+                echo "crate_args=" >> "$GITHUB_OUTPUT"
+                echo "Only skybornbackend-py changed; running cargo check -p skybornbackend-py"
+              fi
+            else
+              echo "run_rust=false" >> "$GITHUB_OUTPUT"
+              echo "crate_args=" >> "$GITHUB_OUTPUT"
+              echo "Skipping Rust unit/doc checks (Python/test-only PR diff)"
+            fi
+          else
+            echo "run_rust=true" >> "$GITHUB_OUTPUT"
+            echo "crate_args=--workspace --exclude skybornbackend-py" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.changes.outputs.run_rust == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - if: steps.changes.outputs.run_rust == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust workspace unit tests
+        if: steps.changes.outputs.run_rust == 'true' && steps.changes.outputs.crate_args != ''
+        run: cargo test --release ${{ steps.changes.outputs.crate_args }}
+
+      - name: Check PyO3 bindings & docs
+        if: steps.changes.outputs.run_rust == 'true'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo check --release -p skybornbackend-py
+
+      - name: Check Rust crate documentation
+        if: steps.changes.outputs.run_rust == 'true' && steps.changes.outputs.crate_args != ''
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc ${{ steps.changes.outputs.crate_args }} --no-deps
+
   test:
     name: Build & Test (${{ matrix.os }} / Python ${{ matrix.python-version }})
+    needs: [rust-check]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-15]
-        python-version: ["3.10", "3.12"]
+      matrix: ${{ fromJSON(needs.rust-check.outputs.matrix) }}
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - name: Install Fortran compiler (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gfortran libgomp1 pkg-config
+      - uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Fortran compiler (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          export HOMEBREW_NO_AUTO_UPDATE=1
-          brew list gcc >/dev/null 2>&1 || brew install gcc
-          GCC_BIN_DIR="$(brew --prefix gcc)/bin"
-          echo "${GCC_BIN_DIR}" >> "$GITHUB_PATH"
-          echo "CC=$(compgen -G "${GCC_BIN_DIR}/gcc-[0-9]*" | sort -V | tail -1)" >> "$GITHUB_ENV"
-          echo "FC=$(compgen -G "${GCC_BIN_DIR}/gfortran-[0-9]*" | sort -V | tail -1)" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
 
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
 
       - name: Install dependencies and build
         run: |
-          python -m pip install --upgrade pip setuptools wheel meson ninja "cython>=3.0.0" numpy
-          pip install --no-build-isolation -e ".[dev]"
+          python -m pip install --upgrade pip maturin numpy pytest setuptools
+          pip install --no-build-isolation --no-compile -e .
 
       - name: Run pytest
         run: python -B -m pytest -o addopts= -p no:cacheprovider -q

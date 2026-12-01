@@ -71,12 +71,16 @@ openspec/
 *.swp
 *.swo
 
+# Rust / maturin artifacts
+target/
+rust/target/
+*.whl
+
 # Development notes and reports (not to be committed)
 /*.md
 !README.md
 
 # Temporary scripts and tools
-/tools/
 /analyze_coverage.py
 /check_lanczos_coverage.py
 /compile_and_test.bat
