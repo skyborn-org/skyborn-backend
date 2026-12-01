@@ -8,20 +8,36 @@ use std::mem::MaybeUninit;
 use rayon::prelude::*;
 use skyborn_core::PAR_WORK_THRESHOLD;
 
-/// Minimum grid cell count before `grid2triple` switches to two-pass parallel packing.
-pub const GRID2TRIPLE_PAR_THRESHOLD: usize = 524_288;
+/// Minimum grid cell count before `grid2triple` switches to parallel packing.
+pub const GRID2TRIPLE_PAR_THRESHOLD: usize = 262_144;
 
 /// Minimum point count before trig-heavy `triple2grid1` (`method != 0`) uses Rayon.
 pub const TRIPLE_TRIG_PAR_THRESHOLD: usize = 1_024;
 
-trait F64OutSlot: Send {
+trait F64OutSlot: Send + Sync {
     fn put(&mut self, val: f64);
+    fn copy_slice(dst: &mut [Self], src: &[f64])
+    where
+        Self: Sized;
+    fn fill_val(dst: &mut [Self], val: f64)
+    where
+        Self: Sized;
 }
 
 impl F64OutSlot for f64 {
     #[inline(always)]
     fn put(&mut self, val: f64) {
         *self = val;
+    }
+
+    #[inline(always)]
+    fn copy_slice(dst: &mut [Self], src: &[f64]) {
+        dst.copy_from_slice(src);
+    }
+
+    #[inline(always)]
+    fn fill_val(dst: &mut [Self], val: f64) {
+        dst.fill(val);
     }
 }
 
@@ -30,12 +46,35 @@ impl F64OutSlot for MaybeUninit<f64> {
     fn put(&mut self, val: f64) {
         self.write(val);
     }
+
+    #[inline(always)]
+    fn copy_slice(dst: &mut [Self], src: &[f64]) {
+        debug_assert_eq!(dst.len(), src.len());
+        // SAFETY: `MaybeUninit<f64>` has the exact same layout as `f64`, and `src`/`dst` are non-overlapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr() as *mut f64, src.len());
+        }
+    }
+
+    #[inline(always)]
+    fn fill_val(dst: &mut [Self], val: f64) {
+        dst.fill(MaybeUninit::new(val));
+    }
 }
 
+#[inline(always)]
 fn zero_tail<S: F64OutSlot>(slice: &mut [S]) {
-    for slot in slice {
-        slot.put(0.0);
-    }
+    S::fill_val(slice, 0.0);
+}
+
+#[inline(always)]
+fn write_slice_copy<S: F64OutSlot>(dst: &mut [S], src: &[f64]) {
+    S::copy_slice(dst, src);
+}
+
+#[inline(always)]
+fn fill_slice_val<S: F64OutSlot>(dst: &mut [S], val: f64) {
+    S::fill_val(dst, val);
 }
 
 fn grid2triple_into_impl<S: F64OutSlot>(
@@ -74,6 +113,47 @@ fn grid2triple_into_impl<S: F64OutSlot>(
 
     let (col_x, rest) = d.split_at_mut(ldmax);
     let (col_y, col_z) = rest.split_at_mut(ldmax);
+
+    // Fast path when no entries equal `zmsg`: 100% dense contiguous row copies + direct `z_f` copy.
+    let has_missing = if ldmax >= GRID2TRIPLE_PAR_THRESHOLD {
+        z_f.par_chunks(4096)
+            .any(|chunk| chunk.contains(&zmsg))
+    } else {
+        z_f.contains(&zmsg)
+    };
+
+    if !has_missing {
+        if ldmax >= GRID2TRIPLE_PAR_THRESHOLD && ny >= 2 {
+            let rows_per_chunk = (4096 / mx.max(1)).max(1);
+            let chunk_elems = rows_per_chunk * mx;
+            col_x
+                .par_chunks_mut(chunk_elems)
+                .zip(col_y.par_chunks_mut(chunk_elems))
+                .zip(col_z.par_chunks_mut(chunk_elems))
+                .zip(z_f.par_chunks(chunk_elems))
+                .enumerate()
+                .for_each(|(cidx, (((ox, oy), oz), z_chunk))| {
+                    let row_start = cidx * rows_per_chunk;
+                    write_slice_copy(oz, z_chunk);
+                    for (local_n, (rx, ry)) in ox
+                        .chunks_exact_mut(mx)
+                        .zip(oy.chunks_exact_mut(mx))
+                        .enumerate()
+                    {
+                        write_slice_copy(rx, x);
+                        fill_slice_val(ry, y[row_start + local_n]);
+                    }
+                });
+        } else {
+            write_slice_copy(col_z, z_f);
+            for (n, &y_n) in y.iter().enumerate() {
+                let off = n * mx;
+                write_slice_copy(&mut col_x[off..off + mx], x);
+                fill_slice_val(&mut col_y[off..off + mx], y_n);
+            }
+        }
+        return Ok(ldmax);
+    }
 
     if ldmax >= GRID2TRIPLE_PAR_THRESHOLD && ny >= 2 {
         let rows_per_chunk = (4096 / mx.max(1)).max(1);
@@ -116,12 +196,19 @@ fn grid2triple_into_impl<S: F64OutSlot>(
                 let mut pos = 0usize;
                 for (local_n, z_row) in z_chunk.chunks(mx).enumerate() {
                     let y_n = y[row_start + local_n];
-                    for (m, &zv) in z_row.iter().enumerate() {
-                        if zv != zmsg {
-                            ox[pos].put(x[m]);
-                            oy[pos].put(y_n);
-                            oz[pos].put(zv);
-                            pos += 1;
+                    if !z_row.contains(&zmsg) {
+                        write_slice_copy(&mut ox[pos..pos + mx], x);
+                        fill_slice_val(&mut oy[pos..pos + mx], y_n);
+                        write_slice_copy(&mut oz[pos..pos + mx], z_row);
+                        pos += mx;
+                    } else {
+                        for (m, &zv) in z_row.iter().enumerate() {
+                            if zv != zmsg {
+                                ox[pos].put(x[m]);
+                                oy[pos].put(y_n);
+                                oz[pos].put(zv);
+                                pos += 1;
+                            }
                         }
                     }
                 }
@@ -136,16 +223,23 @@ fn grid2triple_into_impl<S: F64OutSlot>(
     let mut ld = 0usize;
     for (n, &y_n) in y.iter().enumerate() {
         let row = &z_f[n * mx..(n + 1) * mx];
-        for (&x_m, &zv) in x.iter().zip(row.iter()) {
-            // SAFETY: `ld` starts at 0 and increments at most once per cell across `mx * ny == ldmax`
-            // iterations, so `ld < ldmax` always holds. Unconditional store + conditional increment
-            // avoids mispredicted branches; skipped slots are overwritten or zeroed by `zero_tail`.
-            unsafe {
-                col_x.get_unchecked_mut(ld).put(x_m);
-                col_y.get_unchecked_mut(ld).put(y_n);
-                col_z.get_unchecked_mut(ld).put(zv);
+        if !row.contains(&zmsg) {
+            write_slice_copy(&mut col_x[ld..ld + mx], x);
+            fill_slice_val(&mut col_y[ld..ld + mx], y_n);
+            write_slice_copy(&mut col_z[ld..ld + mx], row);
+            ld += mx;
+        } else {
+            for (&x_m, &zv) in x.iter().zip(row.iter()) {
+                // SAFETY: `ld` starts at 0 and increments at most once per cell across `mx * ny == ldmax`
+                // iterations, so `ld < ldmax` always holds. Unconditional store + conditional increment
+                // avoids mispredicted branches; skipped slots are overwritten or zeroed by `zero_tail`.
+                unsafe {
+                    col_x.get_unchecked_mut(ld).put(x_m);
+                    col_y.get_unchecked_mut(ld).put(y_n);
+                    col_z.get_unchecked_mut(ld).put(zv);
+                }
+                ld += usize::from(zv != zmsg);
             }
-            ld += usize::from(zv != zmsg);
         }
     }
     zero_tail(&mut col_x[ld..]);
@@ -177,6 +271,123 @@ pub fn grid2triple(x: &[f64], y: &[f64], z_f: &[f64], zmsg: f64) -> Result<(Vec<
 /// Pack a 2D Fortran-order rectilinear grid directly into uninitialized `(ldmax, 3)` storage.
 ///
 /// When `Ok(ld)` is returned, every element of `d` (including the `ld..ldmax` tail) is initialized.
+/// Pack a 2D C-order rectilinear grid `z_c` of shape `(mx, ny)` (`z_c[m * ny + n]`)
+/// directly into uninitialized Fortran-order triple memory `(ldmax, 3)` without an intermediate transpose.
+pub fn grid2triple_c_in_into_uninit(
+    x: &[f64],
+    y: &[f64],
+    z_c: &[f64],
+    zmsg: f64,
+    d: &mut [MaybeUninit<f64>],
+) -> Result<usize, String> {
+    let mx = x.len();
+    let ny = y.len();
+    let ldmax = mx
+        .checked_mul(ny)
+        .ok_or_else(|| "grid2triple grid dimensions overflow usize".to_string())?;
+    let total_out = ldmax
+        .checked_mul(3)
+        .ok_or_else(|| "grid2triple output dimensions overflow usize".to_string())?;
+    if z_c.len() != ldmax {
+        return Err("grid2triple input z length does not match mx * ny".to_string());
+    }
+    if d.len() != total_out {
+        return Err("grid2triple output buffer length does not match 3 * mx * ny".to_string());
+    }
+    if ldmax == 0 {
+        return Ok(0);
+    }
+
+    let has_missing = if ldmax >= GRID2TRIPLE_PAR_THRESHOLD {
+        z_c.par_chunks(4096).any(|chunk| chunk.contains(&zmsg))
+    } else {
+        z_c.contains(&zmsg)
+    };
+
+    if !has_missing {
+        let (col_x, rest) = d.split_at_mut(ldmax);
+        let (col_y, col_z) = rest.split_at_mut(ldmax);
+        if ldmax >= GRID2TRIPLE_PAR_THRESHOLD && ny >= 2 {
+            let rows_per_chunk = (4096 / mx.max(1)).clamp(1, 16);
+            let chunk_elems = rows_per_chunk * mx;
+            col_x
+                .par_chunks_mut(chunk_elems)
+                .zip(col_y.par_chunks_mut(chunk_elems))
+                .zip(col_z.par_chunks_mut(chunk_elems))
+                .enumerate()
+                .for_each(|(cidx, ((ox, oy), oz))| {
+                    let n_start = cidx * rows_per_chunk;
+                    for (local_n, ((rx, ry), rz)) in ox
+                        .chunks_exact_mut(mx)
+                        .zip(oy.chunks_exact_mut(mx))
+                        .zip(oz.chunks_exact_mut(mx))
+                        .enumerate()
+                    {
+                        let n = n_start + local_n;
+                        write_slice_copy(rx, x);
+                        fill_slice_val(ry, y[n]);
+                        for (m, dst) in rz.iter_mut().enumerate() {
+                            dst.write(z_c[m * ny + n]);
+                        }
+                    }
+                });
+        } else {
+            for (n, &y_n) in y.iter().enumerate() {
+                let off = n * mx;
+                write_slice_copy(&mut col_x[off..off + mx], x);
+                fill_slice_val(&mut col_y[off..off + mx], y_n);
+            }
+            const TILE: usize = 16;
+            let mut tile_buf = [0.0_f64; TILE * TILE];
+            for m0 in (0..mx).step_by(TILE) {
+                let m1 = (m0 + TILE).min(mx);
+                let dm = m1 - m0;
+                for n0 in (0..ny).step_by(TILE) {
+                    let n1 = (n0 + TILE).min(ny);
+                    let dn = n1 - n0;
+                    if dm == TILE && dn == TILE {
+                        for m in 0..TILE {
+                            let src_row = &z_c[(m0 + m) * ny + n0..(m0 + m) * ny + n0 + TILE];
+                            for n in 0..TILE {
+                                tile_buf[n * TILE + m] = src_row[n];
+                            }
+                        }
+                        for n in 0..TILE {
+                            let off = (n0 + n) * mx + m0;
+                            write_slice_copy(
+                                &mut col_z[off..off + TILE],
+                                &tile_buf[n * TILE..n * TILE + TILE],
+                            );
+                        }
+                    } else {
+                        for m in m0..m1 {
+                            for n in n0..n1 {
+                                col_z[n * mx + m].write(z_c[m * ny + n]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(ldmax);
+    }
+
+    let mut z_f = vec![0.0_f64; ldmax];
+    const TILE: usize = 16;
+    for m0 in (0..mx).step_by(TILE) {
+        let m1 = (m0 + TILE).min(mx);
+        for n0 in (0..ny).step_by(TILE) {
+            let n1 = (n0 + TILE).min(ny);
+            for m in m0..m1 {
+                for n in n0..n1 {
+                    z_f[n * mx + m] = z_c[m * ny + n];
+                }
+            }
+        }
+    }
+    grid2triple_into_impl(x, y, &z_f, zmsg, d)
+}
+
 pub fn grid2triple_into_uninit(
     x: &[f64],
     y: &[f64],
@@ -222,7 +433,7 @@ fn trunc_offset_to_usize(val: f64, offset: isize, limit: usize) -> Option<usize>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn trip2grd2_core_into(
+fn trip2grd2_core_into<S: F64OutSlot>(
     x: &[f64],
     y: &[f64],
     z: &[f64],
@@ -233,7 +444,7 @@ fn trip2grd2_core_into(
     nflag: bool,
     method: i32,
     ddcrit: f64,
-    gout: &mut [f64],
+    gout: &mut [S],
 ) -> i32 {
     let kpts = x.len();
     let mx = gxout.len();
@@ -255,7 +466,7 @@ fn trip2grd2_core_into(
     };
 
     let mut dout = vec![1.0e20_f64; mx * ny];
-    gout.fill(zmsg);
+    fill_slice_val(gout, zmsg);
 
     let find_exact = |k: usize| -> Option<usize> {
         let xk = x[k];
@@ -291,15 +502,15 @@ fn trip2grd2_core_into(
         let exact_hits: Vec<Option<usize>> = (0..kpts).into_par_iter().map(find_exact).collect();
         for (k, hit) in exact_hits.into_iter().enumerate() {
             if let Some(cell) = hit {
-                gout[cell] = z[k];
+                gout[cell].put(z[k]);
                 dout[cell] = 0.0;
                 ksum += 1;
             }
         }
     } else {
-        for k in 0..kpts {
+        for (k, &zk) in z.iter().enumerate().take(kpts) {
             if let Some(cell) = find_exact(k) {
-                gout[cell] = z[k];
+                gout[cell].put(zk);
                 dout[cell] = 0.0;
                 ksum += 1;
             }
@@ -311,15 +522,33 @@ fn trip2grd2_core_into(
 
     let re = 6371.2200_f64;
     let rad = 4.0_f64 * 1.0_f64.atan() / 180.0_f64;
-    let sin_gx: Vec<f64> = if method != 0 {
-        gxout.iter().map(|&v| (v * rad).sin()).collect()
+    const STACK_GRID_TRIG_CAP: usize = 512;
+    let mut sin_gx_stack = [0.0_f64; STACK_GRID_TRIG_CAP];
+    let mut cos_gy_stack = [0.0_f64; STACK_GRID_TRIG_CAP];
+    let sin_gx_heap;
+    let cos_gy_heap;
+    let (sin_gx, cos_gy): (&[f64], &[f64]) = if method != 0 {
+        let sx = if mx <= STACK_GRID_TRIG_CAP {
+            for (d, &v) in sin_gx_stack[..mx].iter_mut().zip(gxout.iter()) {
+                *d = (v * rad).sin();
+            }
+            &sin_gx_stack[..mx]
+        } else {
+            sin_gx_heap = gxout.iter().map(|&v| (v * rad).sin()).collect::<Vec<_>>();
+            &sin_gx_heap
+        };
+        let cy = if ny <= STACK_GRID_TRIG_CAP {
+            for (d, &v) in cos_gy_stack[..ny].iter_mut().zip(gyout.iter()) {
+                *d = (v * rad).cos();
+            }
+            &cos_gy_stack[..ny]
+        } else {
+            cos_gy_heap = gyout.iter().map(|&v| (v * rad).cos()).collect::<Vec<_>>();
+            &cos_gy_heap
+        };
+        (sx, cy)
     } else {
-        Vec::new()
-    };
-    let cos_gy: Vec<f64> = if method != 0 {
-        gyout.iter().map(|&v| (v * rad).cos()).collect()
-    } else {
-        Vec::new()
+        (&[], &[])
     };
 
     let eval_candidate = |k: usize| -> Option<(usize, f64)> {
@@ -395,24 +624,59 @@ fn trip2grd2_core_into(
     };
 
     if (method != 0 && kpts >= TRIPLE_TRIG_PAR_THRESHOLD) || kpts >= PAR_WORK_THRESHOLD {
-        let candidates: Vec<Option<(usize, f64)>> = (0..kpts)
-            .into_par_iter()
-            .with_min_len(256)
-            .map(eval_candidate)
-            .collect();
-        for (k, cand) in candidates.into_iter().enumerate() {
-            if let Some((cell, dd)) = cand {
-                if dd < dout[cell] && dd < ddcrit {
-                    gout[cell] = z[k];
-                    dout[cell] = dd;
+        const CHUNK: usize = 256;
+        const STACK_CAND_CAP: usize = 4096;
+        let mut stack_cells = [const { MaybeUninit::<usize>::uninit() }; STACK_CAND_CAP];
+        let mut stack_dists = [const { MaybeUninit::<f64>::uninit() }; STACK_CAND_CAP];
+        let mut heap_cells: Vec<MaybeUninit<usize>> = Vec::new();
+        let mut heap_dists: Vec<MaybeUninit<f64>> = Vec::new();
+        let (cand_cells, cand_dists): (&mut [MaybeUninit<usize>], &mut [MaybeUninit<f64>]) =
+            if kpts <= STACK_CAND_CAP {
+                (&mut stack_cells[..kpts], &mut stack_dists[..kpts])
+            } else {
+                heap_cells.reserve(kpts);
+                heap_dists.reserve(kpts);
+                // SAFETY: We write every index `0..kpts` inside the parallel loop below.
+                unsafe {
+                    heap_cells.set_len(kpts);
+                    heap_dists.set_len(kpts);
                 }
+                (&mut heap_cells, &mut heap_dists)
+            };
+        cand_cells
+            .par_chunks_mut(CHUNK)
+            .zip(cand_dists.par_chunks_mut(CHUNK))
+            .enumerate()
+            .for_each(|(cidx, (cells_c, dists_c))| {
+                let k_start = cidx * CHUNK;
+                for (local_i, (c_slot, d_slot)) in
+                    cells_c.iter_mut().zip(dists_c.iter_mut()).enumerate()
+                {
+                    if let Some((cell, dd)) = eval_candidate(k_start + local_i) {
+                        c_slot.write(cell);
+                        d_slot.write(dd);
+                    } else {
+                        c_slot.write(usize::MAX);
+                        d_slot.write(0.0);
+                    }
+                }
+            });
+        // SAFETY: Every element `0..kpts` was initialized above.
+        let cells_init =
+            unsafe { std::slice::from_raw_parts(cand_cells.as_ptr() as *const usize, kpts) };
+        let dists_init =
+            unsafe { std::slice::from_raw_parts(cand_dists.as_ptr() as *const f64, kpts) };
+        for ((&cell, &dd), &zk) in cells_init.iter().zip(dists_init.iter()).zip(z.iter()) {
+            if cell != usize::MAX && dd < dout[cell] && dd < ddcrit {
+                gout[cell].put(zk);
+                dout[cell] = dd;
             }
         }
     } else {
-        for k in 0..kpts {
+        for (k, &zk) in z.iter().enumerate().take(kpts) {
             if let Some((cell, dd)) = eval_candidate(k) {
                 if dd < dout[cell] && dd < ddcrit {
-                    gout[cell] = z[k];
+                    gout[cell].put(zk);
                     dout[cell] = dd;
                 }
             }
@@ -423,7 +687,7 @@ fn trip2grd2_core_into(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn trip2grd3_core_into(
+fn trip2grd3_core_into<S: F64OutSlot>(
     x: &[f64],
     y: &[f64],
     z: &[f64],
@@ -434,7 +698,7 @@ fn trip2grd3_core_into(
     nflag: bool,
     method: i32,
     ddcrit: f64,
-    gout: &mut [f64],
+    gout: &mut [S],
 ) -> i32 {
     let kpts = x.len();
     let mx = gxout.len();
@@ -456,7 +720,7 @@ fn trip2grd3_core_into(
     };
 
     let mut dout = vec![1.0e20_f64; mx * ny];
-    gout.fill(zmsg);
+    let mut gvals = vec![zmsg; mx * ny];
 
     let mut ksum = 0usize;
     for k in 0..kpts {
@@ -470,7 +734,7 @@ fn trip2grd3_core_into(
                 ) {
                     if xk == gxout[mm] && yk == gyout[nn] {
                         let cell = mm + nn * mx;
-                        gout[cell] = z[k];
+                        gvals[cell] = z[k];
                         dout[cell] = 0.0;
                         ksum += 1;
                     }
@@ -482,7 +746,7 @@ fn trip2grd3_core_into(
                     for (m, &gxm) in gxout.iter().enumerate() {
                         if xk == gxm {
                             let cell = m + n * mx;
-                            gout[cell] = z[k];
+                            gvals[cell] = z[k];
                             dout[cell] = 0.0;
                             ksum += 1;
                             break 'outer;
@@ -493,6 +757,7 @@ fn trip2grd3_core_into(
         }
     }
     if ksum == kpts {
+        write_slice_copy(gout, &gvals);
         return -11;
     }
 
@@ -537,12 +802,13 @@ fn trip2grd3_core_into(
     if (method != 0 && mx * ny * kpts >= TRIPLE_TRIG_PAR_THRESHOLD)
         || mx * ny * kpts >= PAR_WORK_THRESHOLD
     {
-        gout.par_chunks_mut(mx)
+        gvals
+            .par_chunks_mut(mx)
             .zip(dout.par_chunks_mut(mx))
             .enumerate()
             .for_each(solve_row);
     } else {
-        for pair in gout
+        for pair in gvals
             .chunks_mut(mx)
             .zip(dout.chunks_mut(mx))
             .enumerate()
@@ -551,13 +817,12 @@ fn trip2grd3_core_into(
         }
     }
 
+    write_slice_copy(gout, &gvals);
     0
 }
 
-/// Map unstructured `(xi, yi, zi)` observations directly into an existing Fortran-order
-/// output grid slice `out_grid` of length `gx.len() * gy.len()`.
 #[allow(clippy::too_many_arguments)]
-pub fn triple2grid1_into(
+fn triple2grid1_into_impl<S: F64OutSlot>(
     xi: &[f64],
     yi: &[f64],
     zi: &[f64],
@@ -568,7 +833,7 @@ pub fn triple2grid1_into(
     loop_mode: i32,
     method: i32,
     distmx: f64,
-    out_grid: &mut [f64],
+    out_grid: &mut [S],
 ) -> Result<i32, String> {
     let kz = xi.len();
     if yi.len() != kz || zi.len() != kz {
@@ -625,7 +890,7 @@ pub fn triple2grid1_into(
     };
 
     if x.is_empty() {
-        out_grid.fill(zmsg);
+        fill_slice_val(out_grid, zmsg);
         return Ok(0);
     }
     if mx < 2 || ny < 2 {
@@ -711,9 +976,50 @@ pub fn triple2grid1_into(
     for n in 0..ny {
         let src_off = (n + 1) * mx2 + 1;
         let dst_off = n * mx;
-        out_grid[dst_off..dst_off + mx].copy_from_slice(&gbigxy[src_off..src_off + mx]);
+        write_slice_copy(&mut out_grid[dst_off..dst_off + mx], &gbigxy[src_off..src_off + mx]);
     }
     Ok(ier)
+}
+
+/// Map unstructured `(xi, yi, zi)` observations directly into an existing Fortran-order
+/// output grid slice `out_grid` of length `gx.len() * gy.len()`.
+#[allow(clippy::too_many_arguments)]
+pub fn triple2grid1_into(
+    xi: &[f64],
+    yi: &[f64],
+    zi: &[f64],
+    zmsg: f64,
+    gx: &[f64],
+    gy: &[f64],
+    domain: f64,
+    loop_mode: i32,
+    method: i32,
+    distmx: f64,
+    out_grid: &mut [f64],
+) -> Result<i32, String> {
+    triple2grid1_into_impl(
+        xi, yi, zi, zmsg, gx, gy, domain, loop_mode, method, distmx, out_grid,
+    )
+}
+
+/// Map unstructured `(xi, yi, zi)` observations directly into uninitialized Fortran-order memory.
+#[allow(clippy::too_many_arguments)]
+pub fn triple2grid1_into_uninit(
+    xi: &[f64],
+    yi: &[f64],
+    zi: &[f64],
+    zmsg: f64,
+    gx: &[f64],
+    gy: &[f64],
+    domain: f64,
+    loop_mode: i32,
+    method: i32,
+    distmx: f64,
+    out_grid: &mut [MaybeUninit<f64>],
+) -> Result<i32, String> {
+    triple2grid1_into_impl(
+        xi, yi, zi, zmsg, gx, gy, domain, loop_mode, method, distmx, out_grid,
+    )
 }
 
 /// Map unstructured `(xi, yi, zi)` observations onto a rectilinear target grid
@@ -814,5 +1120,47 @@ mod tests {
             triple2grid1(&[1.0], &[11.0], &[5.0], -99.0, &gx, &gy, 1.0, 0, 1, 1.0e20).unwrap();
         assert_eq!(ier_ex, -1);
         assert!((grid_ex[5] - 5.0).abs() < 1e-14);
+    }
+
+    #[test]
+    fn grid2triple_c_in_matches_fortran_in_small_and_parallel() {
+        for (mx, ny, zmsg) in [(4usize, 3usize, -99.0_f64), (160usize, 130usize, -99.0_f64)] {
+            let x: Vec<f64> = (0..mx).map(|i| i as f64).collect();
+            let y: Vec<f64> = (0..ny).map(|i| 10.0 + i as f64).collect();
+            let mut z_c = vec![0.0_f64; mx * ny];
+            let mut z_f = vec![0.0_f64; mx * ny];
+            for m in 0..mx {
+                for n in 0..ny {
+                    let v = (m * ny + n) as f64;
+                    z_c[m * ny + n] = v;
+                    z_f[n * mx + m] = v;
+                }
+            }
+            for has_hole in [false, true] {
+                if has_hole {
+                    z_c[1 * ny + 1] = zmsg;
+                    z_f[1 * mx + 1] = zmsg;
+                }
+                let mut out_f = vec![MaybeUninit::new(281.0_f64); 3 * mx * ny];
+                let mut out_c = vec![MaybeUninit::new(281.0_f64); 3 * mx * ny];
+                let ld_f = grid2triple_into_uninit(&x, &y, &z_f, zmsg, &mut out_f).unwrap();
+                let ld_c = grid2triple_c_in_into_uninit(&x, &y, &z_c, zmsg, &mut out_c).unwrap();
+                assert_eq!(ld_f, ld_c);
+                let ldmax = mx * ny;
+                for col in 0..3 {
+                    for row in ld_f..ldmax {
+                        let vf = unsafe { out_f[col * ldmax + row].assume_init() };
+                        let vc = unsafe { out_c[col * ldmax + row].assume_init() };
+                        assert_eq!(vf, 0.0, "non-zero tail f at ({row},{col})");
+                        assert_eq!(vc, 0.0, "non-zero tail c at ({row},{col})");
+                    }
+                }
+                for i in 0..3 * mx * ny {
+                    let vf = unsafe { out_f[i].assume_init() };
+                    let vc = unsafe { out_c[i].assume_init() };
+                    assert_eq!(vf, vc, "mismatch at {i} for {mx}x{ny} hole={has_hole}");
+                }
+            }
+        }
     }
 }

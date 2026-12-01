@@ -10,14 +10,20 @@ use numpy::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rayon::prelude::*;
-use skyborn_core::{BackendFloat, PAR_WORK_THRESHOLD};
+use skyborn_core::BackendFloat;
 use skyborn_dynamics::troposphere::{
-    is_missing_value, tropopause_grid_2d_uninit as rs_tropopause_grid_2d_uninit,
+    is_missing_value, tropopause_grid_2d_c_order_uninit as rs_tropopause_grid_2d_c_order_uninit,
+    tropopause_grid_2d_uninit as rs_tropopause_grid_2d_uninit,
+    tropopause_grid_3d_c_order_uninit as rs_tropopause_grid_3d_c_order_uninit,
+    tropopause_grid_3d_uninit as rs_tropopause_grid_3d_uninit,
+    tropopause_grid_4d_uninit as rs_tropopause_grid_4d_uninit,
     tropopause_profile_1d as rs_tropopause_profile_1d, PreparedLevels, TropopauseResult,
     TropopauseScratch,
 };
 
 use crate::maybe_detach;
+
+const TROPOPAUSE_PAR_THRESHOLD: usize = 65_536;
 
 enum F64Seq<'py> {
     Borrowed(PyReadonlyArray1<'py, f64>),
@@ -109,21 +115,6 @@ impl<'py> FloatInput<'py> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct DisjointBoolPtr(*mut MaybeUninit<bool>);
-
-// SAFETY: Callers map each `(i, j, ...)` bijectively to a unique C-order index.
-unsafe impl Send for DisjointBoolPtr {}
-// SAFETY: Same disjoint-index invariant as `Send`.
-unsafe impl Sync for DisjointBoolPtr {}
-
-impl DisjointBoolPtr {
-    #[inline(always)]
-    unsafe fn write_at(self, offset: usize, val: bool) {
-        (*self.0.add(offset)).write(val);
-    }
-}
-
 #[inline]
 fn validate_nlevm(nlevm: isize, nlev: usize) -> PyResult<()> {
     if nlevm < 0 || (nlevm as usize) != nlev + 1 {
@@ -191,8 +182,8 @@ fn run_2d_strided<T: BackendFloat>(
             }
         };
 
-        if total >= PAR_WORK_THRESHOLD && nspatial >= 2 {
-            let chunk_pts = (PAR_WORK_THRESHOLD / nlev.max(1)).clamp(1, nspatial);
+        if total >= TROPOPAUSE_PAR_THRESHOLD && nspatial >= 2 {
+            let chunk_pts = (TROPOPAUSE_PAR_THRESHOLD / nlev.max(1)).clamp(1, nspatial);
             ptrop_hpa
                 .par_chunks_mut(chunk_pts)
                 .zip(htrop_m.par_chunks_mut(chunk_pts))
@@ -228,6 +219,7 @@ fn run_2d_strided<T: BackendFloat>(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_3d_impl<F>(
     py: Python<'_>,
     pfull: &[f64],
@@ -241,7 +233,7 @@ fn run_3d_impl<F>(
     htrop_m: &mut [MaybeUninit<f64>],
     itrop: &mut [MaybeUninit<i32>],
     lapse_rate: &mut [MaybeUninit<f64>],
-    success_c_ptr: DisjointBoolPtr,
+    success_f: &mut [MaybeUninit<bool>],
     load_profile: F,
 ) where
     F: Fn(usize, usize, &mut [f64]) -> bool + Sync,
@@ -258,58 +250,55 @@ fn run_3d_impl<F>(
                 htrop_m[idx].write(miss.htrop_m);
                 itrop[idx].write(miss.itrop);
                 lapse_rate[idx].write(miss.lapse_rate);
-                // SAFETY: `idx` ranges bijectively over `0..nspatial`.
-                unsafe { success_c_ptr.write_at(idx, miss.success) };
+                success_f[idx].write(miss.success);
             }
             return;
         }
 
-        let eval_flat = |flat: usize, scratch: &mut TropopauseScratch| -> (usize, TropopauseResult) {
+        let eval_flat = |flat: usize, scratch: &mut TropopauseScratch| -> TropopauseResult {
             let i = flat % nlat;
             let j = flat / nlat;
             scratch.ensure_len(nlev);
             let valid = load_profile(i, j, &mut scratch.profile_t[..nlev]);
-            let res = if valid {
+            if valid {
                 prep.eval_scratch_profile(tmsg, lapsec, punit, scratch)
             } else {
                 eval_missing_result(tmsg)
-            };
-            (i * nlon + j, res)
+            }
         };
 
-        if total >= PAR_WORK_THRESHOLD && nspatial >= 2 {
-            let chunk_pts = (PAR_WORK_THRESHOLD / nlev.max(1)).clamp(1, nspatial);
+        if total >= TROPOPAUSE_PAR_THRESHOLD && nspatial >= 2 {
+            let chunk_pts = (TROPOPAUSE_PAR_THRESHOLD / nlev.max(1)).clamp(1, nspatial);
             ptrop_hpa
                 .par_chunks_mut(chunk_pts)
                 .zip(htrop_m.par_chunks_mut(chunk_pts))
                 .zip(itrop.par_chunks_mut(chunk_pts))
                 .zip(lapse_rate.par_chunks_mut(chunk_pts))
+                .zip(success_f.par_chunks_mut(chunk_pts))
                 .enumerate()
                 .for_each_init(
                     || TropopauseScratch::with_capacity(nlev),
-                    |scratch, (chunk_idx, (((p_c, h_c), i_c), l_c))| {
+                    |scratch, (chunk_idx, ((((p_c, h_c), i_c), l_c), s_c))| {
                         let start = chunk_idx * chunk_pts;
                         for local in 0..p_c.len() {
-                            let (c_off, res) = eval_flat(start + local, scratch);
+                            let res = eval_flat(start + local, scratch);
                             p_c[local].write(res.ptrop_hpa);
                             h_c[local].write(res.htrop_m);
                             i_c[local].write(res.itrop);
                             l_c[local].write(res.lapse_rate);
-                            // SAFETY: `c_off = i * nlon + j` is injective across `(i, j)`.
-                            unsafe { success_c_ptr.write_at(c_off, res.success) };
+                            s_c[local].write(res.success);
                         }
                     },
                 );
         } else {
             let mut scratch = TropopauseScratch::with_capacity(nlev);
             for flat in 0..nspatial {
-                let (c_off, res) = eval_flat(flat, &mut scratch);
+                let res = eval_flat(flat, &mut scratch);
                 ptrop_hpa[flat].write(res.ptrop_hpa);
                 htrop_m[flat].write(res.htrop_m);
                 itrop[flat].write(res.itrop);
                 lapse_rate[flat].write(res.lapse_rate);
-                // SAFETY: `c_off = i * nlon + j` is injective across `(i, j)`.
-                unsafe { success_c_ptr.write_at(c_off, res.success) };
+                success_f[flat].write(res.success);
             }
         }
     });
@@ -330,7 +319,7 @@ fn run_4d_impl<F>(
     htrop_m: &mut [MaybeUninit<f64>],
     itrop: &mut [MaybeUninit<i32>],
     lapse_rate: &mut [MaybeUninit<f64>],
-    success_c_ptr: DisjointBoolPtr,
+    success_f: &mut [MaybeUninit<bool>],
     load_profile: F,
 ) where
     F: Fn(usize, usize, usize, &mut [f64]) -> bool + Sync,
@@ -347,81 +336,60 @@ fn run_4d_impl<F>(
                 htrop_m[flat].write(miss.htrop_m);
                 itrop[flat].write(miss.itrop);
                 lapse_rate[flat].write(miss.lapse_rate);
-                // SAFETY: `flat` ranges bijectively over `0..total_out`.
-                unsafe { success_c_ptr.write_at(flat, miss.success) };
+                success_f[flat].write(miss.success);
             }
             return;
         }
 
-        let eval_flat = |flat: usize, scratch: &mut TropopauseScratch| -> (usize, TropopauseResult) {
+        let eval_flat = |flat: usize, scratch: &mut TropopauseScratch| -> TropopauseResult {
             let i = flat % nlat;
             let rem = flat / nlat;
             let j = rem % nlon;
             let t = rem / nlon;
             scratch.ensure_len(nlev);
             let valid = load_profile(i, j, t, &mut scratch.profile_t[..nlev]);
-            let res = if valid {
+            if valid {
                 prep.eval_scratch_profile(tmsg, lapsec, punit, scratch)
             } else {
                 eval_missing_result(tmsg)
-            };
-            ((i * nlon + j) * ntime + t, res)
+            }
         };
 
-        if total >= PAR_WORK_THRESHOLD && total_out >= 2 {
-            let chunk_pts = (PAR_WORK_THRESHOLD / nlev.max(1)).clamp(1, total_out);
+        if total >= TROPOPAUSE_PAR_THRESHOLD && total_out >= 2 {
+            let chunk_pts = (TROPOPAUSE_PAR_THRESHOLD / nlev.max(1)).clamp(1, total_out);
             ptrop_hpa
                 .par_chunks_mut(chunk_pts)
                 .zip(htrop_m.par_chunks_mut(chunk_pts))
                 .zip(itrop.par_chunks_mut(chunk_pts))
                 .zip(lapse_rate.par_chunks_mut(chunk_pts))
+                .zip(success_f.par_chunks_mut(chunk_pts))
                 .enumerate()
                 .for_each_init(
                     || TropopauseScratch::with_capacity(nlev),
-                    |scratch, (chunk_idx, (((p_c, h_c), i_c), l_c))| {
+                    |scratch, (chunk_idx, ((((p_c, h_c), i_c), l_c), s_c))| {
                         let start = chunk_idx * chunk_pts;
                         for local in 0..p_c.len() {
-                            let (c_off, res) = eval_flat(start + local, scratch);
+                            let res = eval_flat(start + local, scratch);
                             p_c[local].write(res.ptrop_hpa);
                             h_c[local].write(res.htrop_m);
                             i_c[local].write(res.itrop);
                             l_c[local].write(res.lapse_rate);
-                            // SAFETY: `(i * nlon + j) * ntime + t` is injective across `(i, j, t)`.
-                            unsafe { success_c_ptr.write_at(c_off, res.success) };
+                            s_c[local].write(res.success);
                         }
                     },
                 );
         } else {
             let mut scratch = TropopauseScratch::with_capacity(nlev);
             for flat in 0..total_out {
-                let (c_off, res) = eval_flat(flat, &mut scratch);
+                let res = eval_flat(flat, &mut scratch);
                 ptrop_hpa[flat].write(res.ptrop_hpa);
                 htrop_m[flat].write(res.htrop_m);
                 itrop[flat].write(res.itrop);
                 lapse_rate[flat].write(res.lapse_rate);
-                // SAFETY: `(i * nlon + j) * ntime + t` is injective across `(i, j, t)`.
-                unsafe { success_c_ptr.write_at(c_off, res.success) };
+                success_f[flat].write(res.success);
             }
         }
     });
-}
-
-#[inline(always)]
-fn load_from_view2_col_stride<T: BackendFloat>(
-    tfull_f: &[T],
-    idx: usize,
-    nspatial: usize,
-    tmsg: f64,
-    dst: &mut [f64],
-) -> bool {
-    for (k, out) in dst.iter_mut().enumerate() {
-        let val = tfull_f[k * nspatial + idx].to_f64();
-        if is_missing_value(val, tmsg) {
-            return false;
-        }
-        *out = val;
-    }
-    true
 }
 
 #[inline(always)]
@@ -547,6 +515,24 @@ fn tropopause_grid_2d<'py>(
                     ));
                 }
             }
+            if arr.is_c_contiguous() {
+                if let Ok(t_c) = arr.as_slice() {
+                    maybe_detach(py, nspatial * nlev, || {
+                        rs_tropopause_grid_2d_c_order_uninit(
+                            nspatial, nlev, p_s, t_c, tmsg, lapsec, punit, p_raw, h_raw, i_raw,
+                            l_raw, s_raw,
+                        )
+                    })
+                    .map_err(PyValueError::new_err)?;
+                    return Ok((
+                        ptrop_arr.unbind(),
+                        htrop_arr.unbind(),
+                        itrop_arr.unbind(),
+                        lapse_arr.unbind(),
+                        success_arr.unbind(),
+                    ));
+                }
+            }
             let view = arr
                 .as_array()
                 .into_dimensionality::<Ix2>()
@@ -617,7 +603,7 @@ fn tropopause_grid_3d<'py>(
             PyArray2::<f64>::new(py, [nlat, nlon], true),
             PyArray2::<i32>::new(py, [nlat, nlon], true),
             PyArray2::<f64>::new(py, [nlat, nlon], true),
-            PyArray2::<bool>::new(py, [nlat, nlon], false),
+            PyArray2::<bool>::new(py, [nlat, nlon], true),
         )
     };
 
@@ -639,28 +625,39 @@ fn tropopause_grid_3d<'py>(
         unsafe { std::slice::from_raw_parts_mut(itrop_arr.data() as *mut MaybeUninit<i32>, out_len) };
     let l_raw =
         unsafe { std::slice::from_raw_parts_mut(lapse_arr.data() as *mut MaybeUninit<f64>, out_len) };
-    let s_ptr = DisjointBoolPtr(success_arr.data() as *mut MaybeUninit<bool>);
+    let s_raw = unsafe {
+        std::slice::from_raw_parts_mut(success_arr.data() as *mut MaybeUninit<bool>, out_len)
+    };
 
     match &t_in {
         FloatInput::F64(arr) => {
             if arr.is_fortran_contiguous() {
                 if let Some(t_s) = arr.as_array().reversed_axes().to_slice() {
-                    run_3d_impl(
-                        py,
-                        p_s,
-                        nlat,
-                        nlon,
-                        nlev,
-                        tmsg,
-                        lapsec,
-                        punit,
-                        p_raw,
-                        h_raw,
-                        i_raw,
-                        l_raw,
-                        s_ptr,
-                        |i, j, dst| load_from_view2_col_stride(t_s, j * nlat + i, out_len, tmsg, dst),
-                    );
+                    maybe_detach(py, out_len * nlev, || {
+                        rs_tropopause_grid_3d_uninit(
+                            nlat, nlon, nlev, p_s, t_s, tmsg, lapsec, punit, p_raw, h_raw, i_raw,
+                            l_raw, s_raw,
+                        )
+                    })
+                    .map_err(PyValueError::new_err)?;
+                    return Ok((
+                        ptrop_arr.unbind(),
+                        htrop_arr.unbind(),
+                        itrop_arr.unbind(),
+                        lapse_arr.unbind(),
+                        success_arr.unbind(),
+                    ));
+                }
+            }
+            if arr.is_c_contiguous() {
+                if let Ok(t_c) = arr.as_slice() {
+                    maybe_detach(py, out_len * nlev, || {
+                        rs_tropopause_grid_3d_c_order_uninit(
+                            nlat, nlon, nlev, p_s, t_c, tmsg, lapsec, punit, p_raw, h_raw, i_raw,
+                            l_raw, s_raw,
+                        )
+                    })
+                    .map_err(PyValueError::new_err)?;
                     return Ok((
                         ptrop_arr.unbind(),
                         htrop_arr.unbind(),
@@ -687,7 +684,7 @@ fn tropopause_grid_3d<'py>(
                 h_raw,
                 i_raw,
                 l_raw,
-                s_ptr,
+                s_raw,
                 |i, j, dst| load_from_view3(&view, i, j, tmsg, dst),
             );
         }
@@ -709,7 +706,7 @@ fn tropopause_grid_3d<'py>(
                 h_raw,
                 i_raw,
                 l_raw,
-                s_ptr,
+                s_raw,
                 |i, j, dst| load_from_view3(&view, i, j, tmsg, dst),
             );
         }
@@ -769,7 +766,7 @@ fn tropopause_grid_4d<'py>(
             PyArray3::<f64>::new(py, [nlat, nlon, ntime], true),
             PyArray3::<i32>::new(py, [nlat, nlon, ntime], true),
             PyArray3::<f64>::new(py, [nlat, nlon, ntime], true),
-            PyArray3::<bool>::new(py, [nlat, nlon, ntime], false),
+            PyArray3::<bool>::new(py, [nlat, nlon, ntime], true),
         )
     };
 
@@ -791,38 +788,21 @@ fn tropopause_grid_4d<'py>(
         unsafe { std::slice::from_raw_parts_mut(itrop_arr.data() as *mut MaybeUninit<i32>, out_len) };
     let l_raw =
         unsafe { std::slice::from_raw_parts_mut(lapse_arr.data() as *mut MaybeUninit<f64>, out_len) };
-    let s_ptr = DisjointBoolPtr(success_arr.data() as *mut MaybeUninit<bool>);
+    let s_raw = unsafe {
+        std::slice::from_raw_parts_mut(success_arr.data() as *mut MaybeUninit<bool>, out_len)
+    };
 
     match &t_in {
         FloatInput::F64(arr) => {
             if arr.is_fortran_contiguous() {
                 if let Some(t_s) = arr.as_array().reversed_axes().to_slice() {
-                    let t_plane = nspatial * nlev;
-                    run_4d_impl(
-                        py,
-                        p_s,
-                        nlat,
-                        nlon,
-                        nlev,
-                        ntime,
-                        tmsg,
-                        lapsec,
-                        punit,
-                        p_raw,
-                        h_raw,
-                        i_raw,
-                        l_raw,
-                        s_ptr,
-                        |i, j, t, dst| {
-                            load_from_view2_col_stride(
-                                &t_s[t * t_plane..(t + 1) * t_plane],
-                                j * nlat + i,
-                                nspatial,
-                                tmsg,
-                                dst,
-                            )
-                        },
-                    );
+                    maybe_detach(py, out_len * nlev, || {
+                        rs_tropopause_grid_4d_uninit(
+                            nlat, nlon, nlev, ntime, p_s, t_s, tmsg, lapsec, punit, p_raw, h_raw,
+                            i_raw, l_raw, s_raw,
+                        )
+                    })
+                    .map_err(PyValueError::new_err)?;
                     return Ok((
                         ptrop_arr.unbind(),
                         htrop_arr.unbind(),
@@ -850,7 +830,7 @@ fn tropopause_grid_4d<'py>(
                 h_raw,
                 i_raw,
                 l_raw,
-                s_ptr,
+                s_raw,
                 |i, j, t, dst| load_from_view4(&view, i, j, t, tmsg, dst),
             );
         }
@@ -873,7 +853,7 @@ fn tropopause_grid_4d<'py>(
                 h_raw,
                 i_raw,
                 l_raw,
-                s_ptr,
+                s_raw,
                 |i, j, t, dst| load_from_view4(&view, i, j, t, tmsg, dst),
             );
         }

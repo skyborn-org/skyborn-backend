@@ -1,15 +1,30 @@
 //! PyO3 bindings for `skyborn-stats::causality` (100% parity with `causality_core_module.c`).
 
+use std::mem::MaybeUninit;
+
 use numpy::{
-    ndarray::ShapeBuilder, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2,
+    PyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use skyborn_stats::causality::{
-    ar1_filter_batch_cols, liang_batch_cols, liang_single as rs_liang_single, CausalityError,
+    ar1_filter_batch_c_to_f_uninit, ar1_filter_batch_f_uninit, liang_batch_c_uninit,
+    liang_batch_f_uninit, liang_single as rs_liang_single, CausalityError,
 };
 
 use crate::maybe_detach;
+
+#[inline]
+unsafe fn raw_uninit_mut<'a, T: numpy::Element, D: numpy::ndarray::Dimension>(
+    arr: &'a Bound<'_, PyArray<T, D>>,
+    len: usize,
+) -> &'a mut [MaybeUninit<T>] {
+    if len == 0 {
+        &mut []
+    } else {
+        std::slice::from_raw_parts_mut(arr.data() as *mut MaybeUninit<T>, len)
+    }
+}
 
 fn causality_err_to_py(err: CausalityError, _ctx: &str) -> PyErr {
     PyValueError::new_err(err.message())
@@ -22,8 +37,20 @@ fn liang_single<'py>(
     y2: PyReadonlyArray1<'py, f64>,
     npt: i32,
 ) -> PyResult<(f64, f64, f64, f64, f64)> {
-    let s1 = y1.as_slice()?;
-    let s2 = y2.as_slice()?;
+    let s1_owned;
+    let s1 = if let Ok(sl) = y1.as_slice() {
+        sl
+    } else {
+        s1_owned = y1.as_array().iter().copied().collect::<Vec<f64>>();
+        &s1_owned
+    };
+    let s2_owned;
+    let s2 = if let Ok(sl) = y2.as_slice() {
+        sl
+    } else {
+        s2_owned = y2.as_array().iter().copied().collect::<Vec<f64>>();
+        &s2_owned
+    };
     if s1.len() != s2.len() {
         return Err(PyValueError::new_err("Liang inputs must share a length"));
     }
@@ -38,12 +65,19 @@ fn liang_single<'py>(
     Ok((res.t21, res.tau21, res.z, res.dh1_star, res.dh1_noise))
 }
 
-/// Pack a 2D array into contiguous `(nm, nsim)` columns without failing on C/strided views.
+fn pack_c_rows_2d(arr: &numpy::ndarray::ArrayView2<'_, f64>) -> Vec<f64> {
+    let (nm, nsim) = (arr.shape()[0], arr.shape()[1]);
+    let mut out = Vec::with_capacity(nm * nsim);
+    for row in 0..nm {
+        for col in 0..nsim {
+            out.push(arr[[row, col]]);
+        }
+    }
+    out
+}
+
 fn pack_f_cols_2d(arr: &numpy::ndarray::ArrayView2<'_, f64>) -> Vec<f64> {
     let (nm, nsim) = (arr.shape()[0], arr.shape()[1]);
-    if let Some(sl) = arr.t().as_slice() {
-        return sl.to_vec();
-    }
     let mut out = Vec::with_capacity(nm * nsim);
     for col in 0..nsim {
         for row in 0..nm {
@@ -74,23 +108,56 @@ fn liang_batch<'py>(
         ));
     }
     let (nm, nsim) = (v1.shape()[0], v1.shape()[1]);
-    let (t21, tau21) = if let (Some(s1), Some(s2)) = (v1.t().as_slice(), v2.t().as_slice()) {
-        maybe_detach(py, nm * nsim, || {
-            liang_batch_cols(s1, s2, nm, nsim, npt as usize)
-        })
-    } else {
-        let p1 = pack_f_cols_2d(&v1);
-        let p2 = pack_f_cols_2d(&v2);
-        maybe_detach(py, nm * nsim, || {
-            liang_batch_cols(&p1, &p2, nm, nsim, npt as usize)
-        })
-    }
-    .map_err(|e| causality_err_to_py(e, "Liang batch kernel"))?;
+    let npt_u = npt as usize;
+    let py_t21 = unsafe { PyArray1::<f64>::new(py, [nsim], false) };
+    let py_tau21 = unsafe { PyArray1::<f64>::new(py, [nsim], false) };
+    let t21_uninit = unsafe { raw_uninit_mut(&py_t21, nsim) };
+    let tau21_uninit = unsafe { raw_uninit_mut(&py_tau21, nsim) };
 
-    Ok((
-        PyArray1::from_vec(py, t21).unbind(),
-        PyArray1::from_vec(py, tau21).unbind(),
-    ))
+    let res = match (v1.as_slice(), v2.as_slice()) {
+        (Some(s1), Some(s2)) => maybe_detach(py, nm * nsim, || {
+            liang_batch_c_uninit(s1, s2, nm, nsim, npt_u, t21_uninit, tau21_uninit)
+        }),
+        _ => match (v1.t().as_slice(), v2.t().as_slice()) {
+            (Some(s1), Some(s2)) => maybe_detach(py, nm * nsim, || {
+                liang_batch_f_uninit(s1, s2, nm, nsim, npt_u, t21_uninit, tau21_uninit)
+            }),
+            (Some(s1), None) => {
+                let p2 = pack_f_cols_2d(&v2);
+                maybe_detach(py, nm * nsim, || {
+                    liang_batch_f_uninit(s1, &p2, nm, nsim, npt_u, t21_uninit, tau21_uninit)
+                })
+            }
+            (None, Some(s2)) => {
+                let p1 = pack_f_cols_2d(&v1);
+                maybe_detach(py, nm * nsim, || {
+                    liang_batch_f_uninit(&p1, s2, nm, nsim, npt_u, t21_uninit, tau21_uninit)
+                })
+            }
+            (None, None) => {
+                let p1_owned;
+                let s1 = if let Some(s) = v1.as_slice() {
+                    s
+                } else {
+                    p1_owned = pack_c_rows_2d(&v1);
+                    &p1_owned
+                };
+                let p2_owned;
+                let s2 = if let Some(s) = v2.as_slice() {
+                    s
+                } else {
+                    p2_owned = pack_c_rows_2d(&v2);
+                    &p2_owned
+                };
+                maybe_detach(py, nm * nsim, || {
+                    liang_batch_c_uninit(s1, s2, nm, nsim, npt_u, t21_uninit, tau21_uninit)
+                })
+            }
+        },
+    };
+
+    res.map_err(|e| causality_err_to_py(e, "Liang batch kernel"))?;
+    Ok((py_t21.unbind(), py_tau21.unbind()))
 }
 
 #[pyfunction]
@@ -110,22 +177,27 @@ fn ar1_filter_batch<'py>(
         ));
     }
     let nout_u = nout as usize;
-    let out_cols = if let Some(s) = v.t().as_slice() {
+    let total_out = nout_u * nsim;
+    let py_out = unsafe { PyArray2::<f64>::new(py, [nout_u, nsim], true) };
+    let out_uninit = unsafe { raw_uninit_mut(&py_out, total_out) };
+
+    let res = if let Some(f_sl) = v.t().as_slice() {
         maybe_detach(py, nnoise * nsim, || {
-            ar1_filter_batch_cols(s, nnoise, nsim, nout_u, burnin, g)
+            ar1_filter_batch_f_uninit(f_sl, nnoise, nsim, nout_u, burnin, g, out_uninit)
+        })
+    } else if let Some(c_sl) = v.as_slice() {
+        maybe_detach(py, nnoise * nsim, || {
+            ar1_filter_batch_c_to_f_uninit(c_sl, nnoise, nsim, nout_u, burnin, g, out_uninit)
         })
     } else {
-        let p = pack_f_cols_2d(&v);
+        let p = pack_c_rows_2d(&v);
         maybe_detach(py, nnoise * nsim, || {
-            ar1_filter_batch_cols(&p, nnoise, nsim, nout_u, burnin, g)
+            ar1_filter_batch_c_to_f_uninit(&p, nnoise, nsim, nout_u, burnin, g, out_uninit)
         })
-    }
-    .map_err(|e| causality_err_to_py(e, "AR(1) filter kernel"))?;
+    };
 
-    // Return Fortran-contiguous (nout, nsim) array matching legacy C extension.
-    let nd_arr = numpy::ndarray::Array2::from_shape_vec((nout_u, nsim).f(), out_cols)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(PyArray2::from_owned_array(py, nd_arr).unbind())
+    res.map_err(|e| causality_err_to_py(e, "AR(1) filter kernel"))?;
+    Ok(py_out.unbind())
 }
 
 pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {

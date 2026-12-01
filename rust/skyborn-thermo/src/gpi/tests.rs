@@ -1,3 +1,5 @@
+use std::mem::MaybeUninit;
+
 use super::*;
 
 const REF_PRESSURE: [f32; 31] = [
@@ -235,4 +237,198 @@ fn test_cape_jmin_ignores_levels_below_parcel() {
     assert_eq!(res_zero.error_flag, 1);
     assert_eq!(res_zero.cape, 0.0);
     assert_eq!(res_zero.outflow_level, 0.0);
+}
+
+#[test]
+fn test_c_order_matches_f_order_3d_and_4d() {
+    let num_times = 4;
+    let nlat = 5;
+    let nlon = 6;
+    let num_levels = REF_PRESSURE.len();
+    let n_plane = nlat * nlon;
+    let n_surf = num_times * n_plane;
+
+    // Build 3D F-order and C-order
+    let mut sst_3f = vec![296.59235_f32; n_plane];
+    sst_3f[3] = UNDEF;
+    let psl_3f = vec![101230.06_f32; n_plane];
+    let mut temp_3f = vec![0.0_f32; n_plane * num_levels];
+    let mut mixr_3f = vec![0.0_f32; n_plane * num_levels];
+    let mut sst_3c = vec![0.0_f32; n_plane];
+    let mut psl_3c = vec![0.0_f32; n_plane];
+    let mut temp_3c = vec![0.0_f32; num_levels * n_plane];
+    let mut mixr_3c = vec![0.0_f32; num_levels * n_plane];
+
+    for j in 0..nlon {
+        for i in 0..nlat {
+            let col_f = j * nlat + i;
+            let pt_c = i * nlon + j;
+            sst_3c[pt_c] = sst_3f[col_f];
+            psl_3c[pt_c] = psl_3f[col_f];
+            for k in 0..num_levels {
+                let t_val = REF_TEMPERATURE[k] + 0.1 * (i as f32) - 0.05 * (j as f32);
+                let q_val = REF_MIXING_RATIO[k];
+                temp_3f[col_f * num_levels + k] = t_val;
+                mixr_3f[col_f * num_levels + k] = q_val;
+                temp_3c[k * n_plane + pt_c] = t_val;
+                mixr_3c[k * n_plane + pt_c] = q_val;
+            }
+        }
+    }
+    // Subsurface missing on point (i=1, j=2)
+    let col_sub_f = 2 * nlat + 1;
+    let pt_sub_c = nlon + 2;
+    temp_3f[col_sub_f * num_levels] = UNDEF;
+    temp_3c[pt_sub_c] = UNDEF;
+
+    let mut mp_3f = vec![MaybeUninit::uninit(); n_plane];
+    let mut mw_3f = vec![MaybeUninit::uninit(); n_plane];
+    let mut mp_3c = vec![MaybeUninit::uninit(); n_plane];
+    let mut mw_3c = vec![MaybeUninit::uninit(); n_plane];
+    let ef_f = calculate_pi_gridded_with_missing_uninit(
+        &sst_3f,
+        &psl_3f,
+        &REF_PRESSURE,
+        &temp_3f,
+        &mixr_3f,
+        nlat,
+        nlon,
+        num_levels,
+        &mut mp_3f,
+        &mut mw_3f,
+    )
+    .unwrap();
+    let ef_c = calculate_pi_gridded_with_missing_c_uninit(
+        &sst_3c,
+        &psl_3c,
+        &REF_PRESSURE,
+        &temp_3c,
+        &mixr_3c,
+        nlat,
+        nlon,
+        num_levels,
+        &mut mp_3c,
+        &mut mw_3c,
+    )
+    .unwrap();
+    assert_eq!(ef_f, ef_c);
+    for j in 0..nlon {
+        for i in 0..nlat {
+            let col_f = j * nlat + i;
+            let pt_c = i * nlon + j;
+            unsafe {
+                assert_eq!(mp_3f[col_f].assume_init(), mp_3c[pt_c].assume_init());
+                assert_eq!(mw_3f[col_f].assume_init(), mw_3c[pt_c].assume_init());
+            }
+        }
+    }
+
+    // Build 4D F-order and C-order
+    let mut sst_4f = vec![296.59235_f32; n_surf];
+    sst_4f[0] = UNDEF;
+    let psl_4f = vec![101230.06_f32; n_surf];
+    let mut temp_4f = vec![0.0_f32; n_surf * num_levels];
+    let mut mixr_4f = vec![0.0_f32; n_surf * num_levels];
+    let mut sst_4c = vec![0.0_f32; n_surf];
+    let mut psl_4c = vec![0.0_f32; n_surf];
+    let mut temp_4c = vec![0.0_f32; n_surf * num_levels];
+    let mut mixr_4c = vec![0.0_f32; n_surf * num_levels];
+
+    for j in 0..nlon {
+        for i in 0..nlat {
+            let col_f = j * nlat + i;
+            let pt_c = i * nlon + j;
+            for t in 0..num_times {
+                let idx_f = col_f * num_times + t;
+                let idx_c = t * n_plane + pt_c;
+                sst_4c[idx_c] = sst_4f[idx_f];
+                psl_4c[idx_c] = psl_4f[idx_f];
+                for k in 0..num_levels {
+                    let t_val = REF_TEMPERATURE[k] + 0.05 * (t as f32) + 0.03 * (i as f32);
+                    let q_val = REF_MIXING_RATIO[k];
+                    temp_4f[(col_f * num_levels + k) * num_times + t] = t_val;
+                    mixr_4f[(col_f * num_levels + k) * num_times + t] = q_val;
+                    temp_4c[(t * num_levels + k) * n_plane + pt_c] = t_val;
+                    mixr_4c[(t * num_levels + k) * n_plane + pt_c] = q_val;
+                }
+            }
+        }
+    }
+
+    let mut mp_4f = vec![MaybeUninit::uninit(); n_surf];
+    let mut mw_4f = vec![MaybeUninit::uninit(); n_surf];
+    let mut mp_4c = vec![MaybeUninit::uninit(); n_surf];
+    let mut mw_4c = vec![MaybeUninit::uninit(); n_surf];
+    let (ef4_f, lnck_f) = {
+        let mut t0 = vec![MaybeUninit::uninit(); n_surf];
+        let mut otl = vec![MaybeUninit::uninit(); n_surf];
+        let mut lnpi = vec![MaybeUninit::uninit(); n_surf];
+        let mut lneff = vec![MaybeUninit::uninit(); n_surf];
+        let mut lnd = vec![MaybeUninit::uninit(); n_surf];
+        calculate_pi_4d_diagnostics_with_missing_uninit(
+            &sst_4f,
+            &psl_4f,
+            &REF_PRESSURE,
+            &temp_4f,
+            &mixr_4f,
+            nlat,
+            nlon,
+            num_levels,
+            num_times,
+            0,
+            0.9,
+            &mut mp_4f,
+            &mut mw_4f,
+            &mut t0,
+            &mut otl,
+            &mut lnpi,
+            &mut lneff,
+            &mut lnd,
+        )
+        .unwrap()
+    };
+    let (ef4_c, lnck_c) = {
+        let mut t0 = vec![MaybeUninit::uninit(); n_surf];
+        let mut otl = vec![MaybeUninit::uninit(); n_surf];
+        let mut lnpi = vec![MaybeUninit::uninit(); n_surf];
+        let mut lneff = vec![MaybeUninit::uninit(); n_surf];
+        let mut lnd = vec![MaybeUninit::uninit(); n_surf];
+        calculate_pi_4d_diagnostics_with_missing_c_uninit(
+            &sst_4c,
+            &psl_4c,
+            &REF_PRESSURE,
+            &temp_4c,
+            &mixr_4c,
+            nlat,
+            nlon,
+            num_levels,
+            num_times,
+            0,
+            0.9,
+            &mut mp_4c,
+            &mut mw_4c,
+            &mut t0,
+            &mut otl,
+            &mut lnpi,
+            &mut lneff,
+            &mut lnd,
+        )
+        .unwrap()
+    };
+    assert_eq!(ef4_f, ef4_c);
+    assert_eq!(lnck_f, lnck_c);
+    for j in 0..nlon {
+        for i in 0..nlat {
+            let col_f = j * nlat + i;
+            let pt_c = i * nlon + j;
+            for t in 0..num_times {
+                let idx_f = col_f * num_times + t;
+                let idx_c = t * n_plane + pt_c;
+                unsafe {
+                    assert_eq!(mp_4f[idx_f].assume_init(), mp_4c[idx_c].assume_init());
+                    assert_eq!(mw_4f[idx_f].assume_init(), mw_4c[idx_c].assume_init());
+                }
+            }
+        }
+    }
 }

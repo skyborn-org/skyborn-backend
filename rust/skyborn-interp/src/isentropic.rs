@@ -9,6 +9,9 @@
 
 use crate::int2p::MissingSpec;
 use rayon::prelude::*;
+use skyborn_core::fast_math::{
+    fast_exp_f64_hp, fast_exp_f64_hp_x8, fast_ln_f64_hp, fast_ln_f64_hp_x4,
+};
 use skyborn_core::{BackendFloat, PAR_WORK_THRESHOLD};
 use std::cmp::Ordering;
 
@@ -80,6 +83,45 @@ fn sort_pairs_stable(pairs: &mut [(f64, f64)]) {
     }
 }
 
+#[inline(always)]
+fn theta_is_non_decreasing(theta_levels: &[f64]) -> bool {
+    theta_levels
+        .windows(2)
+        .all(|w| w[0].is_finite() && w[1].is_finite() && w[1] >= w[0])
+}
+
+#[inline(always)]
+fn fast_exner_inv(p: f64, p0: f64, kappa: f64) -> f64 {
+    if p0 > 0.0 && p0.is_finite() {
+        fast_exp_f64_hp(kappa * fast_ln_f64_hp(p0 / p))
+    } else {
+        (p0 / p).powf(kappa)
+    }
+}
+
+#[inline(always)]
+fn fast_exner_inv_pre_ln(p: f64, ln_p0: f64, kappa: f64) -> f64 {
+    fast_exp_f64_hp(kappa * (ln_p0 - fast_ln_f64_hp(p)))
+}
+
+#[inline]
+fn interp_sorted_pairs_at(pairs: &[(f64, f64)], target: f64, pos: usize, spvl: f64) -> f64 {
+    let nvalid = pairs.len();
+    if pos < nvalid && pairs[pos].0 == target {
+        return pairs[pos].1;
+    }
+    if pos == 0 || pos >= nvalid {
+        return spvl;
+    }
+    let (x0, y0) = pairs[pos - 1];
+    let (x1, y1) = pairs[pos];
+    if x1 == x0 {
+        y0
+    } else {
+        y0 + (y1 - y0) * (target - x0) / (x1 - x0)
+    }
+}
+
 #[inline]
 fn interp_sorted_pairs(pairs: &[(f64, f64)], target: f64, kxtrp: bool, spvl: f64) -> f64 {
     let nvalid = pairs.len();
@@ -94,26 +136,133 @@ fn interp_sorted_pairs(pairs: &[(f64, f64)], target: f64, kxtrp: bool, spvl: f64
     }
 
     let pos = pairs.partition_point(|&(theta, _)| theta < target);
-    if pos < nvalid && pairs[pos].0 == target {
-        return pairs[pos].1;
-    }
-    if pos == 0 || pos >= nvalid {
-        return spvl;
-    }
+    interp_sorted_pairs_at(pairs, target, pos, spvl)
+}
 
-    let (x0, y0) = pairs[pos - 1];
-    let (x1, y1) = pairs[pos];
-    if x1 == x0 {
-        y0
+#[inline]
+fn eval_sorted_targets_legacy(
+    pairs: &[(f64, f64)],
+    theta_levels: &[f64],
+    theta_mono: bool,
+    kxtrp: bool,
+    spvl: f64,
+    mut write_at: impl FnMut(usize, f64),
+) {
+    let nvalid = pairs.len();
+    if theta_mono {
+        let th_min = pairs[0].0;
+        let th_max = pairs[nvalid - 1].0;
+        let mut pos = 0usize;
+        for (out_k, &target) in theta_levels.iter().enumerate() {
+            if !target.is_finite() {
+                write_at(out_k, spvl);
+                continue;
+            }
+            if target < th_min {
+                write_at(out_k, if kxtrp { pairs[0].1 } else { spvl });
+                continue;
+            }
+            if target > th_max {
+                write_at(out_k, if kxtrp { pairs[nvalid - 1].1 } else { spvl });
+                continue;
+            }
+            while pos < nvalid && pairs[pos].0 < target {
+                pos += 1;
+            }
+            write_at(out_k, interp_sorted_pairs_at(pairs, target, pos, spvl));
+        }
     } else {
-        y0 + (y1 - y0) * (target - x0) / (x1 - x0)
+        for (out_k, &target) in theta_levels.iter().enumerate() {
+            write_at(out_k, interp_sorted_pairs(pairs, target, kxtrp, spvl));
+        }
     }
 }
 
 #[inline]
+fn eval_sorted_targets_typed<O: BackendFloat>(
+    pairs: &[(f64, f64)],
+    theta_levels: &[f64],
+    theta_mono: bool,
+    extrapolate: bool,
+    out_fill: O,
+    out_fill_f64: f64,
+    mut write_at: impl FnMut(usize, O),
+) {
+    let mut emit = |out_k: usize, val: f64| {
+        write_at(
+            out_k,
+            if val.is_finite() {
+                O::from_f64(val)
+            } else {
+                out_fill
+            },
+        );
+    };
+    if theta_mono {
+        let nvalid = pairs.len();
+        let th_min = pairs[0].0;
+        let th_max = pairs[nvalid - 1].0;
+        let mut pos = 0usize;
+        for (out_k, &target) in theta_levels.iter().enumerate() {
+            if !target.is_finite() {
+                emit(out_k, out_fill_f64);
+                continue;
+            }
+            if target < th_min {
+                emit(out_k, if extrapolate { pairs[0].1 } else { out_fill_f64 });
+                continue;
+            }
+            if target > th_max {
+                emit(
+                    out_k,
+                    if extrapolate {
+                        pairs[nvalid - 1].1
+                    } else {
+                        out_fill_f64
+                    },
+                );
+                continue;
+            }
+            while pos < nvalid && pairs[pos].0 < target {
+                pos += 1;
+            }
+            emit(
+                out_k,
+                interp_sorted_pairs_at(pairs, target, pos, out_fill_f64),
+            );
+        }
+    } else {
+        for (out_k, &target) in theta_levels.iter().enumerate() {
+            let val = interp_sorted_pairs(pairs, target, extrapolate, out_fill_f64);
+            emit(out_k, val);
+        }
+    }
+}
+
+const STRIP_W: usize = 32;
+
+struct IsentropicStripScratch {
+    counts: [usize; STRIP_W],
+    pairs: Vec<(f64, f64)>,
+    out_buf: Vec<f64>,
+}
+
+impl IsentropicStripScratch {
+    fn with_capacity(nlev: usize, ntheta: usize) -> Self {
+        Self {
+            counts: [0; STRIP_W],
+            pairs: vec![(0.0, 0.0); STRIP_W * nlev],
+            out_buf: vec![0.0; STRIP_W * ntheta],
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
 fn eval_isentropic_column_legacy(
     data_col: impl Iterator<Item = (f64, f64, f64)>,
     theta_levels: &[f64],
+    theta_mono: bool,
     p0: f64,
     kappa: f64,
     spvl: f64,
@@ -128,7 +277,7 @@ fn eval_isentropic_column_legacy(
             && valid_value_legacy(p, spvl)
             && p > 0.0
         {
-            let theta = t * (p0 / p).powf(kappa);
+            let theta = t * fast_exner_inv(p, p0, kappa);
             if !theta.is_nan() {
                 scratch.pairs.push((theta, d));
             }
@@ -144,12 +293,7 @@ fn eval_isentropic_column_legacy(
     }
 
     sort_pairs_stable(&mut scratch.pairs);
-    for (out_k, &target) in theta_levels.iter().enumerate() {
-        write_at(
-            out_k,
-            interp_sorted_pairs(&scratch.pairs, target, kxtrp, spvl),
-        );
-    }
+    eval_sorted_targets_legacy(&scratch.pairs, theta_levels, theta_mono, kxtrp, spvl, write_at);
 }
 
 /// Evaluates one ND isentropic column with modern `NaN` / custom `spvl` missingness handling.
@@ -175,7 +319,7 @@ pub fn interp_isentropic_profile_from_iter<D, T, P, O>(
         if !missing.is_missing(d) && !missing.is_missing(t) && !missing.is_missing(p) {
             let p_f = p.to_f64();
             if p_f > 0.0 {
-                let theta = t.to_f64() * (p0 / p_f).powf(kappa);
+                let theta = t.to_f64() * fast_exner_inv(p_f, p0, kappa);
                 if theta.is_finite() {
                     scratch.pairs.push((theta, d.to_f64()));
                 }
@@ -194,16 +338,137 @@ pub fn interp_isentropic_profile_from_iter<D, T, P, O>(
 
     sort_pairs_stable(&mut scratch.pairs);
     let out_fill_f64 = out_fill.to_f64();
-    for (out_k, &target) in theta_levels.iter().enumerate() {
-        let val = interp_sorted_pairs(&scratch.pairs, target, extrapolate, out_fill_f64);
-        write_at(
-            out_k,
-            if val.is_finite() {
-                O::from_f64(val)
+    let theta_mono = theta_is_non_decreasing(theta_levels);
+    eval_sorted_targets_typed(
+        &scratch.pairs,
+        theta_levels,
+        theta_mono,
+        extrapolate,
+        out_fill,
+        out_fill_f64,
+        write_at,
+    );
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_isentropic_strip_legacy(
+    d_slice: &[f64],
+    t_slice: &[f64],
+    p_slice: &[f64],
+    nlev: usize,
+    ninner: usize,
+    c0: usize,
+    w: usize,
+    theta_levels: &[f64],
+    theta_mono: bool,
+    p0: f64,
+    kappa: f64,
+    spvl: f64,
+    extrap: bool,
+    scratch: &mut IsentropicStripScratch,
+    mut write_row: impl FnMut(usize, &[f64]),
+) {
+    let ntheta = theta_levels.len();
+    let ln_p0 = if p0 > 0.0 && p0.is_finite() {
+        Some(fast_ln_f64_hp(p0))
+    } else {
+        None
+    };
+    scratch.counts[..w].fill(0);
+    let mut exps = [0.0_f64; STRIP_W];
+    for k in 0..nlev {
+        let base = k * ninner + c0;
+        let d_row = &d_slice[base..base + w];
+        let t_row = &t_slice[base..base + w];
+        let p_row = &p_slice[base..base + w];
+        if let Some(lp0) = ln_p0 {
+            let all_ok = if spvl.is_nan() {
+                (0..w).all(|l| d_row[l].is_finite() && t_row[l].is_finite() && p_row[l].is_finite() && p_row[l] > 0.0)
             } else {
-                out_fill
-            },
-        );
+                (0..w).all(|l| {
+                    valid_value_legacy(d_row[l], spvl)
+                        && valid_value_legacy(t_row[l], spvl)
+                        && valid_value_legacy(p_row[l], spvl)
+                        && p_row[l] > 0.0
+                })
+            };
+            if all_ok {
+                let mut l0 = 0usize;
+                while l0 + 8 <= w {
+                    let ln0 = fast_ln_f64_hp_x4([p_row[l0], p_row[l0 + 1], p_row[l0 + 2], p_row[l0 + 3]]);
+                    let ln1 = fast_ln_f64_hp_x4([p_row[l0 + 4], p_row[l0 + 5], p_row[l0 + 6], p_row[l0 + 7]]);
+                    let args = [
+                        kappa * (lp0 - ln0[0]),
+                        kappa * (lp0 - ln0[1]),
+                        kappa * (lp0 - ln0[2]),
+                        kappa * (lp0 - ln0[3]),
+                        kappa * (lp0 - ln1[0]),
+                        kappa * (lp0 - ln1[1]),
+                        kappa * (lp0 - ln1[2]),
+                        kappa * (lp0 - ln1[3]),
+                    ];
+                    let facs = fast_exp_f64_hp_x8(args);
+                    exps[l0..l0 + 8].copy_from_slice(&facs);
+                    l0 += 8;
+                }
+                while l0 < w {
+                    exps[l0] = fast_exner_inv_pre_ln(p_row[l0], lp0, kappa);
+                    l0 += 1;
+                }
+                for lane in 0..w {
+                    let theta = t_row[lane] * exps[lane];
+                    if !theta.is_nan() {
+                        let pos = scratch.counts[lane];
+                        scratch.pairs[lane * nlev + pos] = (theta, d_row[lane]);
+                        scratch.counts[lane] = pos + 1;
+                    }
+                }
+                continue;
+            }
+        }
+        for lane in 0..w {
+            let d = d_row[lane];
+            let t = t_row[lane];
+            let p = p_row[lane];
+            if valid_value_legacy(d, spvl)
+                && valid_value_legacy(t, spvl)
+                && valid_value_legacy(p, spvl)
+                && p > 0.0
+            {
+                let theta = match ln_p0 {
+                    Some(lp0) => t * fast_exner_inv_pre_ln(p, lp0, kappa),
+                    None => t * fast_exner_inv(p, p0, kappa),
+                };
+                if !theta.is_nan() {
+                    let pos = scratch.counts[lane];
+                    scratch.pairs[lane * nlev + pos] = (theta, d);
+                    scratch.counts[lane] = pos + 1;
+                }
+            }
+        }
+    }
+
+    for lane in 0..w {
+        let cnt = scratch.counts[lane];
+        let out_col = &mut scratch.out_buf[lane * ntheta..(lane + 1) * ntheta];
+        if cnt < 2 {
+            out_col.fill(spvl);
+            continue;
+        }
+        let pairs = &mut scratch.pairs[lane * nlev..lane * nlev + cnt];
+        sort_pairs_stable(pairs);
+        eval_sorted_targets_legacy(pairs, theta_levels, theta_mono, extrap, spvl, |k, v| {
+            out_col[k] = v;
+        });
+    }
+
+    let mut row_tmp = [0.0_f64; STRIP_W];
+    for k in 0..ntheta {
+        for lane in 0..w {
+            row_tmp[lane] = scratch.out_buf[lane * ntheta + k];
+        }
+        write_row(k, &row_tmp[..w]);
     }
 }
 
@@ -256,6 +521,7 @@ pub fn dinterp_to_isentropic_corder_into(
     }
 
     let extrap = kxtrp != 0;
+    let theta_mono = theta_is_non_decreasing(theta_levels);
     let par = total_cols >= 2 && total_cols * (nlev + ntheta) >= PAR_WORK_THRESHOLD;
     let in_plane = nlev * ninner;
     let out_plane = ntheta * ninner;
@@ -277,6 +543,7 @@ pub fn dinterp_to_isentropic_corder_into(
                             .zip(p_col.iter().copied())
                             .map(|((d, t), p)| (d, t, p)),
                         theta_levels,
+                        theta_mono,
                         p0,
                         kappa,
                         spvl,
@@ -286,6 +553,46 @@ pub fn dinterp_to_isentropic_corder_into(
                     );
                 },
             );
+    } else if ninner >= 4 && par {
+        let strips_per_outer = ninner.div_ceil(STRIP_W);
+        let total_strips = nouter * strips_per_outer;
+        let out_ptr = DisjointMutPtr(output_flat.as_mut_ptr());
+        (0..total_strips).into_par_iter().for_each_init(
+            || IsentropicStripScratch::with_capacity(nlev, ntheta),
+            |scratch, strip_id| {
+                let outer = strip_id / strips_per_outer;
+                let tile = strip_id % strips_per_outer;
+                let c0 = tile * STRIP_W;
+                let w = (ninner - c0).min(STRIP_W);
+                let in_off = outer * in_plane;
+                let out_off = outer * out_plane + c0;
+                eval_isentropic_strip_legacy(
+                    &data_flat[in_off..in_off + in_plane],
+                    &temp_flat[in_off..in_off + in_plane],
+                    &pressure_flat[in_off..in_off + in_plane],
+                    nlev,
+                    ninner,
+                    c0,
+                    w,
+                    theta_levels,
+                    theta_mono,
+                    p0,
+                    kappa,
+                    spvl,
+                    extrap,
+                    scratch,
+                    |k, row| {
+                        let dst_off = out_off + k * ninner;
+                        for (lane, &val) in row.iter().enumerate() {
+                            // SAFETY: `(outer, c0..c0+w)` writes disjointly across threads.
+                            unsafe {
+                                out_ptr.write_at(dst_off + lane, val);
+                            }
+                        }
+                    },
+                );
+            },
+        );
     } else if par && nouter >= 16 {
         data_flat
             .par_chunks(in_plane)
@@ -302,6 +609,7 @@ pub fn dinterp_to_isentropic_corder_into(
                                 (d_slice[idx], t_slice[idx], p_slice[idx])
                             }),
                             theta_levels,
+                            theta_mono,
                             p0,
                             kappa,
                             spvl,
@@ -332,6 +640,7 @@ pub fn dinterp_to_isentropic_corder_into(
                             (data_flat[idx], temp_flat[idx], pressure_flat[idx])
                         }),
                         theta_levels,
+                        theta_mono,
                         p0,
                         kappa,
                         spvl,
@@ -348,6 +657,40 @@ pub fn dinterp_to_isentropic_corder_into(
                 }
             },
         );
+    } else if ninner >= 4 {
+        let mut scratch = IsentropicStripScratch::with_capacity(nlev, ntheta);
+        for outer in 0..nouter {
+            let in_off = outer * in_plane;
+            let out_off = outer * out_plane;
+            let d_slice = &data_flat[in_off..in_off + in_plane];
+            let t_slice = &temp_flat[in_off..in_off + in_plane];
+            let p_slice = &pressure_flat[in_off..in_off + in_plane];
+            let out_slice = &mut output_flat[out_off..out_off + out_plane];
+            let mut c0 = 0usize;
+            while c0 < ninner {
+                let w = (ninner - c0).min(STRIP_W);
+                eval_isentropic_strip_legacy(
+                    d_slice,
+                    t_slice,
+                    p_slice,
+                    nlev,
+                    ninner,
+                    c0,
+                    w,
+                    theta_levels,
+                    theta_mono,
+                    p0,
+                    kappa,
+                    spvl,
+                    extrap,
+                    &mut scratch,
+                    |k, row| {
+                        out_slice[k * ninner + c0..k * ninner + c0 + w].copy_from_slice(row);
+                    },
+                );
+                c0 += STRIP_W;
+            }
+        }
     } else {
         let mut scratch = IsentropicScratch::with_capacity(nlev);
         for outer in 0..nouter {
@@ -360,6 +703,7 @@ pub fn dinterp_to_isentropic_corder_into(
                         (data_flat[idx], temp_flat[idx], pressure_flat[idx])
                     }),
                     theta_levels,
+                    theta_mono,
                     p0,
                     kappa,
                     spvl,
@@ -544,6 +888,7 @@ where
 fn eval_isentropic_1d_pres_col<D: BackendFloat, T: BackendFloat, O: BackendFloat>(
     exner_factors: &[Option<f64>],
     theta_levels: &[f64],
+    theta_mono: bool,
     extrapolate: bool,
     missing: MissingSpec,
     out_fill: O,
@@ -574,17 +919,15 @@ fn eval_isentropic_1d_pres_col<D: BackendFloat, T: BackendFloat, O: BackendFloat
     }
     sort_pairs_stable(&mut scratch.pairs);
     let out_fill_f64 = out_fill.to_f64();
-    for (out_k, &target) in theta_levels.iter().enumerate() {
-        let val = interp_sorted_pairs(&scratch.pairs, target, extrapolate, out_fill_f64);
-        write_at(
-            out_k,
-            if val.is_finite() {
-                O::from_f64(val)
-            } else {
-                out_fill
-            },
-        );
-    }
+    eval_sorted_targets_typed(
+        &scratch.pairs,
+        theta_levels,
+        theta_mono,
+        extrapolate,
+        out_fill,
+        out_fill_f64,
+        write_at,
+    );
 }
 
 /// Modern C-order N-D isentropic interpolation with a 1D `pressure` vector (`len == nlev`).
@@ -639,6 +982,7 @@ where
     }
 
     // Precompute `(p0 / p)^kappa` once across all columns for valid positive pressure levels.
+    let theta_mono = theta_is_non_decreasing(theta_levels);
     let exner_factors: Vec<Option<f64>> = pressure_1d
         .iter()
         .map(|&p| {
@@ -647,7 +991,7 @@ where
             } else {
                 let pf = p.to_f64();
                 if pf > 0.0 {
-                    let fac = (p0 / pf).powf(kappa);
+                    let fac = fast_exner_inv(pf, p0, kappa);
                     if fac.is_finite() {
                         Some(fac)
                     } else {
@@ -674,6 +1018,7 @@ where
                     eval_isentropic_1d_pres_col(
                         &exner_factors,
                         theta_levels,
+                        theta_mono,
                         extrapolate,
                         missing,
                         out_fill,
@@ -695,6 +1040,7 @@ where
                         eval_isentropic_1d_pres_col(
                             &exner_factors,
                             theta_levels,
+                            theta_mono,
                             extrapolate,
                             missing,
                             out_fill,
@@ -723,6 +1069,7 @@ where
                     eval_isentropic_1d_pres_col(
                         &exner_factors,
                         theta_levels,
+                        theta_mono,
                         extrapolate,
                         missing,
                         out_fill,
@@ -749,6 +1096,7 @@ where
                 eval_isentropic_1d_pres_col(
                     &exner_factors,
                     theta_levels,
+                    theta_mono,
                     extrapolate,
                     missing,
                     out_fill,

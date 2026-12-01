@@ -1,5 +1,6 @@
 //! Core traits and concurrency thresholds shared across pure-Rust `skyborn-*` crates.
 
+pub mod fast_math;
 pub mod precision;
 
 pub use precision::BackendFloat;

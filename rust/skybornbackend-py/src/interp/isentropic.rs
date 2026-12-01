@@ -1,5 +1,7 @@
 //! PyO3 bindings for `skyborn-interp::isentropic` (legacy `dinterp_to_isentropic_corder_into` parity + universal `interp_to_isentropic_nd`).
 
+use std::borrow::Cow;
+
 use numpy::ndarray::{ArrayViewD, ArrayViewMutD, IxDyn};
 use numpy::{
     PyArray1, PyArrayMethods, PyReadonlyArrayDyn, PyReadwriteArrayDyn, PyUntypedArrayMethods,
@@ -755,9 +757,48 @@ fn dinterp_to_isentropic_corder_into<'py>(
     let ninner_u = ninner as usize;
 
     let ndim_err = "isentropic kernel expects flat 1D buffers";
-    let d_vec = extract_1d_f64(py, data_flat, ndim_err)?;
-    let t_vec = extract_1d_f64(py, temp_flat, ndim_err)?;
-    let p_vec = extract_1d_f64(py, pressure_flat, ndim_err)?;
+    let d_arr = data_flat.extract::<PyReadonlyArrayDyn<'py, f64>>().ok();
+    let d_cow: Cow<'_, [f64]> = if let Some(ref a) = d_arr {
+        if a.ndim() != 1 {
+            return Err(PyValueError::new_err(ndim_err));
+        }
+        if let Ok(sl) = a.as_slice() {
+            Cow::Borrowed(sl)
+        } else {
+            Cow::Owned(a.as_array().iter().copied().collect())
+        }
+    } else {
+        Cow::Owned(extract_1d_f64(py, data_flat, ndim_err)?)
+    };
+
+    let t_arr = temp_flat.extract::<PyReadonlyArrayDyn<'py, f64>>().ok();
+    let t_cow: Cow<'_, [f64]> = if let Some(ref a) = t_arr {
+        if a.ndim() != 1 {
+            return Err(PyValueError::new_err(ndim_err));
+        }
+        if let Ok(sl) = a.as_slice() {
+            Cow::Borrowed(sl)
+        } else {
+            Cow::Owned(a.as_array().iter().copied().collect())
+        }
+    } else {
+        Cow::Owned(extract_1d_f64(py, temp_flat, ndim_err)?)
+    };
+
+    let p_arr = pressure_flat.extract::<PyReadonlyArrayDyn<'py, f64>>().ok();
+    let p_cow: Cow<'_, [f64]> = if let Some(ref a) = p_arr {
+        if a.ndim() != 1 {
+            return Err(PyValueError::new_err(ndim_err));
+        }
+        if let Ok(sl) = a.as_slice() {
+            Cow::Borrowed(sl)
+        } else {
+            Cow::Owned(a.as_array().iter().copied().collect())
+        }
+    } else {
+        Cow::Owned(extract_1d_f64(py, pressure_flat, ndim_err)?)
+    };
+
     let theta_vec = extract_1d_f64(py, theta_levels, ndim_err)?;
 
     let mut out_rw = output_flat
@@ -772,7 +813,7 @@ fn dinterp_to_isentropic_corder_into<'py>(
 
     let in_expected = nouter_u * nlev_u * ninner_u;
     let out_expected = nouter_u * theta_vec.len() * ninner_u;
-    if d_vec.len() != in_expected || t_vec.len() != in_expected || p_vec.len() != in_expected {
+    if d_cow.len() != in_expected || t_cow.len() != in_expected || p_cow.len() != in_expected {
         return Err(PyValueError::new_err(
             "input flat buffers must have length nouter*nlev*ninner",
         ));
@@ -783,12 +824,15 @@ fn dinterp_to_isentropic_corder_into<'py>(
         ));
     }
 
+    let d_sl: &[f64] = &d_cow;
+    let t_sl: &[f64] = &t_cow;
+    let p_sl: &[f64] = &p_cow;
     let work = nouter_u * ninner_u * (nlev_u + theta_vec.len());
     maybe_detach(py, work, || {
         rs_dinterp_to_isentropic_corder_into(
-            &d_vec,
-            &t_vec,
-            &p_vec,
+            d_sl,
+            t_sl,
+            p_sl,
             &theta_vec,
             out_sl,
             p0,

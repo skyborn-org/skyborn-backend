@@ -1,18 +1,34 @@
 //! PyO3 bindings for `skyborn-stats::lanczos` (parity with `_lanczos_core_module.c` + batch fast path).
 
+use std::mem::MaybeUninit;
+
 use numpy::{
-    ndarray::ShapeBuilder, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2,
+    PyArray, PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
     PyReadonlyArray3,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use skyborn_stats::lanczos::{
-    apply_filter_1d as rs_apply_1d, apply_filter_1d_batch as rs_apply_1d_batch,
-    apply_filter_1d_periodic as rs_apply_1d_periodic, apply_filter_2d_f, apply_filter_3d_f,
+    apply_filter_1d_batch_uninit as rs_apply_1d_batch_uninit,
+    apply_filter_1d_periodic_uninit as rs_apply_1d_periodic_uninit,
+    apply_filter_1d_uninit as rs_apply_1d_uninit, apply_filter_2d_c_uninit,
+    apply_filter_2d_f_uninit, apply_filter_3d_c_uninit, apply_filter_3d_f_uninit,
     compute_lanczos_weights as rs_weights, LanczosError,
 };
 
 use crate::maybe_detach;
+
+#[inline]
+unsafe fn raw_uninit_mut<'a, T: numpy::Element, D: numpy::ndarray::Dimension>(
+    arr: &'a Bound<'_, PyArray<T, D>>,
+    len: usize,
+) -> &'a mut [MaybeUninit<T>] {
+    if len == 0 {
+        &mut []
+    } else {
+        std::slice::from_raw_parts_mut(arr.data() as *mut MaybeUninit<T>, len)
+    }
+}
 
 #[pyfunction]
 fn compute_lanczos_weights<'py>(
@@ -42,11 +58,25 @@ fn apply_filter_1d<'py>(
     data: PyReadonlyArray1<'py, f64>,
     weights: PyReadonlyArray1<'py, f64>,
 ) -> PyResult<Py<PyArray1<f64>>> {
-    let d = data.as_slice()?;
-    let w = weights.as_slice()?;
-    let mut out = vec![0.0_f64; d.len()];
-    maybe_detach(py, d.len() * w.len(), || rs_apply_1d(d, w, &mut out));
-    Ok(PyArray1::from_vec(py, out).unbind())
+    let d_owned;
+    let d = if let Ok(sl) = data.as_slice() {
+        sl
+    } else {
+        d_owned = data.as_array().iter().copied().collect::<Vec<f64>>();
+        &d_owned
+    };
+    let w_owned;
+    let w = if let Ok(sl) = weights.as_slice() {
+        sl
+    } else {
+        w_owned = weights.as_array().iter().copied().collect::<Vec<f64>>();
+        &w_owned
+    };
+    let n = d.len();
+    let py_out = unsafe { PyArray1::<f64>::new(py, [n], false) };
+    let out_uninit = unsafe { raw_uninit_mut(&py_out, n) };
+    maybe_detach(py, n * w.len(), || rs_apply_1d_uninit(d, w, out_uninit));
+    Ok(py_out.unbind())
 }
 
 #[pyfunction]
@@ -55,16 +85,30 @@ fn apply_filter_1d_periodic<'py>(
     data: PyReadonlyArray1<'py, f64>,
     weights: PyReadonlyArray1<'py, f64>,
 ) -> PyResult<Py<PyArray1<f64>>> {
-    let d = data.as_slice()?;
-    let w = weights.as_slice()?;
-    let mut out = vec![0.0_f64; d.len()];
-    maybe_detach(py, d.len() * w.len(), || {
-        rs_apply_1d_periodic(d, w, &mut out)
+    let d_owned;
+    let d = if let Ok(sl) = data.as_slice() {
+        sl
+    } else {
+        d_owned = data.as_array().iter().copied().collect::<Vec<f64>>();
+        &d_owned
+    };
+    let w_owned;
+    let w = if let Ok(sl) = weights.as_slice() {
+        sl
+    } else {
+        w_owned = weights.as_array().iter().copied().collect::<Vec<f64>>();
+        &w_owned
+    };
+    let n = d.len();
+    let py_out = unsafe { PyArray1::<f64>::new(py, [n], false) };
+    let out_uninit = unsafe { raw_uninit_mut(&py_out, n) };
+    maybe_detach(py, n * w.len(), || {
+        rs_apply_1d_periodic_uninit(d, w, out_uninit)
     });
-    Ok(PyArray1::from_vec(py, out).unbind())
+    Ok(py_out.unbind())
 }
 
-/// Batched C-order `(nseries, n)` 1D convolution across independent series using `rayon`.
+/// Batched C-order `(nseries, n)` 1D convolution across independent series.
 #[pyfunction]
 #[pyo3(signature = (data, weights, periodic=false))]
 fn apply_filter_1d_batch<'py>(
@@ -75,16 +119,32 @@ fn apply_filter_1d_batch<'py>(
 ) -> PyResult<Py<PyArray2<f64>>> {
     let view = data.as_array();
     let (nseries, n) = (view.shape()[0], view.shape()[1]);
-    let d_contig = view.as_standard_layout();
-    let d_slice = d_contig.as_slice().expect("standard layout");
-    let w = weights.as_slice()?;
-    let mut out = vec![0.0_f64; nseries * n];
-    maybe_detach(py, nseries * n * w.len(), || {
-        rs_apply_1d_batch(d_slice, nseries, n, w, periodic, &mut out);
-    });
-    let nd_arr = numpy::ndarray::Array2::from_shape_vec((nseries, n), out)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(PyArray2::from_owned_array(py, nd_arr).unbind())
+    let w_owned;
+    let w = if let Ok(sl) = weights.as_slice() {
+        sl
+    } else {
+        w_owned = weights.as_array().iter().copied().collect::<Vec<f64>>();
+        &w_owned
+    };
+    let total = nseries * n;
+    let py_out = unsafe { PyArray2::<f64>::new(py, [nseries, n], false) };
+    let out_uninit = unsafe { raw_uninit_mut(&py_out, total) };
+    if let Some(d_slice) = view.as_slice() {
+        maybe_detach(py, total * w.len(), || {
+            rs_apply_1d_batch_uninit(d_slice, nseries, n, w, periodic, out_uninit);
+        });
+    } else {
+        let mut packed = Vec::with_capacity(total);
+        for row in 0..nseries {
+            for col in 0..n {
+                packed.push(view[[row, col]]);
+            }
+        }
+        maybe_detach(py, total * w.len(), || {
+            rs_apply_1d_batch_uninit(&packed, nseries, n, w, periodic, out_uninit);
+        });
+    }
+    Ok(py_out.unbind())
 }
 
 #[pyfunction]
@@ -98,25 +158,37 @@ fn apply_filter_2d<'py>(
     let (ny, nx) = (v.shape()[0], v.shape()[1]);
     let wy = weights_y.as_slice()?;
     let wx = weights_x.as_slice()?;
-    let mut out = vec![0.0_f64; ny * nx];
+    let total = ny * nx;
+    let work = total * (wy.len() + wx.len());
 
-    if let Some(f_sl) = v.t().as_slice() {
-        maybe_detach(py, ny * nx, || apply_filter_2d_f(f_sl, ny, nx, wy, wx, &mut out));
+    if let Some(c_sl) = v.as_slice() {
+        let py_out = unsafe { PyArray2::<f64>::new(py, [ny, nx], false) };
+        let out_uninit = unsafe { raw_uninit_mut(&py_out, total) };
+        maybe_detach(py, work, || {
+            apply_filter_2d_c_uninit(c_sl, ny, nx, wy, wx, out_uninit)
+        });
+        Ok(py_out.unbind())
+    } else if let Some(f_sl) = v.t().as_slice() {
+        let py_out = unsafe { PyArray2::<f64>::new(py, [ny, nx], true) };
+        let out_uninit = unsafe { raw_uninit_mut(&py_out, total) };
+        maybe_detach(py, work, || {
+            apply_filter_2d_f_uninit(f_sl, ny, nx, wy, wx, out_uninit)
+        });
+        Ok(py_out.unbind())
     } else {
-        let mut packed = Vec::with_capacity(ny * nx);
-        for j in 0..nx {
-            for i in 0..ny {
+        let mut packed = Vec::with_capacity(total);
+        for i in 0..ny {
+            for j in 0..nx {
                 packed.push(v[[i, j]]);
             }
         }
-        maybe_detach(py, ny * nx, || {
-            apply_filter_2d_f(&packed, ny, nx, wy, wx, &mut out)
+        let py_out = unsafe { PyArray2::<f64>::new(py, [ny, nx], false) };
+        let out_uninit = unsafe { raw_uninit_mut(&py_out, total) };
+        maybe_detach(py, work, || {
+            apply_filter_2d_c_uninit(&packed, ny, nx, wy, wx, out_uninit)
         });
+        Ok(py_out.unbind())
     }
-
-    let nd_arr = numpy::ndarray::Array2::from_shape_vec((ny, nx).f(), out)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(PyArray2::from_owned_array(py, nd_arr).unbind())
 }
 
 #[pyfunction]
@@ -132,29 +204,39 @@ fn apply_filter_3d<'py>(
     let wz = weights_z.as_slice()?;
     let wy = weights_y.as_slice()?;
     let wx = weights_x.as_slice()?;
-    let mut out = vec![0.0_f64; nz * ny * nx];
+    let total = nz * ny * nx;
+    let work = total * (wz.len() + wy.len() + wx.len());
 
-    if let Some(f_sl) = v.permuted_axes([2, 1, 0]).as_slice() {
-        maybe_detach(py, nz * ny * nx, || {
-            apply_filter_3d_f(f_sl, nz, ny, nx, wz, wy, wx, &mut out)
+    if let Some(c_sl) = v.as_slice() {
+        let py_out = unsafe { PyArray3::<f64>::new(py, [nz, ny, nx], false) };
+        let out_uninit = unsafe { raw_uninit_mut(&py_out, total) };
+        maybe_detach(py, work, || {
+            apply_filter_3d_c_uninit(c_sl, nz, ny, nx, wz, wy, wx, out_uninit)
         });
+        Ok(py_out.unbind())
+    } else if let Some(f_sl) = v.permuted_axes([2, 1, 0]).as_slice() {
+        let py_out = unsafe { PyArray3::<f64>::new(py, [nz, ny, nx], true) };
+        let out_uninit = unsafe { raw_uninit_mut(&py_out, total) };
+        maybe_detach(py, work, || {
+            apply_filter_3d_f_uninit(f_sl, nz, ny, nx, wz, wy, wx, out_uninit)
+        });
+        Ok(py_out.unbind())
     } else {
-        let mut packed = Vec::with_capacity(nz * ny * nx);
-        for j in 0..nx {
+        let mut packed = Vec::with_capacity(total);
+        for k in 0..nz {
             for i in 0..ny {
-                for k in 0..nz {
+                for j in 0..nx {
                     packed.push(v[[k, i, j]]);
                 }
             }
         }
-        maybe_detach(py, nz * ny * nx, || {
-            apply_filter_3d_f(&packed, nz, ny, nx, wz, wy, wx, &mut out)
+        let py_out = unsafe { PyArray3::<f64>::new(py, [nz, ny, nx], false) };
+        let out_uninit = unsafe { raw_uninit_mut(&py_out, total) };
+        maybe_detach(py, work, || {
+            apply_filter_3d_c_uninit(&packed, nz, ny, nx, wz, wy, wx, out_uninit)
         });
+        Ok(py_out.unbind())
     }
-
-    let nd_arr = numpy::ndarray::Array3::from_shape_vec((nz, ny, nx).f(), out)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(PyArray3::from_owned_array(py, nd_arr).unbind())
 }
 
 pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {

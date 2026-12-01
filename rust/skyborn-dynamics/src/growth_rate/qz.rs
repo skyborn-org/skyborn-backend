@@ -59,8 +59,8 @@ fn householder3(a1: f64, a2: f64, a3: f64) -> Option<(f64, f64, f64, f64, f64)> 
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn apply_row_2(
-    m: &mut [f64],
+unsafe fn apply_row_2_ptr(
+    mp: *mut f64,
     nm: usize,
     r1: usize,
     r2: usize,
@@ -70,20 +70,56 @@ fn apply_row_2(
     v2: f64,
     u2: f64,
 ) {
+    let o1 = r1 - 1;
+    let o2 = r2 - 1;
     for j in col_start..=col_end {
         let base = (j - 1) * nm;
-        let i1 = base + (r1 - 1);
-        let i2 = base + (r2 - 1);
-        let t = m[i1] + u2 * m[i2];
-        m[i1] += t * v1;
-        m[i2] += t * v2;
+        let p1 = mp.add(base + o1);
+        let p2 = mp.add(base + o2);
+        let x1 = *p1;
+        let x2 = *p2;
+        let t = x1 + u2 * x2;
+        *p1 = x1 + t * v1;
+        *p2 = x2 + t * v2;
     }
 }
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn apply_col_2(
-    m: &mut [f64],
+unsafe fn apply_row_2_pair(
+    ap: *mut f64,
+    bp: *mut f64,
+    nm: usize,
+    r1: usize,
+    r2: usize,
+    col_start: usize,
+    col_end: usize,
+    v1: f64,
+    v2: f64,
+    u2: f64,
+) {
+    let o1 = r1 - 1;
+    let o2 = r2 - 1;
+    for j in col_start..=col_end {
+        let base = (j - 1) * nm;
+        let a1 = ap.add(base + o1);
+        let a2 = ap.add(base + o2);
+        let ta = *a1 + u2 * *a2;
+        *a1 += ta * v1;
+        *a2 += ta * v2;
+
+        let b1 = bp.add(base + o1);
+        let b2 = bp.add(base + o2);
+        let tb = *b1 + u2 * *b2;
+        *b1 += tb * v1;
+        *b2 += tb * v2;
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn apply_col_2_ptr(
+    mp: *mut f64,
     nm: usize,
     c1: usize,
     c2: usize,
@@ -93,22 +129,55 @@ fn apply_col_2(
     v2: f64,
     u2: f64,
 ) {
-    debug_assert_eq!(c1, c2 + 1);
-    let r0 = row_start - 1;
-    let (left, right) = m.split_at_mut((c1 - 1) * nm);
-    let col_c2 = &mut left[(c2 - 1) * nm + r0..(c2 - 1) * nm + row_end];
-    let col_c1 = &mut right[r0..row_end];
-    for (x1, x2) in col_c1.iter_mut().zip(col_c2.iter_mut()) {
-        let t = *x1 + u2 * *x2;
-        *x1 += t * v1;
-        *x2 += t * v2;
+    let off1 = (c1 - 1) * nm;
+    let off2 = (c2 - 1) * nm;
+    for i in (row_start - 1)..row_end {
+        let p1 = mp.add(off1 + i);
+        let p2 = mp.add(off2 + i);
+        let x1 = *p1;
+        let x2 = *p2;
+        let t = x1 + u2 * x2;
+        *p1 = x1 + t * v1;
+        *p2 = x2 + t * v2;
     }
 }
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn apply_row_3(
-    m: &mut [f64],
+unsafe fn apply_col_2_pair(
+    ap: *mut f64,
+    bp: *mut f64,
+    nm: usize,
+    c1: usize,
+    c2: usize,
+    row_start: usize,
+    row_end: usize,
+    v1: f64,
+    v2: f64,
+    u2: f64,
+) {
+    let off1 = (c1 - 1) * nm;
+    let off2 = (c2 - 1) * nm;
+    for i in (row_start - 1)..row_end {
+        let a1 = ap.add(off1 + i);
+        let a2 = ap.add(off2 + i);
+        let ta = *a1 + u2 * *a2;
+        *a1 += ta * v1;
+        *a2 += ta * v2;
+
+        let b1 = bp.add(off1 + i);
+        let b2 = bp.add(off2 + i);
+        let tb = *b1 + u2 * *b2;
+        *b1 += tb * v1;
+        *b2 += tb * v2;
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn apply_row_3_pair(
+    ap: *mut f64,
+    bp: *mut f64,
     nm: usize,
     r1: usize,
     r2: usize,
@@ -121,22 +190,34 @@ fn apply_row_3(
     u2: f64,
     u3: f64,
 ) {
+    let o1 = r1 - 1;
+    let o2 = r2 - 1;
+    let o3 = r3 - 1;
     for j in col_start..=col_end {
         let base = (j - 1) * nm;
-        let i1 = base + (r1 - 1);
-        let i2 = base + (r2 - 1);
-        let i3 = base + (r3 - 1);
-        let t = m[i1] + u2 * m[i2] + u3 * m[i3];
-        m[i1] += t * v1;
-        m[i2] += t * v2;
-        m[i3] += t * v3;
+        let a1 = ap.add(base + o1);
+        let a2 = ap.add(base + o2);
+        let a3 = ap.add(base + o3);
+        let ta = *a1 + u2 * *a2 + u3 * *a3;
+        *a1 += ta * v1;
+        *a2 += ta * v2;
+        *a3 += ta * v3;
+
+        let b1 = bp.add(base + o1);
+        let b2 = bp.add(base + o2);
+        let b3 = bp.add(base + o3);
+        let tb = *b1 + u2 * *b2 + u3 * *b3;
+        *b1 += tb * v1;
+        *b2 += tb * v2;
+        *b3 += tb * v3;
     }
 }
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn apply_col_3(
-    m: &mut [f64],
+unsafe fn apply_col_3_pair(
+    ap: *mut f64,
+    bp: *mut f64,
     nm: usize,
     c1: usize,
     c2: usize,
@@ -149,23 +230,25 @@ fn apply_col_3(
     u2: f64,
     u3: f64,
 ) {
-    debug_assert_eq!(c1, c3 + 2);
-    debug_assert_eq!(c2, c3 + 1);
-    let r0 = row_start - 1;
-    let (left1, right1) = m.split_at_mut((c1 - 1) * nm);
-    let (left2, mid) = left1.split_at_mut((c2 - 1) * nm);
-    let col_c3 = &mut left2[(c3 - 1) * nm + r0..(c3 - 1) * nm + row_end];
-    let col_c2 = &mut mid[r0..row_end];
-    let col_c1 = &mut right1[r0..row_end];
-    for ((x1, x2), x3) in col_c1
-        .iter_mut()
-        .zip(col_c2.iter_mut())
-        .zip(col_c3.iter_mut())
-    {
-        let t = *x1 + u2 * *x2 + u3 * *x3;
-        *x1 += t * v1;
-        *x2 += t * v2;
-        *x3 += t * v3;
+    let off1 = (c1 - 1) * nm;
+    let off2 = (c2 - 1) * nm;
+    let off3 = (c3 - 1) * nm;
+    for i in (row_start - 1)..row_end {
+        let a1 = ap.add(off1 + i);
+        let a2 = ap.add(off2 + i);
+        let a3 = ap.add(off3 + i);
+        let ta = *a1 + u2 * *a2 + u3 * *a3;
+        *a1 += ta * v1;
+        *a2 += ta * v2;
+        *a3 += ta * v3;
+
+        let b1 = bp.add(off1 + i);
+        let b2 = bp.add(off2 + i);
+        let b3 = bp.add(off3 + i);
+        let tb = *b1 + u2 * *b2 + u3 * *b3;
+        *b1 += tb * v1;
+        *b2 += tb * v2;
+        *b3 += tb * v3;
     }
 }
 
@@ -252,29 +335,36 @@ pub fn qzhes(nm: usize, n: usize, a: &mut [f64], b: &mut [f64]) {
     }
 
     let nm2 = n - 2;
-    for k in 1..=nm2 {
-        let nk1 = nm1 - k;
-        for lb in 1..=nk1 {
-            let l = n - lb;
-            let l1 = l + 1;
+    let ap = a.as_mut_ptr();
+    let bp = b.as_mut_ptr();
+    // SAFETY: `nm >= n` and `a.len(), b.len() >= nm * n`; all 1-based indices lie in `1..=n`.
+    unsafe {
+        for k in 1..=nm2 {
+            let nk1 = nm1 - k;
+            for lb in 1..=nk1 {
+                let l = n - lb;
+                let l1 = l + 1;
 
-            let Some((v1, v2, u2)) =
-                householder2(a[col_idx(nm, l, k)], a[col_idx(nm, l1, k)])
-            else {
-                continue;
-            };
-            apply_row_2(a, nm, l, l1, k, n, v1, v2, u2);
-            a[col_idx(nm, l1, k)] = 0.0;
-            apply_row_2(b, nm, l, l1, l, n, v1, v2, u2);
+                let Some((v1, v2, u2)) = householder2(
+                    *ap.add(col_idx(nm, l, k)),
+                    *ap.add(col_idx(nm, l1, k)),
+                ) else {
+                    continue;
+                };
+                apply_row_2_ptr(ap, nm, l, l1, k, n, v1, v2, u2);
+                *ap.add(col_idx(nm, l1, k)) = 0.0;
+                apply_row_2_ptr(bp, nm, l, l1, l, n, v1, v2, u2);
 
-            let Some((v1, v2, u2)) =
-                householder2(b[col_idx(nm, l1, l1)], b[col_idx(nm, l1, l)])
-            else {
-                continue;
-            };
-            apply_col_2(b, nm, l1, l, 1, l1, v1, v2, u2);
-            b[col_idx(nm, l1, l)] = 0.0;
-            apply_col_2(a, nm, l1, l, 1, n, v1, v2, u2);
+                let Some((v1, v2, u2)) = householder2(
+                    *bp.add(col_idx(nm, l1, l1)),
+                    *bp.add(col_idx(nm, l1, l)),
+                ) else {
+                    continue;
+                };
+                apply_col_2_ptr(bp, nm, l1, l, 1, l1, v1, v2, u2);
+                *bp.add(col_idx(nm, l1, l)) = 0.0;
+                apply_col_2_ptr(ap, nm, l1, l, 1, n, v1, v2, u2);
+            }
         }
     }
 }
@@ -322,9 +412,11 @@ pub fn qzit(nm: usize, n: usize, a: &mut [f64], b: &mut [f64], eps1: f64) -> usi
     if bnorm == 0.0 {
         bnorm = 1.0;
     }
-    let ep = if eps1 > 0.0 { eps1 } else { epslon(1.0) };
+    let ep = if eps1 > 0.0 { eps1 } else { f64::EPSILON };
     let epsa = ep * anorm;
     let epsb = ep * bnorm;
+    let ap = a.as_mut_ptr();
+    let bp = b.as_mut_ptr();
 
     let mut lor1: usize;
     let mut enorn: usize;
@@ -380,8 +472,10 @@ pub fn qzit(nm: usize, n: usize, a: &mut [f64], b: &mut [f64], eps1: f64) -> usi
                         b[col_idx(nm, l, l)] = 0.0;
                         let (v1, v2, u2) =
                             householder2_unchecked(a[col_idx(nm, l, l)], a[col_idx(nm, l1, l)]);
-                        apply_row_2(a, nm, l, l1, l, enorn, v1, v2, u2);
-                        apply_row_2(b, nm, l, l1, l, enorn, v1, v2, u2);
+                        // SAFETY: `nm >= n`, `a.len(), b.len() >= nm * n`, `1 <= l, l1, enorn <= n`.
+                        unsafe {
+                            apply_row_2_pair(ap, bp, nm, l, l1, l, enorn, v1, v2, u2);
+                        }
                         if l != 1 {
                             a[col_idx(nm, l, lm1)] = -a[col_idx(nm, l, lm1)];
                         }
@@ -516,8 +610,10 @@ pub fn qzit(nm: usize, n: usize, a: &mut [f64], b: &mut [f64], eps1: f64) -> usi
                     let Some((v1, v2, u2)) = householder2(a1, a2) else {
                         continue 'step_70;
                     };
-                    apply_row_2(a, nm, k, k1, km1, enorn, v1, v2, u2);
-                    apply_row_2(b, nm, k, k1, km1, enorn, v1, v2, u2);
+                    // SAFETY: `nm >= n`, `a.len(), b.len() >= nm * n`, all indices in `1..=n`.
+                    unsafe {
+                        apply_row_2_pair(ap, bp, nm, k, k1, km1, enorn, v1, v2, u2);
+                    }
                     if k != l {
                         a[col_idx(nm, k1, km1)] = 0.0;
                     }
@@ -526,8 +622,10 @@ pub fn qzit(nm: usize, n: usize, a: &mut [f64], b: &mut [f64], eps1: f64) -> usi
                     if let Some((v1, v2, u2)) =
                         householder2(b[col_idx(nm, k1, k1)], b[col_idx(nm, k1, k)])
                     {
-                        apply_col_2(a, nm, k1, k, lor1, ll, v1, v2, u2);
-                        apply_col_2(b, nm, k1, k, lor1, ll, v1, v2, u2);
+                        // SAFETY: `nm >= n`, `a.len(), b.len() >= nm * n`, all indices in `1..=n`.
+                        unsafe {
+                            apply_col_2_pair(ap, bp, nm, k1, k, lor1, ll, v1, v2, u2);
+                        }
                         b[col_idx(nm, k1, k)] = 0.0;
                     }
                 } else {
@@ -539,8 +637,10 @@ pub fn qzit(nm: usize, n: usize, a: &mut [f64], b: &mut [f64], eps1: f64) -> usi
                     let Some((v1, v2, v3, u2, u3)) = householder3(a1, a2, a3) else {
                         continue;
                     };
-                    apply_row_3(a, nm, k, k1, k2, km1, enorn, v1, v2, v3, u2, u3);
-                    apply_row_3(b, nm, k, k1, k2, km1, enorn, v1, v2, v3, u2, u3);
+                    // SAFETY: `nm >= n`, `a.len(), b.len() >= nm * n`, all indices in `1..=n`.
+                    unsafe {
+                        apply_row_3_pair(ap, bp, nm, k, k1, k2, km1, enorn, v1, v2, v3, u2, u3);
+                    }
                     if k != l {
                         a[col_idx(nm, k1, km1)] = 0.0;
                         a[col_idx(nm, k2, km1)] = 0.0;
@@ -552,8 +652,10 @@ pub fn qzit(nm: usize, n: usize, a: &mut [f64], b: &mut [f64], eps1: f64) -> usi
                         b[col_idx(nm, k2, k1)],
                         b[col_idx(nm, k2, k)],
                     ) {
-                        apply_col_3(a, nm, k2, k1, k, lor1, ll, v1, v2, v3, u2, u3);
-                        apply_col_3(b, nm, k2, k1, k, lor1, ll, v1, v2, v3, u2, u3);
+                        // SAFETY: `nm >= n`, `a.len(), b.len() >= nm * n`, all indices in `1..=n`.
+                        unsafe {
+                            apply_col_3_pair(ap, bp, nm, k2, k1, k, lor1, ll, v1, v2, v3, u2, u3);
+                        }
                         b[col_idx(nm, k2, k)] = 0.0;
                         b[col_idx(nm, k2, k1)] = 0.0;
                     }
@@ -562,8 +664,10 @@ pub fn qzit(nm: usize, n: usize, a: &mut [f64], b: &mut [f64], eps1: f64) -> usi
                     if let Some((v1, v2, u2)) =
                         householder2(b[col_idx(nm, k1, k1)], b[col_idx(nm, k1, k)])
                     {
-                        apply_col_2(a, nm, k1, k, lor1, ll, v1, v2, u2);
-                        apply_col_2(b, nm, k1, k, lor1, ll, v1, v2, u2);
+                        // SAFETY: `nm >= n`, `a.len(), b.len() >= nm * n`, all indices in `1..=n`.
+                        unsafe {
+                            apply_col_2_pair(ap, bp, nm, k1, k, lor1, ll, v1, v2, u2);
+                        }
                         b[col_idx(nm, k1, k)] = 0.0;
                     }
                 }
@@ -705,8 +809,10 @@ pub fn qzval(
         if !complex_pair {
             if need_z {
                 let (v1, v2, u2) = householder2_unchecked(a1, a2);
-                apply_col_2(a, nm, en, na, 1, en, v1, v2, u2);
-                apply_col_2(b, nm, en, na, 1, en, v1, v2, u2);
+                // SAFETY: `nm >= n`, `a.len(), b.len() >= nm * n`, `1 <= na, en <= n`.
+                unsafe {
+                    apply_col_2_pair(a.as_mut_ptr(), b.as_mut_ptr(), nm, en, na, 1, en, v1, v2, u2);
+                }
             }
 
             let q_pair = match real_q {
@@ -716,8 +822,21 @@ pub fn qzval(
             };
             if let Some((q1, q2)) = q_pair {
                 if let Some((v1, v2, u2)) = householder2(q1, q2) {
-                    apply_row_2(a, nm, na, en, na, n, v1, v2, u2);
-                    apply_row_2(b, nm, na, en, na, n, v1, v2, u2);
+                    // SAFETY: `nm >= n`, `a.len(), b.len() >= nm * n`, `1 <= na, en <= n`.
+                    unsafe {
+                        apply_row_2_pair(
+                            a.as_mut_ptr(),
+                            b.as_mut_ptr(),
+                            nm,
+                            na,
+                            en,
+                            na,
+                            n,
+                            v1,
+                            v2,
+                            u2,
+                        );
+                    }
                 }
             }
 

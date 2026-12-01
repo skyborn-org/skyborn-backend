@@ -69,9 +69,33 @@ def test_thermo_ci_and_layouts():
     sp, sn, st = srh_profile(h, u, v, 1000.0, bottom=0.0, storm_u=7.0, storm_v=7.0)
     assert sp > 0.0 and np.isclose(st, sp + sn)
 
-    plevs, sst3, psl3, t3, r3, *_ = sample_gpi_inputs()
+    plevs, sst3, psl3, t3, r3, sst4, psl4, t4, r4 = sample_gpi_inputs()
     mp, mw, err = calculate_pi_gridded_data(sst3, psl3, plevs, t3, r3)
     assert err in (0, 1) and mp.shape == sst3.shape and mw.shape == sst3.shape
+
+    # Zero-copy C-order vs F-order parity across 3D and 4D (clean + with missing + diagnostics)
+    mp_c, mw_c, err_c = calculate_pi_gridded_data(
+        np.ascontiguousarray(sst3),
+        np.ascontiguousarray(psl3),
+        plevs,
+        np.ascontiguousarray(t3),
+        np.ascontiguousarray(r3),
+    )
+    assert err_c == err and mp_c.flags.c_contiguous
+    assert np.allclose(mp, mp_c, rtol=1e-6, atol=1e-5, equal_nan=True)
+    assert np.allclose(mw, mw_c, rtol=1e-6, atol=1e-5, equal_nan=True)
+
+    d4_f = calculate_pi_4d_diagnostics_with_missing(sst4, psl4, plevs, t4, r4)
+    d4_c = calculate_pi_4d_diagnostics_with_missing(
+        np.ascontiguousarray(sst4),
+        np.ascontiguousarray(psl4),
+        plevs,
+        np.ascontiguousarray(t4),
+        np.ascontiguousarray(r4),
+    )
+    assert d4_f[2] == d4_c[2] and d4_c[0].flags.c_contiguous
+    for a, b in zip((d4_f[0], d4_f[1], d4_f[3], d4_f[4]), (d4_c[0], d4_c[1], d4_c[3], d4_c[4])):
+        assert np.allclose(a, b, rtol=1e-6, atol=1e-5, equal_nan=True)
 
     # Emanuel (2017) / tcpyPI 1.5 JMIN invariance: levels below PP must not enter CAPE
     p_jmin = np.array([1000.0, 950.0, 925.0, 850.0, 700.0, 500.0, 300.0, 150.0], dtype=np.float32)

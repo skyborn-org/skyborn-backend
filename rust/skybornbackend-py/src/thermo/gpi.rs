@@ -10,13 +10,21 @@ use numpy::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use skyborn_thermo::gpi::{
+    calculate_pi_4d_data_c_uninit as rs_pi_4d_data_c_uninit,
     calculate_pi_4d_data_uninit as rs_pi_4d_data_uninit,
+    calculate_pi_4d_diagnostics_c_uninit as rs_pi_4d_diag_c_uninit,
     calculate_pi_4d_diagnostics_uninit as rs_pi_4d_diag_uninit,
+    calculate_pi_4d_diagnostics_with_missing_c_uninit as rs_pi_4d_diag_missing_c_uninit,
     calculate_pi_4d_diagnostics_with_missing_uninit as rs_pi_4d_diag_missing_uninit,
+    calculate_pi_4d_with_missing_c_uninit as rs_pi_4d_missing_c_uninit,
     calculate_pi_4d_with_missing_uninit as rs_pi_4d_missing_uninit,
+    calculate_pi_gridded_data_c_uninit as rs_pi_3d_data_c_uninit,
     calculate_pi_gridded_data_uninit as rs_pi_3d_data_uninit,
+    calculate_pi_gridded_diagnostics_c_uninit as rs_pi_3d_diag_c_uninit,
     calculate_pi_gridded_diagnostics_uninit as rs_pi_3d_diag_uninit,
+    calculate_pi_gridded_diagnostics_with_missing_c_uninit as rs_pi_3d_diag_missing_c_uninit,
     calculate_pi_gridded_diagnostics_with_missing_uninit as rs_pi_3d_diag_missing_uninit,
+    calculate_pi_gridded_with_missing_c_uninit as rs_pi_3d_missing_c_uninit,
     calculate_pi_gridded_with_missing_uninit as rs_pi_3d_missing_uninit,
     calculate_pi_profile_diagnostics as rs_pi_profile_diag,
     calculate_pi_single_profile as rs_pi_single_profile, cape as rs_cape, GPI_WORK_FACTOR,
@@ -25,7 +33,7 @@ use skyborn_thermo::gpi::{
 use crate::maybe_detach;
 
 // ============================================================================
-// Input Extraction Helpers (zero-copy on F-order f32, F-order packing fallback)
+// Input Extraction Helpers (zero-copy on all-F or all-C f32; F-order packing fallback)
 // ============================================================================
 
 enum F32Seq<'py> {
@@ -71,8 +79,12 @@ fn extract_f32_1d<'py>(
     Ok(F32Seq::Owned(arr.as_array().iter().copied().collect()))
 }
 
-enum F32F2d<'py> {
-    Borrowed {
+enum F32Grid2d<'py> {
+    BorrowedF {
+        arr: PyReadonlyArray2<'py, f32>,
+        shape: (usize, usize),
+    },
+    BorrowedC {
         arr: PyReadonlyArray2<'py, f32>,
         shape: (usize, usize),
     },
@@ -82,20 +94,23 @@ enum F32F2d<'py> {
     },
 }
 
-impl<'py> F32F2d<'py> {
+impl<'py> F32Grid2d<'py> {
     fn shape(&self) -> (usize, usize) {
         match self {
-            Self::Borrowed { shape, .. } | Self::Owned { shape, .. } => *shape,
+            Self::BorrowedF { shape, .. }
+            | Self::BorrowedC { shape, .. }
+            | Self::Owned { shape, .. } => *shape,
         }
     }
 
     fn as_slice(&self) -> &[f32] {
         match self {
-            Self::Borrowed { arr, .. } => arr
+            Self::BorrowedF { arr, .. } => arr
                 .as_array()
                 .reversed_axes()
                 .to_slice()
                 .expect("validated F-contiguous"),
+            Self::BorrowedC { arr, .. } => arr.as_slice().expect("validated C-contiguous"),
             Self::Owned { buf, .. } => buf.as_slice(),
         }
     }
@@ -116,14 +131,14 @@ fn extract_f32_2d_f<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
-) -> PyResult<F32F2d<'py>> {
+) -> PyResult<F32Grid2d<'py>> {
     if let Ok(arr) = obj.extract::<PyReadonlyArray2<'py, f32>>() {
         let shape = (arr.shape()[0], arr.shape()[1]);
         if arr.is_fortran_contiguous() && arr.as_array().reversed_axes().to_slice().is_some() {
-            return Ok(F32F2d::Borrowed { arr, shape });
+            return Ok(F32Grid2d::BorrowedF { arr, shape });
         }
         let view = arr.as_array();
-        return Ok(F32F2d::Owned {
+        return Ok(F32Grid2d::Owned {
             buf: pack_2d_f_order(&view, |v| v),
             shape,
         });
@@ -131,7 +146,7 @@ fn extract_f32_2d_f<'py>(
     if let Ok(arr64) = obj.extract::<PyReadonlyArray2<'py, f64>>() {
         let view = arr64.as_array();
         let shape = (view.shape()[0], view.shape()[1]);
-        return Ok(F32F2d::Owned {
+        return Ok(F32Grid2d::Owned {
             buf: pack_2d_f_order(&view, |v| v as f32),
             shape,
         });
@@ -148,14 +163,18 @@ fn extract_f32_2d_f<'py>(
         .map_err(|_| PyValueError::new_err(format!("{name} must be a 2D array")))?;
     let view = arr.as_array();
     let shape = (view.shape()[0], view.shape()[1]);
-    Ok(F32F2d::Owned {
+    Ok(F32Grid2d::Owned {
         buf: pack_2d_f_order(&view, |v| v),
         shape,
     })
 }
 
-enum F32F3d<'py> {
-    Borrowed {
+enum F32Grid3d<'py> {
+    BorrowedF {
+        arr: PyReadonlyArray3<'py, f32>,
+        shape: (usize, usize, usize),
+    },
+    BorrowedC {
         arr: PyReadonlyArray3<'py, f32>,
         shape: (usize, usize, usize),
     },
@@ -165,20 +184,23 @@ enum F32F3d<'py> {
     },
 }
 
-impl<'py> F32F3d<'py> {
+impl<'py> F32Grid3d<'py> {
     fn shape(&self) -> (usize, usize, usize) {
         match self {
-            Self::Borrowed { shape, .. } | Self::Owned { shape, .. } => *shape,
+            Self::BorrowedF { shape, .. }
+            | Self::BorrowedC { shape, .. }
+            | Self::Owned { shape, .. } => *shape,
         }
     }
 
     fn as_slice(&self) -> &[f32] {
         match self {
-            Self::Borrowed { arr, .. } => arr
+            Self::BorrowedF { arr, .. } => arr
                 .as_array()
                 .reversed_axes()
                 .to_slice()
                 .expect("validated F-contiguous"),
+            Self::BorrowedC { arr, .. } => arr.as_slice().expect("validated C-contiguous"),
             Self::Owned { buf, .. } => buf.as_slice(),
         }
     }
@@ -201,14 +223,14 @@ fn extract_f32_3d_f<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
-) -> PyResult<F32F3d<'py>> {
+) -> PyResult<F32Grid3d<'py>> {
     if let Ok(arr) = obj.extract::<PyReadonlyArray3<'py, f32>>() {
         let shape = (arr.shape()[0], arr.shape()[1], arr.shape()[2]);
         if arr.is_fortran_contiguous() && arr.as_array().reversed_axes().to_slice().is_some() {
-            return Ok(F32F3d::Borrowed { arr, shape });
+            return Ok(F32Grid3d::BorrowedF { arr, shape });
         }
         let view = arr.as_array();
-        return Ok(F32F3d::Owned {
+        return Ok(F32Grid3d::Owned {
             buf: pack_3d_f_order(&view, |v| v),
             shape,
         });
@@ -216,7 +238,7 @@ fn extract_f32_3d_f<'py>(
     if let Ok(arr64) = obj.extract::<PyReadonlyArray3<'py, f64>>() {
         let view = arr64.as_array();
         let shape = (view.shape()[0], view.shape()[1], view.shape()[2]);
-        return Ok(F32F3d::Owned {
+        return Ok(F32Grid3d::Owned {
             buf: pack_3d_f_order(&view, |v| v as f32),
             shape,
         });
@@ -233,14 +255,18 @@ fn extract_f32_3d_f<'py>(
         .map_err(|_| PyValueError::new_err(format!("{name} must be a 3D array")))?;
     let view = arr.as_array();
     let shape = (view.shape()[0], view.shape()[1], view.shape()[2]);
-    Ok(F32F3d::Owned {
+    Ok(F32Grid3d::Owned {
         buf: pack_3d_f_order(&view, |v| v),
         shape,
     })
 }
 
-enum F32F4d<'py> {
-    Borrowed {
+enum F32Grid4d<'py> {
+    BorrowedF {
+        arr: PyReadonlyArray4<'py, f32>,
+        shape: (usize, usize, usize, usize),
+    },
+    BorrowedC {
         arr: PyReadonlyArray4<'py, f32>,
         shape: (usize, usize, usize, usize),
     },
@@ -250,20 +276,23 @@ enum F32F4d<'py> {
     },
 }
 
-impl<'py> F32F4d<'py> {
+impl<'py> F32Grid4d<'py> {
     fn shape(&self) -> (usize, usize, usize, usize) {
         match self {
-            Self::Borrowed { shape, .. } | Self::Owned { shape, .. } => *shape,
+            Self::BorrowedF { shape, .. }
+            | Self::BorrowedC { shape, .. }
+            | Self::Owned { shape, .. } => *shape,
         }
     }
 
     fn as_slice(&self) -> &[f32] {
         match self {
-            Self::Borrowed { arr, .. } => arr
+            Self::BorrowedF { arr, .. } => arr
                 .as_array()
                 .reversed_axes()
                 .to_slice()
                 .expect("validated F-contiguous"),
+            Self::BorrowedC { arr, .. } => arr.as_slice().expect("validated C-contiguous"),
             Self::Owned { buf, .. } => buf.as_slice(),
         }
     }
@@ -293,7 +322,7 @@ fn extract_f32_4d_f<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
-) -> PyResult<F32F4d<'py>> {
+) -> PyResult<F32Grid4d<'py>> {
     if let Ok(arr) = obj.extract::<PyReadonlyArray4<'py, f32>>() {
         let shape = (
             arr.shape()[0],
@@ -302,10 +331,10 @@ fn extract_f32_4d_f<'py>(
             arr.shape()[3],
         );
         if arr.is_fortran_contiguous() && arr.as_array().reversed_axes().to_slice().is_some() {
-            return Ok(F32F4d::Borrowed { arr, shape });
+            return Ok(F32Grid4d::BorrowedF { arr, shape });
         }
         let view = arr.as_array();
-        return Ok(F32F4d::Owned {
+        return Ok(F32Grid4d::Owned {
             buf: pack_4d_f_order(&view, |v| v),
             shape,
         });
@@ -318,7 +347,7 @@ fn extract_f32_4d_f<'py>(
             view.shape()[2],
             view.shape()[3],
         );
-        return Ok(F32F4d::Owned {
+        return Ok(F32Grid4d::Owned {
             buf: pack_4d_f_order(&view, |v| v as f32),
             shape,
         });
@@ -340,7 +369,7 @@ fn extract_f32_4d_f<'py>(
         view.shape()[2],
         view.shape()[3],
     );
-    Ok(F32F4d::Owned {
+    Ok(F32Grid4d::Owned {
         buf: pack_4d_f_order(&view, |v| v),
         shape,
     })
@@ -386,6 +415,7 @@ fn alloc_f32_pair_2d<'py, F>(
     py: Python<'py>,
     nlat: usize,
     nlon: usize,
+    is_fortran: bool,
     f: F,
 ) -> PyResult<PyGrid2Pair>
 where
@@ -396,8 +426,8 @@ where
         .ok_or_else(|| PyValueError::new_err("output array size overflow"))?;
     // SAFETY: `f` initializes every element of both arrays before returning `Ok`.
     unsafe {
-        let p_arr = PyArray2::<f32>::new(py, [nlat, nlon], true);
-        let w_arr = PyArray2::<f32>::new(py, [nlat, nlon], true);
+        let p_arr = PyArray2::<f32>::new(py, [nlat, nlon], is_fortran);
+        let w_arr = PyArray2::<f32>::new(py, [nlat, nlon], is_fortran);
         let err = if len > 0 {
             f(raw_uninit!(p_arr, len), raw_uninit!(w_arr, len))
         } else {
@@ -412,6 +442,7 @@ fn alloc_f32_diag_2d<'py, F>(
     py: Python<'py>,
     nlat: usize,
     nlon: usize,
+    is_fortran: bool,
     f: F,
 ) -> PyResult<PyGrid2Diag>
 where
@@ -430,13 +461,13 @@ where
         .ok_or_else(|| PyValueError::new_err("output array size overflow"))?;
     // SAFETY: `f` initializes every element of all seven arrays before returning `Ok`.
     unsafe {
-        let p_arr = PyArray2::<f32>::new(py, [nlat, nlon], true);
-        let w_arr = PyArray2::<f32>::new(py, [nlat, nlon], true);
-        let t0_arr = PyArray2::<f32>::new(py, [nlat, nlon], true);
-        let otl_arr = PyArray2::<f32>::new(py, [nlat, nlon], true);
-        let lnpi_arr = PyArray2::<f32>::new(py, [nlat, nlon], true);
-        let lneff_arr = PyArray2::<f32>::new(py, [nlat, nlon], true);
-        let lndiseq_arr = PyArray2::<f32>::new(py, [nlat, nlon], true);
+        let p_arr = PyArray2::<f32>::new(py, [nlat, nlon], is_fortran);
+        let w_arr = PyArray2::<f32>::new(py, [nlat, nlon], is_fortran);
+        let t0_arr = PyArray2::<f32>::new(py, [nlat, nlon], is_fortran);
+        let otl_arr = PyArray2::<f32>::new(py, [nlat, nlon], is_fortran);
+        let lnpi_arr = PyArray2::<f32>::new(py, [nlat, nlon], is_fortran);
+        let lneff_arr = PyArray2::<f32>::new(py, [nlat, nlon], is_fortran);
+        let lndiseq_arr = PyArray2::<f32>::new(py, [nlat, nlon], is_fortran);
         let (err, lnckcd) = if len > 0 {
             f(
                 raw_uninit!(p_arr, len),
@@ -470,6 +501,7 @@ fn alloc_f32_pair_3d<'py, F>(
     num_times: usize,
     nlat: usize,
     nlon: usize,
+    is_fortran: bool,
     f: F,
 ) -> PyResult<PyGrid3Pair>
 where
@@ -481,8 +513,8 @@ where
         .ok_or_else(|| PyValueError::new_err("output array size overflow"))?;
     // SAFETY: `f` initializes every element of both arrays before returning `Ok`.
     unsafe {
-        let p_arr = PyArray3::<f32>::new(py, [num_times, nlat, nlon], true);
-        let w_arr = PyArray3::<f32>::new(py, [num_times, nlat, nlon], true);
+        let p_arr = PyArray3::<f32>::new(py, [num_times, nlat, nlon], is_fortran);
+        let w_arr = PyArray3::<f32>::new(py, [num_times, nlat, nlon], is_fortran);
         let err = if len > 0 {
             f(raw_uninit!(p_arr, len), raw_uninit!(w_arr, len))
         } else {
@@ -498,6 +530,7 @@ fn alloc_f32_diag_3d<'py, F>(
     num_times: usize,
     nlat: usize,
     nlon: usize,
+    is_fortran: bool,
     f: F,
 ) -> PyResult<PyGrid3Diag>
 where
@@ -517,13 +550,13 @@ where
         .ok_or_else(|| PyValueError::new_err("output array size overflow"))?;
     // SAFETY: `f` initializes every element of all seven arrays before returning `Ok`.
     unsafe {
-        let p_arr = PyArray3::<f32>::new(py, [num_times, nlat, nlon], true);
-        let w_arr = PyArray3::<f32>::new(py, [num_times, nlat, nlon], true);
-        let t0_arr = PyArray3::<f32>::new(py, [num_times, nlat, nlon], true);
-        let otl_arr = PyArray3::<f32>::new(py, [num_times, nlat, nlon], true);
-        let lnpi_arr = PyArray3::<f32>::new(py, [num_times, nlat, nlon], true);
-        let lneff_arr = PyArray3::<f32>::new(py, [num_times, nlat, nlon], true);
-        let lndiseq_arr = PyArray3::<f32>::new(py, [num_times, nlat, nlon], true);
+        let p_arr = PyArray3::<f32>::new(py, [num_times, nlat, nlon], is_fortran);
+        let w_arr = PyArray3::<f32>::new(py, [num_times, nlat, nlon], is_fortran);
+        let t0_arr = PyArray3::<f32>::new(py, [num_times, nlat, nlon], is_fortran);
+        let otl_arr = PyArray3::<f32>::new(py, [num_times, nlat, nlon], is_fortran);
+        let lnpi_arr = PyArray3::<f32>::new(py, [num_times, nlat, nlon], is_fortran);
+        let lneff_arr = PyArray3::<f32>::new(py, [num_times, nlat, nlon], is_fortran);
+        let lndiseq_arr = PyArray3::<f32>::new(py, [num_times, nlat, nlon], is_fortran);
         let (err, lnckcd) = if len > 0 {
             f(
                 raw_uninit!(p_arr, len),
@@ -553,18 +586,88 @@ where
 }
 
 // ============================================================================
-// Shape Validation Helpers (1:1 parity with C extension error messages)
+// Shape Validation & Layout Dispatch Helpers
 // ============================================================================
 
 struct Prepared3D<'py> {
-    sst: F32F2d<'py>,
-    psl: F32F2d<'py>,
+    sst: F32Grid2d<'py>,
+    psl: F32Grid2d<'py>,
     pressure: F32Seq<'py>,
-    temp: F32F3d<'py>,
-    mixing: F32F3d<'py>,
+    temp: F32Grid3d<'py>,
+    mixing: F32Grid3d<'py>,
     nlat: usize,
     nlon: usize,
     num_levels: usize,
+    is_c_order: bool,
+}
+
+fn try_borrow_3d_same_order<'py>(
+    sst_obj: &Bound<'py, PyAny>,
+    psl_obj: &Bound<'py, PyAny>,
+    temp_obj: &Bound<'py, PyAny>,
+    mixing_obj: &Bound<'py, PyAny>,
+) -> Option<(
+    F32Grid2d<'py>,
+    F32Grid2d<'py>,
+    F32Grid3d<'py>,
+    F32Grid3d<'py>,
+    bool,
+)> {
+    let sst = sst_obj.extract::<PyReadonlyArray2<'py, f32>>().ok()?;
+    let psl = psl_obj.extract::<PyReadonlyArray2<'py, f32>>().ok()?;
+    let temp = temp_obj.extract::<PyReadonlyArray3<'py, f32>>().ok()?;
+    let mixing = mixing_obj.extract::<PyReadonlyArray3<'py, f32>>().ok()?;
+
+    let s2 = (sst.shape()[0], sst.shape()[1]);
+    let p2 = (psl.shape()[0], psl.shape()[1]);
+    let t3 = (temp.shape()[0], temp.shape()[1], temp.shape()[2]);
+    let q3 = (mixing.shape()[0], mixing.shape()[1], mixing.shape()[2]);
+
+    let all_f = sst.is_fortran_contiguous()
+        && psl.is_fortran_contiguous()
+        && temp.is_fortran_contiguous()
+        && mixing.is_fortran_contiguous()
+        && sst.as_array().reversed_axes().to_slice().is_some()
+        && psl.as_array().reversed_axes().to_slice().is_some()
+        && temp.as_array().reversed_axes().to_slice().is_some()
+        && mixing.as_array().reversed_axes().to_slice().is_some();
+
+    if all_f {
+        return Some((
+            F32Grid2d::BorrowedF { arr: sst, shape: s2 },
+            F32Grid2d::BorrowedF { arr: psl, shape: p2 },
+            F32Grid3d::BorrowedF { arr: temp, shape: t3 },
+            F32Grid3d::BorrowedF {
+                arr: mixing,
+                shape: q3,
+            },
+            false,
+        ));
+    }
+
+    let all_c = sst.is_c_contiguous()
+        && psl.is_c_contiguous()
+        && temp.is_c_contiguous()
+        && mixing.is_c_contiguous()
+        && sst.as_slice().is_ok()
+        && psl.as_slice().is_ok()
+        && temp.as_slice().is_ok()
+        && mixing.as_slice().is_ok();
+
+    if all_c {
+        return Some((
+            F32Grid2d::BorrowedC { arr: sst, shape: s2 },
+            F32Grid2d::BorrowedC { arr: psl, shape: p2 },
+            F32Grid3d::BorrowedC { arr: temp, shape: t3 },
+            F32Grid3d::BorrowedC {
+                arr: mixing,
+                shape: q3,
+            },
+            true,
+        ));
+    }
+
+    None
 }
 
 fn prepare_3d<'py>(
@@ -575,11 +678,19 @@ fn prepare_3d<'py>(
     temp_obj: &Bound<'py, PyAny>,
     mixing_obj: &Bound<'py, PyAny>,
 ) -> PyResult<Prepared3D<'py>> {
-    let sst = extract_f32_2d_f(py, sst_obj, "sst_in")?;
-    let psl = extract_f32_2d_f(py, psl_obj, "psl_in")?;
     let pressure = extract_f32_1d(py, pressure_obj, "pressure_levels")?;
-    let temp = extract_f32_3d_f(py, temp_obj, "temp_in")?;
-    let mixing = extract_f32_3d_f(py, mixing_obj, "mixing_ratio_in")?;
+    let (sst, psl, temp, mixing, is_c_order) =
+        if let Some(borrowed) = try_borrow_3d_same_order(sst_obj, psl_obj, temp_obj, mixing_obj) {
+            borrowed
+        } else {
+            (
+                extract_f32_2d_f(py, sst_obj, "sst_in")?,
+                extract_f32_2d_f(py, psl_obj, "psl_in")?,
+                extract_f32_3d_f(py, temp_obj, "temp_in")?,
+                extract_f32_3d_f(py, mixing_obj, "mixing_ratio_in")?,
+                false,
+            )
+        };
 
     let (nlat, nlon) = sst.shape();
     let num_levels = pressure.as_slice().len();
@@ -609,19 +720,100 @@ fn prepare_3d<'py>(
         nlat,
         nlon,
         num_levels,
+        is_c_order,
     })
 }
 
 struct Prepared4D<'py> {
-    sst: F32F3d<'py>,
-    psl: F32F3d<'py>,
+    sst: F32Grid3d<'py>,
+    psl: F32Grid3d<'py>,
     pressure: F32Seq<'py>,
-    temp: F32F4d<'py>,
-    mixing: F32F4d<'py>,
+    temp: F32Grid4d<'py>,
+    mixing: F32Grid4d<'py>,
     num_times: usize,
     nlat: usize,
     nlon: usize,
     num_levels: usize,
+    is_c_order: bool,
+}
+
+fn try_borrow_4d_same_order<'py>(
+    sst_obj: &Bound<'py, PyAny>,
+    psl_obj: &Bound<'py, PyAny>,
+    temp_obj: &Bound<'py, PyAny>,
+    mixing_obj: &Bound<'py, PyAny>,
+) -> Option<(
+    F32Grid3d<'py>,
+    F32Grid3d<'py>,
+    F32Grid4d<'py>,
+    F32Grid4d<'py>,
+    bool,
+)> {
+    let sst = sst_obj.extract::<PyReadonlyArray3<'py, f32>>().ok()?;
+    let psl = psl_obj.extract::<PyReadonlyArray3<'py, f32>>().ok()?;
+    let temp = temp_obj.extract::<PyReadonlyArray4<'py, f32>>().ok()?;
+    let mixing = mixing_obj.extract::<PyReadonlyArray4<'py, f32>>().ok()?;
+
+    let s3 = (sst.shape()[0], sst.shape()[1], sst.shape()[2]);
+    let p3 = (psl.shape()[0], psl.shape()[1], psl.shape()[2]);
+    let t4 = (
+        temp.shape()[0],
+        temp.shape()[1],
+        temp.shape()[2],
+        temp.shape()[3],
+    );
+    let q4 = (
+        mixing.shape()[0],
+        mixing.shape()[1],
+        mixing.shape()[2],
+        mixing.shape()[3],
+    );
+
+    let all_f = sst.is_fortran_contiguous()
+        && psl.is_fortran_contiguous()
+        && temp.is_fortran_contiguous()
+        && mixing.is_fortran_contiguous()
+        && sst.as_array().reversed_axes().to_slice().is_some()
+        && psl.as_array().reversed_axes().to_slice().is_some()
+        && temp.as_array().reversed_axes().to_slice().is_some()
+        && mixing.as_array().reversed_axes().to_slice().is_some();
+
+    if all_f {
+        return Some((
+            F32Grid3d::BorrowedF { arr: sst, shape: s3 },
+            F32Grid3d::BorrowedF { arr: psl, shape: p3 },
+            F32Grid4d::BorrowedF { arr: temp, shape: t4 },
+            F32Grid4d::BorrowedF {
+                arr: mixing,
+                shape: q4,
+            },
+            false,
+        ));
+    }
+
+    let all_c = sst.is_c_contiguous()
+        && psl.is_c_contiguous()
+        && temp.is_c_contiguous()
+        && mixing.is_c_contiguous()
+        && sst.as_slice().is_ok()
+        && psl.as_slice().is_ok()
+        && temp.as_slice().is_ok()
+        && mixing.as_slice().is_ok();
+
+    if all_c {
+        return Some((
+            F32Grid3d::BorrowedC { arr: sst, shape: s3 },
+            F32Grid3d::BorrowedC { arr: psl, shape: p3 },
+            F32Grid4d::BorrowedC { arr: temp, shape: t4 },
+            F32Grid4d::BorrowedC {
+                arr: mixing,
+                shape: q4,
+            },
+            true,
+        ));
+    }
+
+    None
 }
 
 fn prepare_4d<'py>(
@@ -632,11 +824,19 @@ fn prepare_4d<'py>(
     temp_obj: &Bound<'py, PyAny>,
     mixing_obj: &Bound<'py, PyAny>,
 ) -> PyResult<Prepared4D<'py>> {
-    let sst = extract_f32_3d_f(py, sst_obj, "sst_in")?;
-    let psl = extract_f32_3d_f(py, psl_obj, "psl_in")?;
     let pressure = extract_f32_1d(py, pressure_obj, "pressure_levels")?;
-    let temp = extract_f32_4d_f(py, temp_obj, "temp_in")?;
-    let mixing = extract_f32_4d_f(py, mixing_obj, "mixing_ratio_in")?;
+    let (sst, psl, temp, mixing, is_c_order) =
+        if let Some(borrowed) = try_borrow_4d_same_order(sst_obj, psl_obj, temp_obj, mixing_obj) {
+            borrowed
+        } else {
+            (
+                extract_f32_3d_f(py, sst_obj, "sst_in")?,
+                extract_f32_3d_f(py, psl_obj, "psl_in")?,
+                extract_f32_4d_f(py, temp_obj, "temp_in")?,
+                extract_f32_4d_f(py, mixing_obj, "mixing_ratio_in")?,
+                false,
+            )
+        };
 
     let (num_times, nlat, nlon) = sst.shape();
     let num_levels = pressure.as_slice().len();
@@ -667,6 +867,7 @@ fn prepare_4d<'py>(
         nlat,
         nlon,
         num_levels,
+        is_c_order,
     })
 }
 
@@ -698,20 +899,35 @@ fn calculate_pi_gridded_data<'py>(
         .saturating_mul(inp.nlon)
         .saturating_mul(inp.num_levels)
         .saturating_mul(GPI_WORK_FACTOR);
-    alloc_f32_pair_2d(py, inp.nlat, inp.nlon, |p_out, w_out| {
+    alloc_f32_pair_2d(py, inp.nlat, inp.nlon, !inp.is_c_order, |p_out, w_out| {
         maybe_detach(py, work, || {
-            rs_pi_3d_data_uninit(
-                sst_s,
-                psl_s,
-                p_s,
-                t_s,
-                q_s,
-                inp.nlat,
-                inp.nlon,
-                inp.num_levels,
-                p_out,
-                w_out,
-            )
+            if inp.is_c_order {
+                rs_pi_3d_data_c_uninit(
+                    sst_s,
+                    psl_s,
+                    p_s,
+                    t_s,
+                    q_s,
+                    inp.nlat,
+                    inp.nlon,
+                    inp.num_levels,
+                    p_out,
+                    w_out,
+                )
+            } else {
+                rs_pi_3d_data_uninit(
+                    sst_s,
+                    psl_s,
+                    p_s,
+                    t_s,
+                    q_s,
+                    inp.nlat,
+                    inp.nlon,
+                    inp.num_levels,
+                    p_out,
+                    w_out,
+                )
+            }
         })
     })
 }
@@ -740,20 +956,35 @@ fn calculate_pi_gridded_with_missing<'py>(
         .saturating_mul(inp.nlon)
         .saturating_mul(inp.num_levels)
         .saturating_mul(GPI_WORK_FACTOR);
-    alloc_f32_pair_2d(py, inp.nlat, inp.nlon, |p_out, w_out| {
+    alloc_f32_pair_2d(py, inp.nlat, inp.nlon, !inp.is_c_order, |p_out, w_out| {
         maybe_detach(py, work, || {
-            rs_pi_3d_missing_uninit(
-                sst_s,
-                psl_s,
-                p_s,
-                t_s,
-                q_s,
-                inp.nlat,
-                inp.nlon,
-                inp.num_levels,
-                p_out,
-                w_out,
-            )
+            if inp.is_c_order {
+                rs_pi_3d_missing_c_uninit(
+                    sst_s,
+                    psl_s,
+                    p_s,
+                    t_s,
+                    q_s,
+                    inp.nlat,
+                    inp.nlon,
+                    inp.num_levels,
+                    p_out,
+                    w_out,
+                )
+            } else {
+                rs_pi_3d_missing_uninit(
+                    sst_s,
+                    psl_s,
+                    p_s,
+                    t_s,
+                    q_s,
+                    inp.nlat,
+                    inp.nlon,
+                    inp.num_levels,
+                    p_out,
+                    w_out,
+                )
+            }
         })
     })
 }
@@ -789,27 +1020,50 @@ fn calculate_pi_gridded_diagnostics<'py>(
         py,
         inp.nlat,
         inp.nlon,
+        !inp.is_c_order,
         |p_out, w_out, t0_out, otl_out, lnpi_out, lneff_out, lndiseq_out| {
             maybe_detach(py, work, || {
-                rs_pi_3d_diag_uninit(
-                    sst_s,
-                    psl_s,
-                    p_s,
-                    t_s,
-                    q_s,
-                    inp.nlat,
-                    inp.nlon,
-                    inp.num_levels,
-                    outflow_source_flag,
-                    ckcd_in,
-                    p_out,
-                    w_out,
-                    t0_out,
-                    otl_out,
-                    lnpi_out,
-                    lneff_out,
-                    lndiseq_out,
-                )
+                if inp.is_c_order {
+                    rs_pi_3d_diag_c_uninit(
+                        sst_s,
+                        psl_s,
+                        p_s,
+                        t_s,
+                        q_s,
+                        inp.nlat,
+                        inp.nlon,
+                        inp.num_levels,
+                        outflow_source_flag,
+                        ckcd_in,
+                        p_out,
+                        w_out,
+                        t0_out,
+                        otl_out,
+                        lnpi_out,
+                        lneff_out,
+                        lndiseq_out,
+                    )
+                } else {
+                    rs_pi_3d_diag_uninit(
+                        sst_s,
+                        psl_s,
+                        p_s,
+                        t_s,
+                        q_s,
+                        inp.nlat,
+                        inp.nlon,
+                        inp.num_levels,
+                        outflow_source_flag,
+                        ckcd_in,
+                        p_out,
+                        w_out,
+                        t0_out,
+                        otl_out,
+                        lnpi_out,
+                        lneff_out,
+                        lndiseq_out,
+                    )
+                }
             })
         },
     )
@@ -846,27 +1100,50 @@ fn calculate_pi_gridded_diagnostics_with_missing<'py>(
         py,
         inp.nlat,
         inp.nlon,
+        !inp.is_c_order,
         |p_out, w_out, t0_out, otl_out, lnpi_out, lneff_out, lndiseq_out| {
             maybe_detach(py, work, || {
-                rs_pi_3d_diag_missing_uninit(
-                    sst_s,
-                    psl_s,
-                    p_s,
-                    t_s,
-                    q_s,
-                    inp.nlat,
-                    inp.nlon,
-                    inp.num_levels,
-                    outflow_source_flag,
-                    ckcd_in,
-                    p_out,
-                    w_out,
-                    t0_out,
-                    otl_out,
-                    lnpi_out,
-                    lneff_out,
-                    lndiseq_out,
-                )
+                if inp.is_c_order {
+                    rs_pi_3d_diag_missing_c_uninit(
+                        sst_s,
+                        psl_s,
+                        p_s,
+                        t_s,
+                        q_s,
+                        inp.nlat,
+                        inp.nlon,
+                        inp.num_levels,
+                        outflow_source_flag,
+                        ckcd_in,
+                        p_out,
+                        w_out,
+                        t0_out,
+                        otl_out,
+                        lnpi_out,
+                        lneff_out,
+                        lndiseq_out,
+                    )
+                } else {
+                    rs_pi_3d_diag_missing_uninit(
+                        sst_s,
+                        psl_s,
+                        p_s,
+                        t_s,
+                        q_s,
+                        inp.nlat,
+                        inp.nlon,
+                        inp.num_levels,
+                        outflow_source_flag,
+                        ckcd_in,
+                        p_out,
+                        w_out,
+                        t0_out,
+                        otl_out,
+                        lnpi_out,
+                        lneff_out,
+                        lndiseq_out,
+                    )
+                }
             })
         },
     )
@@ -995,23 +1272,46 @@ fn calculate_pi_4d_data<'py>(
         .saturating_mul(inp.nlon)
         .saturating_mul(inp.num_levels)
         .saturating_mul(GPI_WORK_FACTOR);
-    alloc_f32_pair_3d(py, inp.num_times, inp.nlat, inp.nlon, |p_out, w_out| {
-        maybe_detach(py, work, || {
-            rs_pi_4d_data_uninit(
-                sst_s,
-                psl_s,
-                p_s,
-                t_s,
-                q_s,
-                inp.nlat,
-                inp.nlon,
-                inp.num_levels,
-                inp.num_times,
-                p_out,
-                w_out,
-            )
-        })
-    })
+    alloc_f32_pair_3d(
+        py,
+        inp.num_times,
+        inp.nlat,
+        inp.nlon,
+        !inp.is_c_order,
+        |p_out, w_out| {
+            maybe_detach(py, work, || {
+                if inp.is_c_order {
+                    rs_pi_4d_data_c_uninit(
+                        sst_s,
+                        psl_s,
+                        p_s,
+                        t_s,
+                        q_s,
+                        inp.nlat,
+                        inp.nlon,
+                        inp.num_levels,
+                        inp.num_times,
+                        p_out,
+                        w_out,
+                    )
+                } else {
+                    rs_pi_4d_data_uninit(
+                        sst_s,
+                        psl_s,
+                        p_s,
+                        t_s,
+                        q_s,
+                        inp.nlat,
+                        inp.nlon,
+                        inp.num_levels,
+                        inp.num_times,
+                        p_out,
+                        w_out,
+                    )
+                }
+            })
+        },
+    )
 }
 
 /// Compute potential intensity on a 4D time-varying field with missing values.
@@ -1039,23 +1339,46 @@ fn calculate_pi_4d_with_missing<'py>(
         .saturating_mul(inp.nlon)
         .saturating_mul(inp.num_levels)
         .saturating_mul(GPI_WORK_FACTOR);
-    alloc_f32_pair_3d(py, inp.num_times, inp.nlat, inp.nlon, |p_out, w_out| {
-        maybe_detach(py, work, || {
-            rs_pi_4d_missing_uninit(
-                sst_s,
-                psl_s,
-                p_s,
-                t_s,
-                q_s,
-                inp.nlat,
-                inp.nlon,
-                inp.num_levels,
-                inp.num_times,
-                p_out,
-                w_out,
-            )
-        })
-    })
+    alloc_f32_pair_3d(
+        py,
+        inp.num_times,
+        inp.nlat,
+        inp.nlon,
+        !inp.is_c_order,
+        |p_out, w_out| {
+            maybe_detach(py, work, || {
+                if inp.is_c_order {
+                    rs_pi_4d_missing_c_uninit(
+                        sst_s,
+                        psl_s,
+                        p_s,
+                        t_s,
+                        q_s,
+                        inp.nlat,
+                        inp.nlon,
+                        inp.num_levels,
+                        inp.num_times,
+                        p_out,
+                        w_out,
+                    )
+                } else {
+                    rs_pi_4d_missing_uninit(
+                        sst_s,
+                        psl_s,
+                        p_s,
+                        t_s,
+                        q_s,
+                        inp.nlat,
+                        inp.nlon,
+                        inp.num_levels,
+                        inp.num_times,
+                        p_out,
+                        w_out,
+                    )
+                }
+            })
+        },
+    )
 }
 
 /// Compute potential intensity and diagnostics on a 4D time-varying field.
@@ -1091,28 +1414,52 @@ fn calculate_pi_4d_diagnostics<'py>(
         inp.num_times,
         inp.nlat,
         inp.nlon,
+        !inp.is_c_order,
         |p_out, w_out, t0_out, otl_out, lnpi_out, lneff_out, lndiseq_out| {
             maybe_detach(py, work, || {
-                rs_pi_4d_diag_uninit(
-                    sst_s,
-                    psl_s,
-                    p_s,
-                    t_s,
-                    q_s,
-                    inp.nlat,
-                    inp.nlon,
-                    inp.num_levels,
-                    inp.num_times,
-                    outflow_source_flag,
-                    ckcd_in,
-                    p_out,
-                    w_out,
-                    t0_out,
-                    otl_out,
-                    lnpi_out,
-                    lneff_out,
-                    lndiseq_out,
-                )
+                if inp.is_c_order {
+                    rs_pi_4d_diag_c_uninit(
+                        sst_s,
+                        psl_s,
+                        p_s,
+                        t_s,
+                        q_s,
+                        inp.nlat,
+                        inp.nlon,
+                        inp.num_levels,
+                        inp.num_times,
+                        outflow_source_flag,
+                        ckcd_in,
+                        p_out,
+                        w_out,
+                        t0_out,
+                        otl_out,
+                        lnpi_out,
+                        lneff_out,
+                        lndiseq_out,
+                    )
+                } else {
+                    rs_pi_4d_diag_uninit(
+                        sst_s,
+                        psl_s,
+                        p_s,
+                        t_s,
+                        q_s,
+                        inp.nlat,
+                        inp.nlon,
+                        inp.num_levels,
+                        inp.num_times,
+                        outflow_source_flag,
+                        ckcd_in,
+                        p_out,
+                        w_out,
+                        t0_out,
+                        otl_out,
+                        lnpi_out,
+                        lneff_out,
+                        lndiseq_out,
+                    )
+                }
             })
         },
     )
@@ -1151,28 +1498,52 @@ fn calculate_pi_4d_diagnostics_with_missing<'py>(
         inp.num_times,
         inp.nlat,
         inp.nlon,
+        !inp.is_c_order,
         |p_out, w_out, t0_out, otl_out, lnpi_out, lneff_out, lndiseq_out| {
             maybe_detach(py, work, || {
-                rs_pi_4d_diag_missing_uninit(
-                    sst_s,
-                    psl_s,
-                    p_s,
-                    t_s,
-                    q_s,
-                    inp.nlat,
-                    inp.nlon,
-                    inp.num_levels,
-                    inp.num_times,
-                    outflow_source_flag,
-                    ckcd_in,
-                    p_out,
-                    w_out,
-                    t0_out,
-                    otl_out,
-                    lnpi_out,
-                    lneff_out,
-                    lndiseq_out,
-                )
+                if inp.is_c_order {
+                    rs_pi_4d_diag_missing_c_uninit(
+                        sst_s,
+                        psl_s,
+                        p_s,
+                        t_s,
+                        q_s,
+                        inp.nlat,
+                        inp.nlon,
+                        inp.num_levels,
+                        inp.num_times,
+                        outflow_source_flag,
+                        ckcd_in,
+                        p_out,
+                        w_out,
+                        t0_out,
+                        otl_out,
+                        lnpi_out,
+                        lneff_out,
+                        lndiseq_out,
+                    )
+                } else {
+                    rs_pi_4d_diag_missing_uninit(
+                        sst_s,
+                        psl_s,
+                        p_s,
+                        t_s,
+                        q_s,
+                        inp.nlat,
+                        inp.nlon,
+                        inp.num_levels,
+                        inp.num_times,
+                        outflow_source_flag,
+                        ckcd_in,
+                        p_out,
+                        w_out,
+                        t0_out,
+                        otl_out,
+                        lnpi_out,
+                        lneff_out,
+                        lndiseq_out,
+                    )
+                }
             })
         },
     )

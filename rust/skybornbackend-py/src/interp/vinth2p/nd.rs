@@ -1,18 +1,23 @@
 //! Modern zero-transpose ND `vinth2p` PyO3 bindings.
 
+use std::mem::MaybeUninit;
+
 use numpy::ndarray::IxDyn;
 use numpy::{
-    PyArray1, PyArrayMethods, PyReadonlyArrayDyn, PyReadwriteArrayDyn, PyUntypedArrayMethods,
+    PyArray, PyArrayMethods, PyReadonlyArrayDyn, PyReadwriteArrayDyn, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use skyborn_interp::vinth2p::{
     delta_pressure_hybrid_nd as rs_delta_pressure_hybrid_nd,
+    delta_pressure_hybrid_nd_uninit as rs_delta_pressure_hybrid_nd_uninit,
     geopotential_height_hybrid_nd as rs_geopotential_height_hybrid_nd,
-    hybrid_hydrostatic_nd as rs_hybrid_hydrostatic_nd,
+    geopotential_height_hybrid_nd_uninit as rs_geopotential_height_hybrid_nd_uninit,
+    hybrid_hydrostatic_nd_uninit as rs_hybrid_hydrostatic_nd_uninit,
     interp_hybrid_to_pressure_nd as rs_interp_hybrid_to_pressure_nd,
-    interp_hybrid_to_pressure_reduce_nd as rs_interp_hybrid_to_pressure_reduce_nd, FloatSlice,
-    ReductionKind,
+    interp_hybrid_to_pressure_nd_uninit as rs_interp_hybrid_to_pressure_nd_uninit,
+    interp_hybrid_to_pressure_reduce_nd_uninit as rs_interp_hybrid_to_pressure_reduce_nd_uninit,
+    FloatSlice, ReductionKind,
 };
 
 use super::extract_f64_1d;
@@ -279,13 +284,31 @@ where
     ))
 }
 
-fn vec_to_py_nd<'py, T: numpy::Element>(
+/// Allocate a fresh C-order `PyArray<T, IxDyn>` without zero-fill and initialize every element via `f`.
+///
+/// # Safety
+/// `f` must initialize all `shape.iter().product()` elements whenever it returns `Ok(())`.
+unsafe fn alloc_c_nd_uninit<'py, T: numpy::Element, F>(
     py: Python<'py>,
-    vec: Vec<T>,
     shape: &[usize],
-) -> PyResult<Py<PyAny>> {
-    let arr = PyArray1::from_vec(py, vec).reshape(shape.to_vec())?;
-    Ok(arr.into_any().unbind())
+    f: F,
+) -> PyResult<Py<PyAny>>
+where
+    F: FnOnce(&mut [MaybeUninit<T>]) -> Result<(), String>,
+{
+    let len = shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| PyValueError::new_err("array size overflow"))?;
+    let out_arr = PyArray::<T, IxDyn>::new(py, IxDyn(shape), false);
+    if len > 0 {
+        let raw = std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<T>, len);
+        f(raw).map_err(PyValueError::new_err)?;
+    } else {
+        let mut empty: [MaybeUninit<T>; 0] = [];
+        f(&mut empty).map_err(PyValueError::new_err)?;
+    }
+    Ok(out_arr.into_any().unbind())
 }
 
 // ============================================================================
@@ -369,22 +392,24 @@ fn delta_pressure_hybrid_nd<'py>(
     }
 
     match ps_arr.as_float_slice() {
-        FloatSlice::F32(s) => {
-            let mut out_vec = vec![0.0_f32; out_len];
-            maybe_detach(py, out_len, || {
-                rs_delta_pressure_hybrid_nd(s, hyai_s, hybi_s, p0, nouter, ninner, &mut out_vec)
+        FloatSlice::F32(s) => unsafe {
+            alloc_c_nd_uninit::<f32, _>(py, &out_shape, |out_uninit| {
+                maybe_detach(py, out_len, || {
+                    rs_delta_pressure_hybrid_nd_uninit(
+                        s, hyai_s, hybi_s, p0, nouter, ninner, out_uninit,
+                    )
+                })
             })
-            .map_err(PyValueError::new_err)?;
-            vec_to_py_nd(py, out_vec, &out_shape)
-        }
-        FloatSlice::F64(s) => {
-            let mut out_vec = vec![0.0_f64; out_len];
-            maybe_detach(py, out_len, || {
-                rs_delta_pressure_hybrid_nd(s, hyai_s, hybi_s, p0, nouter, ninner, &mut out_vec)
+        },
+        FloatSlice::F64(s) => unsafe {
+            alloc_c_nd_uninit::<f64, _>(py, &out_shape, |out_uninit| {
+                maybe_detach(py, out_len, || {
+                    rs_delta_pressure_hybrid_nd_uninit(
+                        s, hyai_s, hybi_s, p0, nouter, ninner, out_uninit,
+                    )
+                })
             })
-            .map_err(PyValueError::new_err)?;
-            vec_to_py_nd(py, out_vec, &out_shape)
-        }
+        },
     }
 }
 
@@ -517,13 +542,76 @@ fn geopotential_height_hybrid_nd<'py>(
     }
 
     if t_arr.is_f64() || q_arr.is_f64() {
-        let mut out_vec = vec![0.0_f64; total];
-        dispatch_tq!(&mut out_vec).map_err(PyValueError::new_err)?;
-        vec_to_py_nd(py, out_vec, &t_shape)
+        unsafe {
+            alloc_c_nd_uninit::<f64, _>(py, &t_shape, |out_uninit| match (
+                t_arr.as_float_slice(),
+                q_arr.as_float_slice(),
+            ) {
+                (FloatSlice::F64(ts), FloatSlice::F64(qs)) => maybe_detach(py, total, || {
+                    rs_geopotential_height_hybrid_nd_uninit(
+                        ts,
+                        qs,
+                        ps_fs,
+                        phis_fs,
+                        hyai_s,
+                        hybi_s,
+                        p0,
+                        nouter,
+                        nlev,
+                        ninner,
+                        return_geopotential,
+                        gravity,
+                        out_uninit,
+                    )
+                }),
+                _ => {
+                    let t64 = t_arr.into_f64_vec();
+                    let q64 = q_arr.into_f64_vec();
+                    maybe_detach(py, total, || {
+                        rs_geopotential_height_hybrid_nd_uninit(
+                            &t64,
+                            &q64,
+                            ps_fs,
+                            phis_fs,
+                            hyai_s,
+                            hybi_s,
+                            p0,
+                            nouter,
+                            nlev,
+                            ninner,
+                            return_geopotential,
+                            gravity,
+                            out_uninit,
+                        )
+                    })
+                }
+            })
+        }
     } else {
-        let mut out_vec = vec![0.0_f32; total];
-        dispatch_tq!(&mut out_vec).map_err(PyValueError::new_err)?;
-        vec_to_py_nd(py, out_vec, &t_shape)
+        unsafe {
+            alloc_c_nd_uninit::<f32, _>(py, &t_shape, |out_uninit| {
+                match (t_arr.as_float_slice(), q_arr.as_float_slice()) {
+                    (FloatSlice::F32(ts), FloatSlice::F32(qs)) => maybe_detach(py, total, || {
+                        rs_geopotential_height_hybrid_nd_uninit(
+                            ts,
+                            qs,
+                            ps_fs,
+                            phis_fs,
+                            hyai_s,
+                            hybi_s,
+                            p0,
+                            nouter,
+                            nlev,
+                            ninner,
+                            return_geopotential,
+                            gravity,
+                            out_uninit,
+                        )
+                    }),
+                    _ => unreachable!(),
+                }
+            })
+        }
     }
 }
 
@@ -582,84 +670,96 @@ fn hybrid_hydrostatic_nd<'py>(
     let total = nouter * nlev * ninner;
 
     if t_arr.is_f64() || q_arr.is_f64() {
-        let mut dp_vec = vec![0.0_f64; total];
-        let mut z_vec = vec![0.0_f64; total];
-        match (t_arr.as_float_slice(), q_arr.as_float_slice()) {
-            (FloatSlice::F64(ts), FloatSlice::F64(qs)) => maybe_detach(py, total, || {
-                rs_hybrid_hydrostatic_nd(
-                    ts,
-                    qs,
-                    ps_fs,
-                    phis_fs,
-                    hyai_s,
-                    hybi_s,
-                    p0,
-                    nouter,
-                    nlev,
-                    ninner,
-                    return_geopotential,
-                    gravity,
-                    &mut dp_vec,
-                    &mut z_vec,
-                )
-            }),
-            _ => {
-                let t64 = t_arr.into_f64_vec();
-                let q64 = q_arr.into_f64_vec();
-                maybe_detach(py, total, || {
-                    rs_hybrid_hydrostatic_nd(
-                        &t64,
-                        &q64,
-                        ps_fs,
-                        phis_fs,
-                        hyai_s,
-                        hybi_s,
-                        p0,
-                        nouter,
-                        nlev,
-                        ninner,
-                        return_geopotential,
-                        gravity,
-                        &mut dp_vec,
-                        &mut z_vec,
-                    )
-                })
+        // SAFETY: `rs_hybrid_hydrostatic_nd_uninit` initializes every element in both buffers.
+        unsafe {
+            let dp_arr = PyArray::<f64, IxDyn>::new(py, IxDyn(&t_shape), false);
+            let z_arr = PyArray::<f64, IxDyn>::new(py, IxDyn(&t_shape), false);
+            if total > 0 {
+                let dp_raw =
+                    std::slice::from_raw_parts_mut(dp_arr.data() as *mut MaybeUninit<f64>, total);
+                let z_raw =
+                    std::slice::from_raw_parts_mut(z_arr.data() as *mut MaybeUninit<f64>, total);
+                match (t_arr.as_float_slice(), q_arr.as_float_slice()) {
+                    (FloatSlice::F64(ts), FloatSlice::F64(qs)) => maybe_detach(py, total, || {
+                        rs_hybrid_hydrostatic_nd_uninit(
+                            ts,
+                            qs,
+                            ps_fs,
+                            phis_fs,
+                            hyai_s,
+                            hybi_s,
+                            p0,
+                            nouter,
+                            nlev,
+                            ninner,
+                            return_geopotential,
+                            gravity,
+                            dp_raw,
+                            z_raw,
+                        )
+                    }),
+                    _ => {
+                        let t64 = t_arr.into_f64_vec();
+                        let q64 = q_arr.into_f64_vec();
+                        maybe_detach(py, total, || {
+                            rs_hybrid_hydrostatic_nd_uninit(
+                                &t64,
+                                &q64,
+                                ps_fs,
+                                phis_fs,
+                                hyai_s,
+                                hybi_s,
+                                p0,
+                                nouter,
+                                nlev,
+                                ninner,
+                                return_geopotential,
+                                gravity,
+                                dp_raw,
+                                z_raw,
+                            )
+                        })
+                    }
+                }
+                .map_err(PyValueError::new_err)?;
             }
+            Ok((dp_arr.into_any().unbind(), z_arr.into_any().unbind()))
         }
-        .map_err(PyValueError::new_err)?;
-        Ok((
-            vec_to_py_nd(py, dp_vec, &t_shape)?,
-            vec_to_py_nd(py, z_vec, &t_shape)?,
-        ))
     } else {
-        let mut dp_vec = vec![0.0_f32; total];
-        let mut z_vec = vec![0.0_f32; total];
-        match (t_arr.as_float_slice(), q_arr.as_float_slice()) {
-            (FloatSlice::F32(ts), FloatSlice::F32(qs)) => maybe_detach(py, total, || {
-                rs_hybrid_hydrostatic_nd(
-                    ts,
-                    qs,
-                    ps_fs,
-                    phis_fs,
-                    hyai_s,
-                    hybi_s,
-                    p0,
-                    nouter,
-                    nlev,
-                    ninner,
-                    return_geopotential,
-                    gravity,
-                    &mut dp_vec,
-                    &mut z_vec,
-                )
-            }),
-            _ => unreachable!(),
+        // SAFETY: `rs_hybrid_hydrostatic_nd_uninit` initializes every element in both buffers.
+        unsafe {
+            let dp_arr = PyArray::<f32, IxDyn>::new(py, IxDyn(&t_shape), false);
+            let z_arr = PyArray::<f32, IxDyn>::new(py, IxDyn(&t_shape), false);
+            if total > 0 {
+                let dp_raw =
+                    std::slice::from_raw_parts_mut(dp_arr.data() as *mut MaybeUninit<f32>, total);
+                let z_raw =
+                    std::slice::from_raw_parts_mut(z_arr.data() as *mut MaybeUninit<f32>, total);
+                match (t_arr.as_float_slice(), q_arr.as_float_slice()) {
+                    (FloatSlice::F32(ts), FloatSlice::F32(qs)) => maybe_detach(py, total, || {
+                        rs_hybrid_hydrostatic_nd_uninit(
+                            ts,
+                            qs,
+                            ps_fs,
+                            phis_fs,
+                            hyai_s,
+                            hybi_s,
+                            p0,
+                            nouter,
+                            nlev,
+                            ninner,
+                            return_geopotential,
+                            gravity,
+                            dp_raw,
+                            z_raw,
+                        )
+                    }),
+                    _ => unreachable!(),
+                }
+                .map_err(PyValueError::new_err)?;
+            }
+            Ok((dp_arr.into_any().unbind(), z_arr.into_any().unbind()))
         }
-        .map_err(PyValueError::new_err)?;
-        Ok((
-            vec_to_py_nd(py, dp_vec, &t_shape)?,
-            vec_to_py_nd(py, z_vec, &t_shape)?,
-        ))
     }
 }
 
@@ -737,7 +837,6 @@ fn interp_hybrid_to_pressure_nd<'py>(
 
     let mut out_shape = d_shape;
     out_shape[ax] = nlevo;
-    let out_len = nouter * nlevo * ninner;
     let work = nouter * ninner * nlevo.max(nlevi);
 
     if let Some(out_obj) = out {
@@ -784,58 +883,56 @@ fn interp_hybrid_to_pressure_nd<'py>(
     }
 
     match data_arr.as_float_slice() {
-        FloatSlice::F32(ds) => {
-            let mut out_vec = vec![0.0_f32; out_len];
-            maybe_detach(py, work, || {
-                rs_interp_hybrid_to_pressure_nd(
-                    ds,
-                    ps_fs,
-                    hyam_s,
-                    hybm_s,
-                    levels_s,
-                    p0,
-                    intyp,
-                    kxtrp,
-                    spvl,
-                    ecmwf,
-                    tbot_fs,
-                    phis_fs,
-                    varflg,
-                    nouter,
-                    nlevi,
-                    ninner,
-                    &mut out_vec,
-                )
+        FloatSlice::F32(ds) => unsafe {
+            alloc_c_nd_uninit::<f32, _>(py, &out_shape, |out_uninit| {
+                maybe_detach(py, work, || {
+                    rs_interp_hybrid_to_pressure_nd_uninit(
+                        ds,
+                        ps_fs,
+                        hyam_s,
+                        hybm_s,
+                        levels_s,
+                        p0,
+                        intyp,
+                        kxtrp,
+                        spvl,
+                        ecmwf,
+                        tbot_fs,
+                        phis_fs,
+                        varflg,
+                        nouter,
+                        nlevi,
+                        ninner,
+                        out_uninit,
+                    )
+                })
             })
-            .map_err(PyValueError::new_err)?;
-            vec_to_py_nd(py, out_vec, &out_shape)
-        }
-        FloatSlice::F64(ds) => {
-            let mut out_vec = vec![0.0_f64; out_len];
-            maybe_detach(py, work, || {
-                rs_interp_hybrid_to_pressure_nd(
-                    ds,
-                    ps_fs,
-                    hyam_s,
-                    hybm_s,
-                    levels_s,
-                    p0,
-                    intyp,
-                    kxtrp,
-                    spvl,
-                    ecmwf,
-                    tbot_fs,
-                    phis_fs,
-                    varflg,
-                    nouter,
-                    nlevi,
-                    ninner,
-                    &mut out_vec,
-                )
+        },
+        FloatSlice::F64(ds) => unsafe {
+            alloc_c_nd_uninit::<f64, _>(py, &out_shape, |out_uninit| {
+                maybe_detach(py, work, || {
+                    rs_interp_hybrid_to_pressure_nd_uninit(
+                        ds,
+                        ps_fs,
+                        hyam_s,
+                        hybm_s,
+                        levels_s,
+                        p0,
+                        intyp,
+                        kxtrp,
+                        spvl,
+                        ecmwf,
+                        tbot_fs,
+                        phis_fs,
+                        varflg,
+                        nouter,
+                        nlevi,
+                        ninner,
+                        out_uninit,
+                    )
+                })
             })
-            .map_err(PyValueError::new_err)?;
-            vec_to_py_nd(py, out_vec, &out_shape)
-        }
+        },
     }
 }
 
@@ -916,53 +1013,52 @@ fn interp_hybrid_to_pressure_reduce_nd<'py>(
     let cols: usize = lead_shape.iter().product();
     let work = cols * nlevo.max(nlevi);
 
+    let _ = out_len;
     match data_arr.as_float_slice() {
-        FloatSlice::F32(ds) => {
-            let mut out_vec = vec![0.0_f32; out_len];
-            maybe_detach(py, work, || {
-                rs_interp_hybrid_to_pressure_reduce_nd(
-                    ds,
-                    ps_fs,
-                    hyam_s,
-                    hybm_s,
-                    levels_s,
-                    p0,
-                    &d_shape,
-                    ax_lev,
-                    ax_red,
-                    red_kind,
-                    intyp,
-                    kxtrp,
-                    spvl,
-                    &mut out_vec,
-                )
+        FloatSlice::F32(ds) => unsafe {
+            alloc_c_nd_uninit::<f32, _>(py, &out_shape, |out_uninit| {
+                maybe_detach(py, work, || {
+                    rs_interp_hybrid_to_pressure_reduce_nd_uninit(
+                        ds,
+                        ps_fs,
+                        hyam_s,
+                        hybm_s,
+                        levels_s,
+                        p0,
+                        &d_shape,
+                        ax_lev,
+                        ax_red,
+                        red_kind,
+                        intyp,
+                        kxtrp,
+                        spvl,
+                        out_uninit,
+                    )
+                })
             })
-            .map_err(PyValueError::new_err)?;
-            vec_to_py_nd(py, out_vec, &out_shape)
-        }
-        FloatSlice::F64(ds) => {
-            let mut out_vec = vec![0.0_f64; out_len];
-            maybe_detach(py, work, || {
-                rs_interp_hybrid_to_pressure_reduce_nd(
-                    ds,
-                    ps_fs,
-                    hyam_s,
-                    hybm_s,
-                    levels_s,
-                    p0,
-                    &d_shape,
-                    ax_lev,
-                    ax_red,
-                    red_kind,
-                    intyp,
-                    kxtrp,
-                    spvl,
-                    &mut out_vec,
-                )
+        },
+        FloatSlice::F64(ds) => unsafe {
+            alloc_c_nd_uninit::<f64, _>(py, &out_shape, |out_uninit| {
+                maybe_detach(py, work, || {
+                    rs_interp_hybrid_to_pressure_reduce_nd_uninit(
+                        ds,
+                        ps_fs,
+                        hyam_s,
+                        hybm_s,
+                        levels_s,
+                        p0,
+                        &d_shape,
+                        ax_lev,
+                        ax_red,
+                        red_kind,
+                        intyp,
+                        kxtrp,
+                        spvl,
+                        out_uninit,
+                    )
+                })
             })
-            .map_err(PyValueError::new_err)?;
-            vec_to_py_nd(py, out_vec, &out_shape)
-        }
+        },
     }
 }
 

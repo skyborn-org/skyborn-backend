@@ -379,3 +379,107 @@ fn test_finalize_helpers_edge_cases() {
     assert!((smoothed[1] - 2.0).abs() < 1e-14);
     assert!((smoothed[2] - 3.0).abs() < 1e-14);
 }
+
+#[test]
+fn test_fast_eig_matches_qz_across_baroc_and_barot() {
+    // Compare fast tridiagonal-to-Hessenberg-QR path directly against full EISPACK QZ
+    let nlev = 17usize;
+    let pressure: Vec<f64> = (0..nlev)
+        .map(|i| 10000.0 + (90000.0 * i as f64) / ((nlev - 1) as f64))
+        .collect();
+    let temperature: Vec<f64> = pressure
+        .iter()
+        .map(|&p| 215.0 + 75.0 * (p / 100000.0).powf(0.28))
+        .collect();
+    let u: Vec<f64> = (0..nlev)
+        .map(|i| 45.0 - 40.0 * (i as f64) / ((nlev - 1) as f64))
+        .collect();
+    let theta: Vec<f64> = temperature
+        .iter()
+        .zip(pressure.iter())
+        .map(|(&t, &p)| t * (REFERENCE_PRESSURE_PA / p).powf(KAPPA))
+        .collect();
+    let lat_rad = 45.0 * DEG_TO_RAD;
+    let f_cor = 2.0 * OMEGA * lat_rad.sin();
+    let beta = 2.0 * OMEGA * lat_rad.cos() / RADIUS;
+
+    let off = nlev - 1;
+    let mut dz1 = vec![0.0; off];
+    let mut dz2 = vec![0.0; nlev];
+    for i in 0..off {
+        dz1[i] = (pressure[i + 1] + pressure[i]) * 0.5;
+    }
+    dz2[0] = pressure[1] - pressure[0];
+    for i in 1..off {
+        dz2[i] = dz1[i] - dz1[i - 1];
+    }
+    dz2[off] = pressure[off] - pressure[off - 1];
+    let f2 = f_cor * f_cor;
+    let mut nz = vec![0.0; off];
+    for i in 0..off {
+        let rho_i = pressure[i] / (GAS_CONSTANT_DRY * temperature[i]);
+        nz[i] = -((theta[i + 1] - theta[i]) / (rho_i * theta[i]));
+    }
+    let mut ad = vec![0.0; nlev];
+    let mut al = vec![0.0; off];
+    let mut au = vec![0.0; off];
+    let mut bd = vec![0.0; nlev];
+    let mut bl = vec![0.0; off];
+    let mut bu = vec![0.0; off];
+    ad[0] = beta + u[0] * f2 / dz2[0] * (-1.0 / nz[0]) - f2 / dz2[0] * ((u[1] - u[0]) / nz[0]);
+    bd[0] = f2 / dz2[0] * (-1.0 / nz[0]);
+    au[0] = u[0] * f2 / (dz2[0] * nz[0]);
+    bu[0] = f2 / (dz2[0] * nz[0]);
+    for n in 1..off {
+        al[n - 1] = u[n] * f2 / (dz2[n] * nz[n - 1]);
+        au[n] = u[n] * f2 / (dz2[n] * nz[n]);
+        ad[n] = beta
+            + u[n] * f2 / dz2[n] * (-1.0 / nz[n - 1] - 1.0 / nz[n])
+            - f2 / dz2[n] * (((u[n - 1] - u[n]) / nz[n - 1]) - ((u[n] - u[n + 1]) / nz[n]));
+        bl[n - 1] = f2 / (dz2[n] * nz[n - 1]);
+        bu[n] = f2 / (dz2[n] * nz[n]);
+        bd[n] = f2 / dz2[n] * (-1.0 / nz[n - 1] - 1.0 / nz[n]);
+    }
+    al[off - 1] = u[off] * f2 / (dz2[off] * nz[off - 1]);
+    bl[off - 1] = f2 / (dz2[off] * nz[off - 1]);
+    ad[off] = beta
+        + u[off] * f2 / dz2[off] * (-1.0 / nz[off - 1])
+        - f2 / dz2[off] * ((u[off - 1] - u[off]) / nz[off - 1]);
+    bd[off] = f2 / dz2[off] * (-1.0 / nz[off - 1]);
+
+    let mut scratch = eig::FastEigScratch::with_order(nlev);
+    let mut a_qz = vec![0.0; nlev * nlev];
+    let mut b_qz = vec![0.0; nlev * nlev];
+    let mut alfr = vec![0.0; nlev];
+    let mut alfi = vec![0.0; nlev];
+    let mut beta_v = vec![0.0; nlev];
+
+    for k in 0..200 {
+        let kval = (k as f64) * WAVENUMBER_STEP;
+        let g_fast =
+            eig::solve_tridiag_mode_fast(nlev, &u, &ad, &al, &au, &bd, &bl, &bu, kval, &mut scratch)
+                .unwrap();
+
+        let kval2 = kval * kval;
+        let kval3 = kval2 * kval;
+        a_qz.fill(0.0);
+        b_qz.fill(0.0);
+        for i in 0..nlev {
+            a_qz[i * nlev + i] = kval * ad[i] - kval3 * u[i];
+            b_qz[i * nlev + i] = bd[i] - kval2;
+        }
+        for i in 0..off {
+            a_qz[i * nlev + i + 1] = kval * al[i];
+            a_qz[(i + 1) * nlev + i] = kval * au[i];
+            b_qz[i * nlev + i + 1] = bl[i];
+            b_qz[(i + 1) * nlev + i] = bu[i];
+        }
+        let (g_qz, info) =
+            generalized_eig_max_imag(nlev, &mut a_qz, &mut b_qz, &mut alfr, &mut alfi, &mut beta_v)
+                .unwrap();
+        assert_eq!(info, 0);
+        let diff = (g_fast - g_qz).abs();
+        let tol = 1e-14 + 1e-11 * g_qz.abs();
+        assert!(diff <= tol, "k={k}: g_fast={g_fast}, g_qz={g_qz}, diff={diff}, tol={tol}");
+    }
+}

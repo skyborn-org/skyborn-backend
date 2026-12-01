@@ -67,25 +67,25 @@
   <rect x="760" y="182" width="90" height="21" rx="10.5" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
   <text x="805" y="196" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">τ diff 0.0</text>
   <text x="242" y="233" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">TC GPI Gridded (8×32×64, 2,048 prof.)</text>
-  <text x="242" y="247" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">vs tcpyPI (Emanuel JMIN)</text>
-  <rect x="252.00" y="223" width="179.18" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
-  <text x="437.18" y="232.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">2.33 ms</text>
-  <rect x="252.00" y="239" width="249.73" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
-  <text x="507.73" y="248.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">26.18 ms</text>
+  <text x="242" y="247" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">vs tcpyPI</text>
+  <rect x="252.00" y="223" width="162.16" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
+  <text x="420.16" y="232.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">1.30 ms</text>
+  <rect x="252.00" y="239" width="260.16" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
+  <text x="518.16" y="248.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">37.44 ms</text>
   <rect x="688" y="226" width="66" height="21" rx="10.5" fill="#fff7ed" stroke="#D95F02" stroke-width="0.9"/>
-  <text x="721" y="240" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">11.22×</text>
+  <text x="721" y="240" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">28.80×</text>
   <rect x="760" y="226" width="90" height="21" rx="10.5" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
-  <text x="805" y="240" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">vmax Δ 1.6e-4</text>
+  <text x="805" y="240" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">vmax Δ 5.5e-4</text>
   <text x="242" y="277" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">TC GPI Single Profile (8 levels)</text>
-  <text x="242" y="291" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">vs tcpyPI (Emanuel JMIN)</text>
-  <rect x="252.00" y="267" width="14.90" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
-  <text x="272.90" y="276.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">0.0083 ms</text>
-  <rect x="252.00" y="283" width="39.47" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
-  <text x="297.47" y="292.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">0.0194 ms</text>
+  <text x="242" y="291" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">vs tcpyPI</text>
+  <rect x="252.00" y="267" width="5.00" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
+  <text x="263.00" y="276.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">0.0050 ms</text>
+  <rect x="252.00" y="283" width="38.87" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
+  <text x="296.87" y="292.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">0.0190 ms</text>
   <rect x="688" y="270" width="66" height="21" rx="10.5" fill="#fff7ed" stroke="#D95F02" stroke-width="0.9"/>
-  <text x="721" y="284" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">2.32×</text>
+  <text x="721" y="284" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">3.79×</text>
   <rect x="760" y="270" width="90" height="21" rx="10.5" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
-  <text x="805" y="284" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">vmax Δ 7.6e-6</text>
+  <text x="805" y="284" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">vmax Δ 3.4e-5</text>
   <rect x="16" y="358" width="848" height="538" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
   <text x="30" y="381" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#0f172a">b</text>
   <text x="48" y="381" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#0f172a">Pure-Rust vs. Legacy Core (Fortran / C / Cython)</text>
@@ -112,116 +112,116 @@
   <line x1="640.00" y1="392" x2="640.00" y2="858" stroke="#cbd5e1" stroke-width="0.9" stroke-dasharray="3 3"/>
   <text x="640.00" y="872" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">5,000 ms</text>
   <line x1="252.00" y1="858" x2="640.00" y2="858" stroke="#94a3b8" stroke-width="1"/>
-  <text x="242" y="409" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">mk_score_var_sen_batch</text>
-  <text x="242" y="423" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">(60×2000 · stats)</text>
-  <rect x="252.00" y="399" width="105.78" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
-  <text x="363.78" y="408.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">1.91 ms</text>
-  <rect x="252.00" y="415" width="212.72" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
-  <text x="470.72" y="424.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">37.69 ms</text>
+  <text x="242" y="409" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">cape_grid</text>
+  <text x="242" y="423" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">(11×64×128 · thermo)</text>
+  <rect x="252.00" y="399" width="155.94" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
+  <text x="413.94" y="408.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">7.74 ms</text>
+  <rect x="252.00" y="415" width="295.78" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
+  <text x="553.78" y="424.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">382.03 ms</text>
   <rect x="688" y="402" width="66" height="21" rx="10.5" fill="#fff7ed" stroke="#D95F02" stroke-width="0.9"/>
-  <text x="721" y="416" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">19.73×</text>
+  <text x="721" y="416" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">49.39×</text>
   <rect x="760" y="402" width="90" height="21" rx="10.5" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
-  <text x="805" y="416" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 0.0</text>
-  <text x="242" y="451" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">mk_hamed_rao</text>
-  <text x="242" y="465" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">(60×2000 · stats)</text>
-  <rect x="252.00" y="441" width="114.42" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
-  <text x="372.42" y="450.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">2.43 ms</text>
-  <rect x="252.00" y="457" width="217.43" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
-  <text x="475.43" y="466.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">42.98 ms</text>
+  <text x="805" y="416" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 4.3e−10</text>
+  <text x="242" y="451" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">dcape_grid</text>
+  <text x="242" y="465" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">(11×64×128 · thermo)</text>
+  <rect x="252.00" y="441" width="136.97" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
+  <text x="394.97" y="450.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">4.56 ms</text>
+  <rect x="252.00" y="457" width="270.71" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
+  <text x="528.71" y="466.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">189.89 ms</text>
   <rect x="688" y="444" width="66" height="21" rx="10.5" fill="#fff7ed" stroke="#D95F02" stroke-width="0.9"/>
-  <text x="721" y="458" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">17.68×</text>
+  <text x="721" y="458" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">41.66×</text>
   <rect x="760" y="444" width="90" height="21" rx="10.5" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
-  <text x="805" y="458" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 7.3e−12</text>
-  <text x="242" y="493" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">sen_slope_batch</text>
+  <text x="805" y="458" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 3.9e−11</text>
+  <text x="242" y="493" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">mk_hamed_rao</text>
   <text x="242" y="507" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">(60×2000 · stats)</text>
-  <rect x="252.00" y="483" width="97.49" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
-  <text x="355.49" y="492.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">1.52 ms</text>
-  <rect x="252.00" y="499" width="200.35" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
-  <text x="458.35" y="508.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">26.69 ms</text>
+  <rect x="252.00" y="483" width="93.78" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
+  <text x="351.78" y="492.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">1.37 ms</text>
+  <rect x="252.00" y="499" width="214.50" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
+  <text x="472.50" y="508.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">39.60 ms</text>
   <rect x="688" y="486" width="66" height="21" rx="10.5" fill="#fff7ed" stroke="#D95F02" stroke-width="0.9"/>
-  <text x="721" y="500" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">17.61×</text>
+  <text x="721" y="500" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">28.98×</text>
   <rect x="760" y="486" width="90" height="21" rx="10.5" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
-  <text x="805" y="500" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 0.0</text>
-  <text x="242" y="535" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">bilinear_regrid_nd</text>
-  <text x="242" y="549" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">(12×360×181 → 180×91)</text>
-  <rect x="252.00" y="525" width="18.47" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
-  <text x="276.47" y="534.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">0.17 ms</text>
-  <rect x="252.00" y="541" width="102.39" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
-  <text x="360.39" y="550.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">1.74 ms</text>
+  <text x="805" y="500" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 7.3e−12</text>
+  <text x="242" y="535" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">mk_score_var_sen_batch</text>
+  <text x="242" y="549" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">(60×2000 · stats)</text>
+  <rect x="252.00" y="525" width="92.34" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
+  <text x="350.34" y="534.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">1.31 ms</text>
+  <rect x="252.00" y="541" width="212.42" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
+  <text x="470.42" y="550.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">37.37 ms</text>
   <rect x="688" y="528" width="66" height="21" rx="10.5" fill="#fff7ed" stroke="#D95F02" stroke-width="0.9"/>
-  <text x="721" y="542" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">10.38×</text>
+  <text x="721" y="542" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">28.47×</text>
   <rect x="760" y="528" width="90" height="21" rx="10.5" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
-  <text x="805" y="542" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 8.9e−16</text>
-  <text x="242" y="577" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">gridfill_poisson</text>
-  <text x="242" y="591" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">(73×144×12 · gridfill)</text>
-  <rect x="252.00" y="567" width="159.19" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
-  <text x="417.19" y="576.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">8.47 ms</text>
-  <rect x="252.00" y="583" width="240.92" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
-  <text x="498.92" y="592.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">82.74 ms</text>
+  <text x="805" y="542" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 4.0e−11</text>
+  <text x="242" y="577" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">conservative_regrid</text>
+  <text x="242" y="591" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">(12×360×181 → 180×91)</text>
+  <rect x="252.00" y="567" width="121.01" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
+  <text x="379.01" y="576.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">2.92 ms</text>
+  <rect x="252.00" y="583" width="237.10" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
+  <text x="495.10" y="592.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">74.39 ms</text>
   <rect x="688" y="570" width="66" height="21" rx="10.5" fill="#fff7ed" stroke="#D95F02" stroke-width="0.9"/>
-  <text x="721" y="584" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">9.77×</text>
+  <text x="721" y="584" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">25.46×</text>
   <rect x="760" y="570" width="90" height="21" rx="10.5" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
-  <text x="805" y="584" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 0.0</text>
-  <text x="242" y="619" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">dcape_grid</text>
-  <text x="242" y="633" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">(11×64×128 · thermo)</text>
-  <rect x="252.00" y="609" width="218.17" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
-  <text x="476.17" y="618.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">43.88 ms</text>
-  <rect x="252.00" y="625" width="283.15" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
-  <text x="541.15" y="634.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">268.61 ms</text>
+  <text x="805" y="584" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 6.9e−16</text>
+  <text x="242" y="619" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">sen_slope_batch</text>
+  <text x="242" y="633" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">(60×2000 · stats)</text>
+  <rect x="252.00" y="609" width="81.70" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
+  <text x="339.70" y="618.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">0.98 ms</text>
+  <rect x="252.00" y="625" width="196.34" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
+  <text x="454.34" y="634.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">23.87 ms</text>
   <rect x="688" y="612" width="66" height="21" rx="10.5" fill="#fff7ed" stroke="#D95F02" stroke-width="0.9"/>
-  <text x="721" y="626" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">6.12×</text>
+  <text x="721" y="626" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">24.46×</text>
   <rect x="760" y="612" width="90" height="21" rx="10.5" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
-  <text x="805" y="626" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 1.9e−11</text>
-  <text x="242" y="661" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">conservative_regrid</text>
+  <text x="805" y="626" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 0.0</text>
+  <text x="242" y="661" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">bilinear_regrid_nd</text>
   <text x="242" y="675" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">(12×360×181 → 180×91)</text>
-  <rect x="252.00" y="651" width="193.40" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
-  <text x="451.40" y="660.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">21.99 ms</text>
-  <rect x="252.00" y="667" width="248.27" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
-  <text x="506.27" y="676.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">101.57 ms</text>
+  <rect x="252.00" y="651" width="5.00" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
+  <text x="263.00" y="660.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">0.09 ms</text>
+  <rect x="252.00" y="667" width="91.65" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
+  <text x="349.65" y="676.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">1.29 ms</text>
   <rect x="688" y="654" width="66" height="21" rx="10.5" fill="#fff7ed" stroke="#D95F02" stroke-width="0.9"/>
-  <text x="721" y="668" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">4.62×</text>
+  <text x="721" y="668" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">14.61×</text>
   <rect x="760" y="654" width="90" height="21" rx="10.5" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
-  <text x="805" y="668" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 4.4e−16</text>
-  <text x="242" y="703" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">cape_grid</text>
-  <text x="242" y="717" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">(11×64×128 · thermo)</text>
-  <rect x="252.00" y="693" width="245.81" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
-  <text x="503.81" y="702.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">94.83 ms</text>
-  <rect x="252.00" y="709" width="299.55" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
-  <text x="557.55" y="718.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">424.44 ms</text>
+  <text x="805" y="668" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 8.9e−16</text>
+  <text x="242" y="703" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">dbaroc_growth_rate</text>
+  <text x="242" y="717" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">(17×600 · dynamics)</text>
+  <rect x="252.00" y="693" width="277.38" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
+  <text x="535.38" y="702.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">228.73 ms</text>
+  <rect x="252.00" y="709" width="363.63" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
+  <text x="609.63" y="718.5" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.5" font-weight="700" fill="#0f172a">2,534.09 ms</text>
   <rect x="688" y="696" width="66" height="21" rx="10.5" fill="#fff7ed" stroke="#D95F02" stroke-width="0.9"/>
-  <text x="721" y="710" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">4.48×</text>
+  <text x="721" y="710" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">11.08×</text>
   <rect x="760" y="696" width="90" height="21" rx="10.5" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
-  <text x="805" y="710" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 1.8e−10</text>
-  <text x="242" y="745" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">gpi_gridded</text>
-  <text x="242" y="759" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">(8×32×64 · thermo)</text>
-  <rect x="252.00" y="735" width="124.11" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
-  <text x="382.11" y="744.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">3.18 ms</text>
-  <rect x="252.00" y="751" width="172.83" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
-  <text x="430.83" y="760.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">12.39 ms</text>
+  <text x="805" y="710" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 3.6e−19</text>
+  <text x="242" y="745" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">isentropic</text>
+  <text x="242" y="759" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">(90×60×180 → 25 · interp)</text>
+  <rect x="252.00" y="735" width="134.78" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
+  <text x="392.78" y="744.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">4.29 ms</text>
+  <rect x="252.00" y="751" width="218.67" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
+  <text x="476.67" y="760.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">44.49 ms</text>
   <rect x="688" y="738" width="66" height="21" rx="10.5" fill="#fff7ed" stroke="#D95F02" stroke-width="0.9"/>
-  <text x="721" y="752" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">3.89×</text>
+  <text x="721" y="752" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">10.37×</text>
   <rect x="760" y="738" width="90" height="21" rx="10.5" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
-  <text x="805" y="752" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 2.3e−5</text>
-  <text x="242" y="787" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">dbaroc_growth_rate</text>
-  <text x="242" y="801" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">(17×600 · dynamics)</text>
-  <rect x="252.00" y="777" width="325.03" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
-  <text x="583.03" y="786.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">863.70 ms</text>
-  <rect x="252.00" y="793" width="367.66" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
-  <text x="614.66" y="802.5" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.5" font-weight="700" fill="#0f172a">2,835.54 ms</text>
+  <text x="805" y="752" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 2.7e−12</text>
+  <text x="242" y="787" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">dvinth2p_nodes_pa</text>
+  <text x="242" y="801" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">(26×10512 → 17 · interp)</text>
+  <rect x="252.00" y="777" width="26.95" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
+  <text x="284.95" y="786.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">0.21 ms</text>
+  <rect x="252.00" y="793" width="106.78" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
+  <text x="364.78" y="802.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">1.96 ms</text>
   <rect x="688" y="780" width="66" height="21" rx="10.5" fill="#fff7ed" stroke="#D95F02" stroke-width="0.9"/>
-  <text x="721" y="794" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">3.28×</text>
+  <text x="721" y="794" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">9.26×</text>
   <rect x="760" y="780" width="90" height="21" rx="10.5" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
-  <text x="805" y="794" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 3.4e−19</text>
-  <text x="242" y="829" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">tropopause_grid_3d</text>
-  <text x="242" y="843" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">(73×144×11 · dynamics)</text>
-  <rect x="252.00" y="819" width="35.63" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
-  <text x="293.63" y="828.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">0.27 ms</text>
-  <rect x="252.00" y="835" width="50.96" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
-  <text x="308.96" y="844.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">0.41 ms</text>
+  <text x="805" y="794" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 9.4e−12</text>
+  <text x="242" y="829" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.8" font-weight="700" fill="#0f172a">gridfill_poisson</text>
+  <text x="242" y="843" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#64748b">(73×144×12 · gridfill)</text>
+  <rect x="252.00" y="819" width="87.89" height="12" rx="2.5" fill="url(#rust-grad)" stroke="#1D4E89" stroke-width="0.6"/>
+  <text x="345.89" y="828.5" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">1.16 ms</text>
+  <rect x="252.00" y="835" width="131.79" height="12" rx="2.5" fill="url(#base-grad)" stroke="#64748b" stroke-width="0.6"/>
+  <text x="389.79" y="844.5" font-family="Arial, Helvetica, sans-serif" font-size="9.8" fill="#475569">3.94 ms</text>
   <rect x="688" y="822" width="66" height="21" rx="10.5" fill="#fff7ed" stroke="#D95F02" stroke-width="0.9"/>
-  <text x="721" y="836" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">1.53×</text>
+  <text x="721" y="836" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#D95F02">3.40×</text>
   <rect x="760" y="822" width="90" height="21" rx="10.5" fill="#ecfdf5" stroke="#1B9E77" stroke-width="0.9"/>
-  <text x="805" y="836" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 1.7e−13</text>
+  <text x="805" y="836" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#1B9E77">Δ 0.0</text>
   <rect x="16" y="908" width="848" height="108" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
   <text x="30" y="931" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#0f172a">c</text>
   <text x="48" y="931" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#0f172a">New Pure-Rust Capabilities (Zero-Copy C-Order &amp; Spherical Solvers)</text>
@@ -229,8 +229,8 @@
   <rect x="29" y="941" width="198" height="64" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
   <rect x="29" y="941" width="4" height="64" rx="2" fill="#D95F02"/>
   <text x="41" y="957" font-family="Arial, Helvetica, sans-serif" font-size="9.8" font-weight="700" fill="#334155">GPI 2.5° Global Throughput</text>
-  <text x="41" y="977" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#D95F02">19.69 ms</text>
-  <text x="41" y="991" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#0f172a">533,941 profiles/s</text>
+  <text x="41" y="977" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#D95F02">6.70 ms</text>
+  <text x="41" y="991" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#0f172a">1,570,127 profiles/s</text>
   <text x="41" y="1001" font-family="Arial, Helvetica, sans-serif" font-size="8.8" fill="#64748b">8×73×144 (10,512 profiles)</text>
   <rect x="237" y="941" width="198" height="64" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
   <rect x="237" y="941" width="4" height="64" rx="2" fill="#1D4E89"/>
@@ -247,7 +247,7 @@
   <rect x="653" y="941" width="198" height="64" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
   <rect x="653" y="941" width="4" height="64" rx="2" fill="#2E86AB"/>
   <text x="665" y="957" font-family="Arial, Helvetica, sans-serif" font-size="9.8" font-weight="700" fill="#334155">interp_hybrid_to_pressure_nd</text>
-  <text x="665" y="977" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2E86AB">2.46 ms</text>
-  <text x="665" y="991" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#0f172a">N-D Hybrid-Sigma Kernel</text>
+  <text x="665" y="977" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2E86AB">0.37 ms</text>
+  <text x="665" y="991" font-family="Arial, Helvetica, sans-serif" font-size="9.4" font-weight="700" fill="#0f172a">N-D Hybrid-Sigma (5.95×)</text>
   <text x="665" y="1001" font-family="Arial, Helvetica, sans-serif" font-size="8.8" fill="#64748b">26×73×144 → 17 levels</text>
 </svg>

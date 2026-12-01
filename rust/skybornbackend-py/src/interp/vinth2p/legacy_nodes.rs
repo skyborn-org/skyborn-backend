@@ -16,10 +16,14 @@ use skyborn_interp::vinth2p::{
     pressure_at_hybrid_levels_pa_uninit as rs_pressure_at_hybrid_levels_pa_uninit,
     sigma2hybrid_nodes as rs_sigma2hybrid_nodes,
     sigma2hybrid_nodes_corder as rs_sigma2hybrid_nodes_corder,
+    sigma2hybrid_nodes_uninit as rs_sigma2hybrid_nodes_uninit,
     vinth2p_ecmwf_nodes_corder_pa as rs_vinth2p_ecmwf_nodes_corder_pa,
     vinth2p_ecmwf_nodes_pa as rs_vinth2p_ecmwf_nodes_pa,
+    vinth2p_ecmwf_nodes_pa_uninit as rs_vinth2p_ecmwf_nodes_pa_uninit,
     vinth2p_nodes_corder_pa as rs_vinth2p_nodes_corder_pa,
     vinth2p_nodes_pa as rs_vinth2p_nodes_pa,
+    vinth2p_nodes_pa_c_in_uninit as rs_vinth2p_nodes_pa_c_in_uninit,
+    vinth2p_nodes_pa_uninit as rs_vinth2p_nodes_pa_uninit,
 };
 
 use super::extract_f64_1d;
@@ -184,29 +188,6 @@ where
     Ok(out_arr.unbind())
 }
 
-fn alloc_f_array2_and_fill<'py, F>(
-    py: Python<'py>,
-    rows: usize,
-    cols: usize,
-    f: F,
-) -> PyResult<Py<PyArray2<f64>>>
-where
-    F: FnOnce(&mut [f64]) -> Result<(), String>,
-{
-    let out_arr = PyArray2::<f64>::zeros(py, [rows, cols], true);
-    {
-        let mut rw = out_arr.readwrite();
-        let mut view = rw.as_array_mut();
-        let slice = view
-            .view_mut()
-            .reversed_axes()
-            .into_slice()
-            .expect("fresh F-order PyArray2 is contiguous");
-        f(slice).map_err(PyValueError::new_err)?;
-    }
-    Ok(out_arr.unbind())
-}
-
 fn nonneg_dim(val: isize, name: &str) -> PyResult<usize> {
     usize::try_from(val).map_err(|_| PyValueError::new_err(format!("{name} must be >= 0")))
 }
@@ -230,33 +211,77 @@ fn dvinth2p_nodes_pa<'py>(
     spvl: f64,
     kxtrp: i32,
 ) -> PyResult<Py<PyArray2<f64>>> {
-    let dati_f = extract_f64_2d_f(py, dati, "dati")?;
     let hbcofa_v = extract_f64_1d(py, hbcofa, "hbcofa")?;
     let hbcofb_v = extract_f64_1d(py, hbcofb, "hbcofb")?;
     let plevo_v = extract_f64_1d(py, plevo, "plevo")?;
     let psfc_v = extract_f64_1d(py, psfc, "psfc")?;
 
-    let (nlevi, ncol) = dati_f.shape();
-    let dati_s = dati_f.as_slice();
     let hbcofa_s = hbcofa_v.as_slice();
     let hbcofb_s = hbcofb_v.as_slice();
     let plevo_s = plevo_v.as_slice();
     let psfc_s = psfc_v.as_slice();
     let nlevo = plevo_s.len();
+
+    // Fast zero-copy path for C-contiguous f64 `dati` (avoids transposing `dati` before running).
+    if let Ok(arr) = dati.extract::<PyReadonlyArray2<'py, f64>>() {
+        let (nlevi, ncol) = (arr.shape()[0], arr.shape()[1]);
+        if hbcofa_s.len() != nlevi || hbcofb_s.len() != nlevi || psfc_s.len() != ncol {
+            return Err(PyValueError::new_err(
+                "vinth2p_nodes_pa input shapes are inconsistent",
+            ));
+        }
+        if arr.is_fortran_contiguous() {
+            if let Some(dati_s) = arr.as_array().reversed_axes().to_slice() {
+                // SAFETY: `rs_vinth2p_nodes_pa_uninit` initializes every element in `nlevo * ncol`.
+                return unsafe {
+                    alloc_f_array2_uninit(py, nlevo, ncol, |out| {
+                        maybe_detach(py, ncol * nlevo.max(nlevi), || {
+                            rs_vinth2p_nodes_pa_uninit(
+                                dati_s, out, hbcofa_s, hbcofb_s, p0, plevo_s, intyp, psfc_s, spvl,
+                                kxtrp, nlevi, ncol,
+                            )
+                        })
+                    })
+                };
+            }
+        }
+        if arr.is_c_contiguous() {
+            if let Ok(dati_c) = arr.as_slice() {
+                // SAFETY: `rs_vinth2p_nodes_pa_c_in_uninit` initializes every element in `nlevo * ncol`.
+                return unsafe {
+                    alloc_f_array2_uninit(py, nlevo, ncol, |out| {
+                        maybe_detach(py, ncol * nlevo.max(nlevi), || {
+                            rs_vinth2p_nodes_pa_c_in_uninit(
+                                dati_c, out, hbcofa_s, hbcofb_s, p0, plevo_s, intyp, psfc_s, spvl,
+                                kxtrp, nlevi, ncol,
+                            )
+                        })
+                    })
+                };
+            }
+        }
+    }
+
+    let dati_f = extract_f64_2d_f(py, dati, "dati")?;
+    let (nlevi, ncol) = dati_f.shape();
+    let dati_s = dati_f.as_slice();
     if hbcofa_s.len() != nlevi || hbcofb_s.len() != nlevi || psfc_s.len() != ncol {
         return Err(PyValueError::new_err(
             "vinth2p_nodes_pa input shapes are inconsistent",
         ));
     }
 
-    alloc_f_array2_and_fill(py, nlevo, ncol, |out| {
-        maybe_detach(py, ncol * nlevo.max(nlevi), || {
-            rs_vinth2p_nodes_pa(
-                dati_s, out, hbcofa_s, hbcofb_s, p0, plevo_s, intyp, psfc_s, spvl, kxtrp, nlevi,
-                ncol,
-            )
+    // SAFETY: `rs_vinth2p_nodes_pa_uninit` initializes every element in `nlevo * ncol`.
+    unsafe {
+        alloc_f_array2_uninit(py, nlevo, ncol, |out| {
+            maybe_detach(py, ncol * nlevo.max(nlevi), || {
+                rs_vinth2p_nodes_pa_uninit(
+                    dati_s, out, hbcofa_s, hbcofb_s, p0, plevo_s, intyp, psfc_s, spvl, kxtrp,
+                    nlevi, ncol,
+                )
+            })
         })
-    })
+    }
 }
 
 /// In-place hybrid-to-pressure interpolation (2D Fortran column-major).
@@ -370,14 +395,17 @@ fn dvinth2p_ecmwf_nodes_pa<'py>(
         ));
     }
 
-    alloc_f_array2_and_fill(py, nlevo, ncol, |out| {
-        maybe_detach(py, ncol * nlevo.max(nlevi), || {
-            rs_vinth2p_ecmwf_nodes_pa(
-                dati_s, out, hbcofa_s, hbcofb_s, p0, plevo_s, intyp, psfc_s, spvl, kxtrp, varflg,
-                tbot_s, phis_s, nlevi, ncol,
-            )
+    // SAFETY: `rs_vinth2p_ecmwf_nodes_pa_uninit` initializes every element in `nlevo * ncol`.
+    unsafe {
+        alloc_f_array2_uninit(py, nlevo, ncol, |out| {
+            maybe_detach(py, ncol * nlevo.max(nlevi), || {
+                rs_vinth2p_ecmwf_nodes_pa_uninit(
+                    dati_s, out, hbcofa_s, hbcofb_s, p0, plevo_s, intyp, psfc_s, spvl, kxtrp,
+                    varflg, tbot_s, phis_s, nlevi, ncol,
+                )
+            })
         })
-    })
+    }
 }
 
 /// In-place ECMWF hybrid-to-pressure interpolation (2D Fortran column-major).
@@ -772,13 +800,16 @@ fn dsigma2hybrid_nodes<'py>(
         ));
     }
 
-    alloc_f_array2_and_fill(py, nlevo_u, ncol_u, |out| {
-        maybe_detach(py, ncol_u * nlevo_u.max(nlevi_u), || {
-            rs_sigma2hybrid_nodes(
-                dati_s, out, sigmai_s, sigmao_s, intyp, spvl, nlevi_u, ncol_u, nlevo_u,
-            )
+    // SAFETY: `rs_sigma2hybrid_nodes_uninit` initializes every element in `nlevo_u * ncol_u`.
+    unsafe {
+        alloc_f_array2_uninit(py, nlevo_u, ncol_u, |out| {
+            maybe_detach(py, ncol_u * nlevo_u.max(nlevi_u), || {
+                rs_sigma2hybrid_nodes_uninit(
+                    dati_s, out, sigmai_s, sigmao_s, intyp, spvl, nlevi_u, ncol_u, nlevo_u,
+                )
+            })
         })
-    })
+    }
 }
 
 /// In-place sigma-to-hybrid interpolation (2D Fortran column-major).

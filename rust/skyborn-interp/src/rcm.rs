@@ -3,6 +3,8 @@
 //! Preserves 100% numerical, tie-breaking, and sentinel-handling parity with legacy
 //! `rcm_geodesy.f90`, `rcm2points.f90`, `rcm2rgrid.f90`, and `linmsg_dp.f90`.
 
+use std::mem::MaybeUninit;
+
 use rayon::prelude::*;
 use skyborn_core::PAR_WORK_THRESHOLD;
 
@@ -12,9 +14,57 @@ pub const RCM_PAR_POINTS_THRESHOLD: usize = 256;
 const RADIANS_PER_DEGREE: f64 = 0.01745329238474369;
 const GEODESIC_UNITS: [f64; 5] = [1.0, 57.29577995691645, 6371220.0, 6371.2200, 0.0];
 
+trait F64OutSlot: Send + Sync {
+    fn put(&mut self, val: f64);
+    /// # Safety
+    /// Caller must ensure every element in `buf` has been initialized before calling.
+    unsafe fn as_init_f64_slice_mut(buf: &mut [Self]) -> &mut [f64]
+    where
+        Self: Sized;
+}
+
+impl F64OutSlot for f64 {
+    #[inline(always)]
+    fn put(&mut self, val: f64) {
+        *self = val;
+    }
+
+    #[inline(always)]
+    unsafe fn as_init_f64_slice_mut(buf: &mut [Self]) -> &mut [f64] {
+        buf
+    }
+}
+
+impl F64OutSlot for MaybeUninit<f64> {
+    #[inline(always)]
+    fn put(&mut self, val: f64) {
+        self.write(val);
+    }
+
+    #[inline(always)]
+    unsafe fn as_init_f64_slice_mut(buf: &mut [Self]) -> &mut [f64] {
+        std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut f64, buf.len())
+    }
+}
+
+#[inline(always)]
+fn fill_slice_val<S: F64OutSlot>(dst: &mut [S], val: f64) {
+    for d in dst.iter_mut() {
+        d.put(val);
+    }
+}
+
 /// Wrapper allowing parallel disjoint writes across `(ng, pt) -> ng * n_pts + pt`.
-#[derive(Clone, Copy)]
 struct DisjointMutPtr<T>(*mut T);
+
+impl<T> Clone for DisjointMutPtr<T> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for DisjointMutPtr<T> {}
 
 // SAFETY: Callers partition target point index `pt` disjointly across tasks, and
 // `(ng, pt) -> ng * n_pts + pt` maps distinct `pt` to distinct offsets.
@@ -26,9 +76,43 @@ impl<T> DisjointMutPtr<T> {
     /// # Safety
     /// Caller must ensure `offset` is in bounds and disjoint across concurrent threads.
     #[inline(always)]
-    unsafe fn write_at(self, offset: usize, val: T) {
-        *self.0.add(offset) = val;
+    unsafe fn put_at(self, offset: usize, val: f64)
+    where
+        T: F64OutSlot,
+    {
+        (*self.0.add(offset)).put(val);
     }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn dgcdist_core_precomp_both(
+    rlat1: f64,
+    rlon1: f64,
+    sin1: f64,
+    cos1: f64,
+    rlat2: f64,
+    rlon2: f64,
+    sin2: f64,
+    cos2: f64,
+    iu: usize,
+) -> f64 {
+    if rlat1 == rlat2 && rlon1 == rlon2 {
+        return 0.0;
+    }
+
+    let dlonr = (rlon1 - rlon2)
+        .abs()
+        .min((360.0 - rlon1 + rlon2).abs())
+        .min((360.0 - rlon2 + rlon1).abs())
+        * RADIANS_PER_DEGREE;
+
+    let (sin_dl, cos_dl) = dlonr.sin_cos();
+
+    let y = ((cos2 * sin_dl).powi(2) + (cos1 * sin2 - sin1 * cos2 * cos_dl).powi(2)).sqrt();
+    let x = sin1 * sin2 + cos1 * cos2 * cos_dl;
+    let unit = GEODESIC_UNITS.get(iu.saturating_sub(1)).copied().unwrap_or(0.0);
+    y.atan2(x) * unit
 }
 
 #[inline]
@@ -46,20 +130,8 @@ fn dgcdist_core_precomp(
         return 0.0;
     }
 
-    let rlat2r = rlat2 * RADIANS_PER_DEGREE;
-    let dlonr = (rlon1 - rlon2)
-        .abs()
-        .min((360.0 - rlon1 + rlon2).abs())
-        .min((360.0 - rlon2 + rlon1).abs())
-        * RADIANS_PER_DEGREE;
-
-    let (sin2, cos2) = rlat2r.sin_cos();
-    let (sin_dl, cos_dl) = dlonr.sin_cos();
-
-    let y = ((cos2 * sin_dl).powi(2) + (cos1 * sin2 - sin1 * cos2 * cos_dl).powi(2)).sqrt();
-    let x = sin1 * sin2 + cos1 * cos2 * cos_dl;
-    let unit = GEODESIC_UNITS.get(iu.saturating_sub(1)).copied().unwrap_or(0.0);
-    y.atan2(x) * unit
+    let (sin2, cos2) = (rlat2 * RADIANS_PER_DEGREE).sin_cos();
+    dgcdist_core_precomp_both(rlat1, rlon1, sin1, cos1, rlat2, rlon2, sin2, cos2, iu)
 }
 
 /// Great-circle distance between `(rlat1, rlon1)` and `(rlat2, rlon2)` in degrees,
@@ -217,33 +289,301 @@ fn find_curv_cell_local(
     None
 }
 
-#[inline]
-fn find_curv_cell_full(
-    xi: &[f64],
-    yi: &[f64],
-    nxi: usize,
-    nyi: usize,
-    xo: f64,
-    yo: f64,
-    k: usize,
-) -> Option<(usize, usize)> {
-    if nxi <= k || nyi <= k {
-        return None;
-    }
-    for iy in 0..=(nyi - k - 1) {
-        let row = iy * nxi;
-        let row_k = (iy + k) * nxi;
-        for ix in 0..=(nxi - k - 1) {
-            let x0 = xi[row + ix];
-            let x1 = xi[row + ix + k];
-            let y0 = yi[row + ix];
-            let y1 = yi[row_k + ix];
-            if xo >= x0 && xo <= x1 && yo >= y0 && yo <= y1 {
-                return Some((ix, iy));
+const CURV_BINS: usize = 16;
+
+#[derive(Clone, Copy)]
+struct CurvSpatialBbox {
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    inv_dx: f64,
+    inv_dy: f64,
+}
+
+impl CurvSpatialBbox {
+    fn from_coords(xi: &[f64], yi: &[f64]) -> Self {
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for (&x, &y) in xi.iter().zip(yi.iter()) {
+            if x < min_x {
+                min_x = x;
+            }
+            if x > max_x {
+                max_x = x;
+            }
+            if y < min_y {
+                min_y = y;
+            }
+            if y > max_y {
+                max_y = y;
             }
         }
+        let dx = max_x - min_x;
+        let dy = max_y - min_y;
+        let inv_dx = if dx > 0.0 && dx.is_finite() {
+            (CURV_BINS as f64) / dx
+        } else {
+            0.0
+        };
+        let inv_dy = if dy > 0.0 && dy.is_finite() {
+            (CURV_BINS as f64) / dy
+        } else {
+            0.0
+        };
+        Self {
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+            inv_dx,
+            inv_dy,
+        }
     }
-    None
+
+    #[inline(always)]
+    fn bin_x(&self, x: f64) -> usize {
+        if self.inv_dx == 0.0 {
+            0
+        } else {
+            ((x - self.min_x) * self.inv_dx).clamp(0.0, (CURV_BINS - 1) as f64) as usize
+        }
+    }
+
+    #[inline(always)]
+    fn bin_y(&self, y: f64) -> usize {
+        if self.inv_dy == 0.0 {
+            0
+        } else {
+            ((y - self.min_y) * self.inv_dy).clamp(0.0, (CURV_BINS - 1) as f64) as usize
+        }
+    }
+}
+
+struct CurvPointBins {
+    bbox: CurvSpatialBbox,
+    offsets: [usize; CURV_BINS * CURV_BINS + 1],
+    entries: Vec<u32>,
+}
+
+impl CurvPointBins {
+    fn build(xi: &[f64], yi: &[f64], bbox: CurvSpatialBbox) -> Self {
+        let mut counts = [0usize; CURV_BINS * CURV_BINS];
+        for (&x, &y) in xi.iter().zip(yi.iter()) {
+            if x.is_nan() || y.is_nan() {
+                continue;
+            }
+            let b = bbox.bin_y(y) * CURV_BINS + bbox.bin_x(x);
+            counts[b] += 1;
+        }
+        let mut offsets = [0usize; CURV_BINS * CURV_BINS + 1];
+        for i in 0..CURV_BINS * CURV_BINS {
+            offsets[i + 1] = offsets[i] + counts[i];
+        }
+        let total = offsets[CURV_BINS * CURV_BINS];
+        let mut entries = vec![0u32; total];
+        let mut write_pos = [0usize; CURV_BINS * CURV_BINS];
+        write_pos.copy_from_slice(&offsets[..CURV_BINS * CURV_BINS]);
+        for (idx, (&x, &y)) in xi.iter().zip(yi.iter()).enumerate() {
+            if x.is_nan() || y.is_nan() {
+                continue;
+            }
+            let b = bbox.bin_y(y) * CURV_BINS + bbox.bin_x(x);
+            entries[write_pos[b]] = idx as u32;
+            write_pos[b] += 1;
+        }
+        Self {
+            bbox,
+            offsets,
+            entries,
+        }
+    }
+
+    #[inline]
+    fn find_exact(&self, xi: &[f64], yi: &[f64], xo: f64, yo: f64, eps: f64) -> Option<usize> {
+        if xo.is_nan()
+            || yo.is_nan()
+            || xo + eps < self.bbox.min_x
+            || xo - eps > self.bbox.max_x
+            || yo + eps < self.bbox.min_y
+            || yo - eps > self.bbox.max_y
+        {
+            return None;
+        }
+        if eps == 0.0 {
+            let b = self.bbox.bin_y(yo) * CURV_BINS + self.bbox.bin_x(xo);
+            for &idx_u32 in &self.entries[self.offsets[b]..self.offsets[b + 1]] {
+                let idx = idx_u32 as usize;
+                if xi[idx] == xo && yi[idx] == yo {
+                    return Some(idx);
+                }
+            }
+            return None;
+        }
+        let bx_lo = self.bbox.bin_x(xo - eps);
+        let bx_hi = self.bbox.bin_x(xo + eps);
+        let by_lo = self.bbox.bin_y(yo - eps);
+        let by_hi = self.bbox.bin_y(yo + eps);
+        let x_lo = xo - eps;
+        let x_hi = xo + eps;
+        let y_lo = yo - eps;
+        let y_hi = yo + eps;
+        if bx_lo == bx_hi && by_lo == by_hi {
+            let b = by_lo * CURV_BINS + bx_lo;
+            for &idx_u32 in &self.entries[self.offsets[b]..self.offsets[b + 1]] {
+                let idx = idx_u32 as usize;
+                let xv = xi[idx];
+                let yv = yi[idx];
+                if xv >= x_lo && xv <= x_hi && yv >= y_lo && yv <= y_hi {
+                    return Some(idx);
+                }
+            }
+            return None;
+        }
+        let mut best = usize::MAX;
+        for by in by_lo..=by_hi {
+            for bx in bx_lo..=bx_hi {
+                let b = by * CURV_BINS + bx;
+                for &idx_u32 in &self.entries[self.offsets[b]..self.offsets[b + 1]] {
+                    let idx = idx_u32 as usize;
+                    if idx >= best {
+                        break;
+                    }
+                    let xv = xi[idx];
+                    let yv = yi[idx];
+                    if xv >= x_lo && xv <= x_hi && yv >= y_lo && yv <= y_hi {
+                        best = idx;
+                        break;
+                    }
+                }
+            }
+        }
+        if best == usize::MAX {
+            None
+        } else {
+            Some(best)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct CellBox {
+    ix: u32,
+    iy: u32,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+}
+
+struct CurvCellBins {
+    bbox: CurvSpatialBbox,
+    offsets: [usize; CURV_BINS * CURV_BINS + 1],
+    entries: Vec<CellBox>,
+}
+
+impl CurvCellBins {
+    fn build(xi: &[f64], yi: &[f64], nxi: usize, nyi: usize, k: usize, bbox: CurvSpatialBbox) -> Self {
+        let mut offsets = [0usize; CURV_BINS * CURV_BINS + 1];
+        if nxi <= k || nyi <= k {
+            return Self {
+                bbox,
+                offsets,
+                entries: Vec::new(),
+            };
+        }
+        let mut counts = [0usize; CURV_BINS * CURV_BINS];
+        for iy in 0..=(nyi - k - 1) {
+            let row = iy * nxi;
+            let row_k = (iy + k) * nxi;
+            for ix in 0..=(nxi - k - 1) {
+                let x0 = xi[row + ix];
+                let x1 = xi[row + ix + k];
+                let y0 = yi[row + ix];
+                let y1 = yi[row_k + ix];
+                if !(x0 <= x1 && y0 <= y1) {
+                    continue;
+                }
+                let bx0 = bbox.bin_x(x0);
+                let bx1 = bbox.bin_x(x1);
+                let by0 = bbox.bin_y(y0);
+                let by1 = bbox.bin_y(y1);
+                for by in by0..=by1 {
+                    let base = by * CURV_BINS;
+                    for bx in bx0..=bx1 {
+                        counts[base + bx] += 1;
+                    }
+                }
+            }
+        }
+        for i in 0..CURV_BINS * CURV_BINS {
+            offsets[i + 1] = offsets[i] + counts[i];
+        }
+        let total = offsets[CURV_BINS * CURV_BINS];
+        let mut entries = vec![CellBox::default(); total];
+        let mut write_pos = [0usize; CURV_BINS * CURV_BINS];
+        write_pos.copy_from_slice(&offsets[..CURV_BINS * CURV_BINS]);
+        for iy in 0..=(nyi - k - 1) {
+            let row = iy * nxi;
+            let row_k = (iy + k) * nxi;
+            for ix in 0..=(nxi - k - 1) {
+                let x0 = xi[row + ix];
+                let x1 = xi[row + ix + k];
+                let y0 = yi[row + ix];
+                let y1 = yi[row_k + ix];
+                if !(x0 <= x1 && y0 <= y1) {
+                    continue;
+                }
+                let entry = CellBox {
+                    ix: ix as u32,
+                    iy: iy as u32,
+                    x0,
+                    x1,
+                    y0,
+                    y1,
+                };
+                let bx0 = bbox.bin_x(x0);
+                let bx1 = bbox.bin_x(x1);
+                let by0 = bbox.bin_y(y0);
+                let by1 = bbox.bin_y(y1);
+                for by in by0..=by1 {
+                    let base = by * CURV_BINS;
+                    for bx in bx0..=bx1 {
+                        let b = base + bx;
+                        entries[write_pos[b]] = entry;
+                        write_pos[b] += 1;
+                    }
+                }
+            }
+        }
+        Self {
+            bbox,
+            offsets,
+            entries,
+        }
+    }
+
+    #[inline]
+    fn find_cell(&self, xo: f64, yo: f64) -> Option<(usize, usize)> {
+        if xo.is_nan()
+            || yo.is_nan()
+            || xo < self.bbox.min_x
+            || xo > self.bbox.max_x
+            || yo < self.bbox.min_y
+            || yo > self.bbox.max_y
+        {
+            return None;
+        }
+        let b = self.bbox.bin_y(yo) * CURV_BINS + self.bbox.bin_x(xo);
+        for c in &self.entries[self.offsets[b]..self.offsets[b + 1]] {
+            if xo >= c.x0 && xo <= c.x1 && yo >= c.y0 && yo <= c.y1 {
+                return Some((c.ix as usize, c.iy as usize));
+            }
+        }
+        None
+    }
 }
 
 #[inline]
@@ -273,33 +613,8 @@ fn find_exact_curv_local(
     None
 }
 
-#[inline]
-fn find_exact_curv_full(
-    xi: &[f64],
-    yi: &[f64],
-    nxi: usize,
-    nyi: usize,
-    xo: f64,
-    yo: f64,
-    eps: f64,
-) -> Option<(usize, usize)> {
-    for iy in 0..nyi {
-        let row = iy * nxi;
-        for ix in 0..nxi {
-            let xv = xi[row + ix];
-            let yv = yi[row + ix];
-            if xo >= xv - eps && xo <= xv + eps && yo >= yv - eps && yo <= yv + eps {
-                return Some((ix, iy));
-            }
-        }
-    }
-    None
-}
-
-/// Interpolate one or more fields from a curvilinear source grid `(nxi, nyi, ngrd)`
-/// (Fortran order) directly into an existing `(nxyo, ngrd)` Fortran-order buffer `fo`.
 #[allow(clippy::too_many_arguments)]
-pub fn drcm2points_into(
+fn drcm2points_into_slot<S: F64OutSlot>(
     ngrd: usize,
     nyi: usize,
     nxi: usize,
@@ -313,7 +628,7 @@ pub fn drcm2points_into(
     opt: i32,
     ncrit: i32,
     kval: i32,
-    fo: &mut [f64],
+    fo: &mut [S],
 ) -> Result<i32, String> {
     if xi.len() != nxi * nyi || yi.len() != nxi * nyi {
         return Err("xi and yi lengths must match nxi * nyi".to_string());
@@ -329,7 +644,7 @@ pub fn drcm2points_into(
     }
 
     if nxi <= 1 || nyi <= 1 || nxyo == 0 {
-        fo.fill(xmsg);
+        fill_slice_val(fo, xmsg);
         return Ok(1);
     }
     if ngrd == 0 {
@@ -357,63 +672,53 @@ pub fn drcm2points_into(
         row_max_lat[iy] = mx;
     }
 
-    let mut col_min_lon = vec![0.0_f64; nxi];
-    let mut col_max_lon = vec![0.0_f64; nxi];
-    for ix in 0..nxi {
-        let mut mn = f64::INFINITY;
-        let mut mx = f64::NEG_INFINITY;
-        for iy in 0..nyi {
-            let v = xi[iy * nxi + ix];
-            if v < mn {
-                mn = v;
-            }
-            if v > mx {
-                mx = v;
-            }
-        }
-        col_min_lon[ix] = mn;
-        col_max_lon[ix] = mx;
-    }
-
     let chklat: Vec<f64> = (0..nyi).map(|iy| yi[iy * nxi]).collect();
     let chklon: Vec<f64> = xi[..nxi].to_vec();
     let use_fast_path =
         nxi > k && nyi > k && is_strictly_increasing(&chklon) && is_strictly_increasing(&chklat);
+
+    let bbox = CurvSpatialBbox::from_coords(xi, yi);
+    let point_bins = CurvPointBins::build(xi, yi, bbox);
+    let cell_bins_eager = if use_fast_path {
+        None
+    } else {
+        Some(CurvCellBins::build(xi, yi, nxi, nyi, k, bbox))
+    };
+    let cell_bins_lazy = std::sync::OnceLock::new();
+    let get_cell_bins = || -> &CurvCellBins {
+        if let Some(ref b) = cell_bins_eager {
+            b
+        } else {
+            cell_bins_lazy.get_or_init(|| CurvCellBins::build(xi, yi, nxi, nyi, k, bbox))
+        }
+    };
+
+    let src_sincos: Vec<(f64, f64)> = yi
+        .iter()
+        .map(|&y| (y * RADIANS_PER_DEGREE).sin_cos())
+        .collect();
 
     let rearth = 6371.0_f64;
     let dlat = 5.0_f64;
     let pi = 4.0_f64 * 1.0_f64.atan();
     let dkm = dlat * (2.0 * pi * rearth) / 360.0;
 
-    let solve_point = |nxy: usize, out_ng: &mut [f64]| {
+    let solve_point = |nxy: usize, out_ng: &mut [f64], cands: &mut Vec<(usize, f64)>| {
         out_ng.fill(xmsg);
         let xo_n = xo[nxy];
         let yo_n = yo[nxy];
 
-        // Pass 1: Exact-match pass
-        'exact_outer: for iy in 0..nyi {
-            if yo_n >= row_min_lat[iy] && yo_n <= row_max_lat[iy] {
-                let row = iy * nxi;
-                for ix in 0..nxi {
-                    if xo_n >= col_min_lon[ix]
-                        && xo_n <= col_max_lon[ix]
-                        && xo_n == xi[row + ix]
-                        && yo_n == yi[row + ix]
-                    {
-                        for (ng, dst) in out_ng.iter_mut().enumerate() {
-                            *dst = fi[ng * plane + row + ix];
-                        }
-                        break 'exact_outer;
-                    }
-                }
+        // Pass 1: Exact-match pass via O(1) spatial bins preserving lexicographical first match.
+        if let Some(idx) = point_bins.find_exact(xi, yi, xo_n, yo_n, 0.0) {
+            for (ng, dst) in out_ng.iter_mut().enumerate() {
+                *dst = fi[ng * plane + idx];
+            }
+            if !out_ng.contains(&xmsg) {
+                return;
             }
         }
 
-        if !out_ng.contains(&xmsg) {
-            return;
-        }
-
-        // Pass 2: Local cell pass
+        // Pass 2: Local cell pass with spatial bin fallback.
         let cell = if use_fast_path {
             let ix_guess = earliest_stride_candidate(&chklon, xo_n, k);
             let iy_guess = earliest_stride_candidate(&chklat, yo_n, k);
@@ -422,9 +727,9 @@ pub fn drcm2points_into(
             let iy_lo = (iy_guess as isize - 1).max(0);
             let iy_hi = (iy_guess as isize + 2).min((nyi - k - 1) as isize);
             find_curv_cell_local(xi, yi, nxi, xo_n, yo_n, ix_lo, ix_hi, iy_lo, iy_hi, k)
-                .or_else(|| find_curv_cell_full(xi, yi, nxi, nyi, xo_n, yo_n, k))
+                .or_else(|| get_cell_bins().find_cell(xo_n, yo_n))
         } else {
-            find_curv_cell_full(xi, yi, nxi, nyi, xo_n, yo_n, k)
+            get_cell_bins().find_cell(xo_n, yo_n)
         };
 
         let (sin_yo, cos_yo) = (yo_n * RADIANS_PER_DEGREE).sin_cos();
@@ -445,10 +750,22 @@ pub fn drcm2points_into(
                     wx * wy,
                 )
             } else {
-                let d11 = dgcdist_core_precomp(yo_n, xo_n, sin_yo, cos_yo, yi[idx11], xi[idx11], 2);
-                let d21 = dgcdist_core_precomp(yo_n, xo_n, sin_yo, cos_yo, yi[idx21], xi[idx21], 2);
-                let d12 = dgcdist_core_precomp(yo_n, xo_n, sin_yo, cos_yo, yi[idx12], xi[idx12], 2);
-                let d22 = dgcdist_core_precomp(yo_n, xo_n, sin_yo, cos_yo, yi[idx22], xi[idx22], 2);
+                let (s11, c11) = src_sincos[idx11];
+                let (s21, c21) = src_sincos[idx21];
+                let (s12, c12) = src_sincos[idx12];
+                let (s22, c22) = src_sincos[idx22];
+                let d11 = dgcdist_core_precomp_both(
+                    yo_n, xo_n, sin_yo, cos_yo, yi[idx11], xi[idx11], s11, c11, 2,
+                );
+                let d21 = dgcdist_core_precomp_both(
+                    yo_n, xo_n, sin_yo, cos_yo, yi[idx21], xi[idx21], s21, c21, 2,
+                );
+                let d12 = dgcdist_core_precomp_both(
+                    yo_n, xo_n, sin_yo, cos_yo, yi[idx12], xi[idx12], s12, c12, 2,
+                );
+                let d22 = dgcdist_core_precomp_both(
+                    yo_n, xo_n, sin_yo, cos_yo, yi[idx22], xi[idx22], s22, c22, 2,
+                );
                 (
                     (1.0 / d11).powi(2),
                     (1.0 / d21).powi(2),
@@ -488,20 +805,23 @@ pub fn drcm2points_into(
             return;
         }
 
-        // Pass 3: Fixed-radius inverse-distance fallback
+        // Pass 3: Fixed-radius inverse-distance fallback with reused scratch & precomputed trig.
         let y_lower = yo_n - dlat;
         let y_upper = yo_n + dlat;
-        let mut cands: Vec<(usize, f64)> = Vec::new();
+        cands.clear();
         for iy in 0..nyi {
             if row_max_lat[iy] >= y_lower && row_min_lat[iy] <= y_upper {
                 let row = iy * nxi;
                 for ix in 0..nxi {
-                    let yv = yi[row + ix];
+                    let idx = row + ix;
+                    let yv = yi[idx];
                     if yv >= y_lower && yv <= y_upper {
-                        let dist =
-                            dgcdist_core_precomp(yo_n, xo_n, sin_yo, cos_yo, yv, xi[row + ix], 2);
+                        let (sv, cv) = src_sincos[idx];
+                        let dist = dgcdist_core_precomp_both(
+                            yo_n, xo_n, sin_yo, cos_yo, yv, xi[idx], sv, cv, 2,
+                        );
                         if dist <= dkm && dist > 0.0 {
-                            cands.push((row + ix, 1.0 / (dist * dist)));
+                            cands.push((idx, 1.0 / (dist * dist)));
                         }
                     }
                 }
@@ -516,7 +836,7 @@ pub fn drcm2points_into(
                 let base = ng * plane;
                 let mut sumf = 0.0_f64;
                 let mut sumw = 0.0_f64;
-                for &(idx, wv) in &cands {
+                for &(idx, wv) in cands.iter() {
                     let fv = fi[base + idx];
                     if fv != xmsg {
                         sumf += fv * wv;
@@ -535,12 +855,22 @@ pub fn drcm2points_into(
         || nxyo * ngrd >= PAR_WORK_THRESHOLD;
     if ngrd == 1 {
         if use_par {
-            fo.par_chunks_mut(1)
+            fo.par_chunks_mut(32)
                 .enumerate()
-                .for_each(|(nxy, s)| solve_point(nxy, s));
+                .for_each_init(Vec::new, |cands, (chunk_idx, chunk)| {
+                    let base = chunk_idx * 32;
+                    let mut val = 0.0_f64;
+                    for (off, dst) in chunk.iter_mut().enumerate() {
+                        solve_point(base + off, std::slice::from_mut(&mut val), cands);
+                        dst.put(val);
+                    }
+                });
         } else {
-            for (nxy, s) in fo.chunks_mut(1).enumerate() {
-                solve_point(nxy, s);
+            let mut cands = Vec::new();
+            let mut val = 0.0_f64;
+            for (nxy, dst) in fo.iter_mut().enumerate() {
+                solve_point(nxy, std::slice::from_mut(&mut val), &mut cands);
+                dst.put(val);
             }
         }
         return Ok(0);
@@ -548,22 +878,26 @@ pub fn drcm2points_into(
 
     if ngrd <= 32 {
         let fo_ptr = DisjointMutPtr(fo.as_mut_ptr());
-        let run_pt = |nxy: usize| {
+        let run_pt = |nxy: usize, cands: &mut Vec<(usize, f64)>| {
             let mut local = [0.0_f64; 32];
             let local_ng = &mut local[..ngrd];
-            solve_point(nxy, local_ng);
+            solve_point(nxy, local_ng, cands);
             for (ng, &val) in local_ng.iter().enumerate() {
                 // SAFETY: Each `nxy` writes only to `ng * nxyo + nxy`, disjoint across threads.
                 unsafe {
-                    fo_ptr.write_at(ng * nxyo + nxy, val);
+                    fo_ptr.put_at(ng * nxyo + nxy, val);
                 }
             }
         };
         if use_par {
-            (0..nxyo).into_par_iter().for_each(run_pt);
+            (0..nxyo)
+                .into_par_iter()
+                .with_min_len(32)
+                .for_each_init(Vec::new, |cands, nxy| run_pt(nxy, cands));
         } else {
+            let mut cands = Vec::new();
             for nxy in 0..nxyo {
-                run_pt(nxy);
+                run_pt(nxy, &mut cands);
             }
         }
         return Ok(0);
@@ -572,21 +906,70 @@ pub fn drcm2points_into(
     let mut tmp = vec![xmsg; nxyo * ngrd];
     if use_par {
         tmp.par_chunks_mut(ngrd)
+            .with_min_len(16)
             .enumerate()
-            .for_each(|(nxy, s)| solve_point(nxy, s));
+            .for_each_init(Vec::new, |cands, (nxy, s)| solve_point(nxy, s, cands));
     } else {
+        let mut cands = Vec::new();
         for (nxy, s) in tmp.chunks_mut(ngrd).enumerate() {
-            solve_point(nxy, s);
+            solve_point(nxy, s, &mut cands);
         }
     }
 
     for nxy in 0..nxyo {
         let src = &tmp[nxy * ngrd..(nxy + 1) * ngrd];
         for ng in 0..ngrd {
-            fo[ng * nxyo + nxy] = src[ng];
+            fo[ng * nxyo + nxy].put(src[ng]);
         }
     }
     Ok(0)
+}
+
+/// Interpolate one or more fields from a curvilinear source grid `(nxi, nyi, ngrd)`
+/// (Fortran order) directly into an existing `(nxyo, ngrd)` Fortran-order buffer `fo`.
+#[allow(clippy::too_many_arguments)]
+pub fn drcm2points_into(
+    ngrd: usize,
+    nyi: usize,
+    nxi: usize,
+    yi: &[f64],
+    xi: &[f64],
+    fi: &[f64],
+    nxyo: usize,
+    yo: &[f64],
+    xo: &[f64],
+    xmsg: f64,
+    opt: i32,
+    ncrit: i32,
+    kval: i32,
+    fo: &mut [f64],
+) -> Result<i32, String> {
+    drcm2points_into_slot(
+        ngrd, nyi, nxi, yi, xi, fi, nxyo, yo, xo, xmsg, opt, ncrit, kval, fo,
+    )
+}
+
+/// Uninitialized-output variant of [`drcm2points_into`] writing every element of `fo`.
+#[allow(clippy::too_many_arguments)]
+pub fn drcm2points_into_uninit(
+    ngrd: usize,
+    nyi: usize,
+    nxi: usize,
+    yi: &[f64],
+    xi: &[f64],
+    fi: &[f64],
+    nxyo: usize,
+    yo: &[f64],
+    xo: &[f64],
+    xmsg: f64,
+    opt: i32,
+    ncrit: i32,
+    kval: i32,
+    fo: &mut [MaybeUninit<f64>],
+) -> Result<i32, String> {
+    drcm2points_into_slot(
+        ngrd, nyi, nxi, yi, xi, fi, nxyo, yo, xo, xmsg, opt, ncrit, kval, fo,
+    )
 }
 
 /// Interpolate one or more fields from a curvilinear source grid `(nxi, nyi, ngrd)`
@@ -618,14 +1001,17 @@ pub fn drcm2points(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn interpolate_curv_cell_point(
+fn interpolate_curv_cell_point_precomp(
     fi: &[f64],
     xi: &[f64],
     yi: &[f64],
+    src_sincos: &[(f64, f64)],
     nxi: usize,
     plane: usize,
     xo: f64,
     yo: f64,
+    sin_yo: f64,
+    cos_yo: f64,
     ix: usize,
     iy: usize,
     k: usize,
@@ -638,11 +1024,14 @@ fn interpolate_curv_cell_point(
     let idx12 = (iy + k) * nxi + ix;
     let idx22 = (iy + k) * nxi + (ix + k);
 
-    let (sin_yo, cos_yo) = (yo * RADIANS_PER_DEGREE).sin_cos();
-    let d11 = dgcdist_core_precomp(yo, xo, sin_yo, cos_yo, yi[idx11], xi[idx11], 2);
-    let d21 = dgcdist_core_precomp(yo, xo, sin_yo, cos_yo, yi[idx21], xi[idx21], 2);
-    let d12 = dgcdist_core_precomp(yo, xo, sin_yo, cos_yo, yi[idx12], xi[idx12], 2);
-    let d22 = dgcdist_core_precomp(yo, xo, sin_yo, cos_yo, yi[idx22], xi[idx22], 2);
+    let (s11, c11) = src_sincos[idx11];
+    let (s21, c21) = src_sincos[idx21];
+    let (s12, c12) = src_sincos[idx12];
+    let (s22, c22) = src_sincos[idx22];
+    let d11 = dgcdist_core_precomp_both(yo, xo, sin_yo, cos_yo, yi[idx11], xi[idx11], s11, c11, 2);
+    let d21 = dgcdist_core_precomp_both(yo, xo, sin_yo, cos_yo, yi[idx21], xi[idx21], s21, c21, 2);
+    let d12 = dgcdist_core_precomp_both(yo, xo, sin_yo, cos_yo, yi[idx12], xi[idx12], s12, c12, 2);
+    let d22 = dgcdist_core_precomp_both(yo, xo, sin_yo, cos_yo, yi[idx22], xi[idx22], s22, c22, 2);
 
     let w11 = if d11 == 0.0 { f64::MAX } else { (1.0 / d11).powi(2) };
     let w21 = if d21 == 0.0 { f64::MAX } else { (1.0 / d21).powi(2) };
@@ -692,10 +1081,8 @@ fn interpolate_curv_cell_point(
     }
 }
 
-/// Interpolate a curvilinear source grid `(nxi, nyi, ngrd)` (Fortran order) directly
-/// into an existing `(nxo, nyo, ngrd)` Fortran-order buffer `fo`.
 #[allow(clippy::too_many_arguments)]
-pub fn drcm2rgrid_into(
+fn drcm2rgrid_into_slot<S: F64OutSlot>(
     ngrd: usize,
     nyi: usize,
     nxi: usize,
@@ -709,7 +1096,7 @@ pub fn drcm2rgrid_into(
     xmsg: f64,
     ncrit: i32,
     _opt: i32,
-    fo: &mut [f64],
+    fo: &mut [S],
 ) -> Result<i32, String> {
     if xi.len() != nxi * nyi || yi.len() != nxi * nyi {
         return Err("xi and yi lengths must match nxi * nyi".to_string());
@@ -725,7 +1112,7 @@ pub fn drcm2rgrid_into(
     }
 
     if nxi <= 1 || nyi <= 1 || nxo <= 1 || nyo <= 1 {
-        fo.fill(xmsg);
+        fill_slice_val(fo, xmsg);
         return Ok(1);
     }
     if ngrd == 0 {
@@ -739,10 +1126,47 @@ pub fn drcm2rgrid_into(
 
     let x_ref = &xi[..nxi];
     let y_ref: Vec<f64> = (0..nyi).map(|iy| yi[iy * nxi]).collect();
-    let use_fast_path = is_strictly_increasing(x_ref)
+    let use_fast_path = nxi > k
+        && nyi > k
+        && is_strictly_increasing(x_ref)
         && is_strictly_increasing(&y_ref)
         && is_strictly_increasing(xo)
         && is_strictly_increasing(yo);
+
+    let bbox = CurvSpatialBbox::from_coords(xi, yi);
+    let (point_bins_eager, cell_bins_eager) = if use_fast_path {
+        (None, None)
+    } else {
+        (
+            Some(CurvPointBins::build(xi, yi, bbox)),
+            Some(CurvCellBins::build(xi, yi, nxi, nyi, k, bbox)),
+        )
+    };
+    let point_bins_lazy = std::sync::OnceLock::new();
+    let cell_bins_lazy = std::sync::OnceLock::new();
+    let get_point_bins = || -> &CurvPointBins {
+        if let Some(ref b) = point_bins_eager {
+            b
+        } else {
+            point_bins_lazy.get_or_init(|| CurvPointBins::build(xi, yi, bbox))
+        }
+    };
+    let get_cell_bins = || -> &CurvCellBins {
+        if let Some(ref b) = cell_bins_eager {
+            b
+        } else {
+            cell_bins_lazy.get_or_init(|| CurvCellBins::build(xi, yi, nxi, nyi, k, bbox))
+        }
+    };
+
+    let src_sincos: Vec<(f64, f64)> = yi
+        .iter()
+        .map(|&y| (y * RADIANS_PER_DEGREE).sin_cos())
+        .collect();
+    let yo_sincos: Vec<(f64, f64)> = yo
+        .iter()
+        .map(|&y| (y * RADIANS_PER_DEGREE).sin_cos())
+        .collect();
 
     let (x_exact_lo, x_exact_hi, x_cell_lo, x_cell_hi, y_exact_lo, y_exact_hi, y_cell_lo, y_cell_hi) =
         if use_fast_path {
@@ -832,10 +1256,7 @@ pub fn drcm2rgrid_into(
 
         if cell_hit.is_none() {
             if !exact_found {
-                if let Some((ix_hit, iy_hit)) =
-                    find_exact_curv_full(xi, yi, nxi, nyi, xov, yov, eps)
-                {
-                    let idx = iy_hit * nxi + ix_hit;
+                if let Some(idx) = get_point_bins().find_exact(xi, yi, xov, yov, eps) {
                     for (ng, dst) in out_ng.iter_mut().enumerate() {
                         *dst = fi[ng * plane + idx];
                     }
@@ -844,12 +1265,14 @@ pub fn drcm2rgrid_into(
                     }
                 }
             }
-            cell_hit = find_curv_cell_full(xi, yi, nxi, nyi, xov, yov, k);
+            cell_hit = get_cell_bins().find_cell(xov, yov);
         }
 
         if let Some((ix_hit, iy_hit)) = cell_hit {
-            interpolate_curv_cell_point(
-                fi, xi, yi, nxi, plane, xov, yov, ix_hit, iy_hit, k, xmsg, ncrit_use, out_ng,
+            let (sin_yo, cos_yo) = yo_sincos[ny];
+            interpolate_curv_cell_point_precomp(
+                fi, xi, yi, &src_sincos, nxi, plane, xov, yov, sin_yo, cos_yo, ix_hit, iy_hit, k,
+                xmsg, ncrit_use, out_ng,
             );
         }
     };
@@ -862,14 +1285,18 @@ pub fn drcm2rgrid_into(
     if ngrd == 1 {
         if use_par {
             fo.par_chunks_mut(nxo).enumerate().for_each(|(ny, row)| {
+                let mut val = 0.0_f64;
                 for (nx, cell) in row.iter_mut().enumerate() {
-                    solve_point(nx, ny, std::slice::from_mut(cell));
+                    solve_point(nx, ny, std::slice::from_mut(&mut val));
+                    cell.put(val);
                 }
             });
         } else {
+            let mut val = 0.0_f64;
             for (ny, row) in fo.chunks_mut(nxo).enumerate() {
                 for (nx, cell) in row.iter_mut().enumerate() {
-                    solve_point(nx, ny, std::slice::from_mut(cell));
+                    solve_point(nx, ny, std::slice::from_mut(&mut val));
+                    cell.put(val);
                 }
             }
         }
@@ -884,12 +1311,12 @@ pub fn drcm2rgrid_into(
             for (ng, &val) in local_ng.iter().enumerate() {
                 // SAFETY: Each `pt` writes only to `ng * n_pts + pt`, disjoint across threads.
                 unsafe {
-                    fo_ptr.write_at(ng * n_pts + pt, val);
+                    fo_ptr.put_at(ng * n_pts + pt, val);
                 }
             }
         };
         if use_par {
-            (0..n_pts).into_par_iter().for_each(run_pt);
+            (0..n_pts).into_par_iter().with_min_len(64).for_each(run_pt);
         } else {
             for pt in 0..n_pts {
                 run_pt(pt);
@@ -898,11 +1325,14 @@ pub fn drcm2rgrid_into(
     } else {
         let mut tmp = vec![xmsg; n_pts * ngrd];
         if use_par {
-            tmp.par_chunks_mut(ngrd).enumerate().for_each(|(pt, out_ng)| {
-                let ny = pt / nxo;
-                let nx = pt % nxo;
-                solve_point(nx, ny, out_ng);
-            });
+            tmp.par_chunks_mut(ngrd)
+                .with_min_len(16)
+                .enumerate()
+                .for_each(|(pt, out_ng)| {
+                    let ny = pt / nxo;
+                    let nx = pt % nxo;
+                    solve_point(nx, ny, out_ng);
+                });
         } else {
             for (pt, out_ng) in tmp.chunks_mut(ngrd).enumerate() {
                 let ny = pt / nxo;
@@ -915,23 +1345,75 @@ pub fn drcm2rgrid_into(
                 let pt = ny * nxo + nx;
                 let src = &tmp[pt * ngrd..(pt + 1) * ngrd];
                 for ng in 0..ngrd {
-                    fo[ng * n_pts + pt] = src[ng];
+                    fo[ng * n_pts + pt].put(src[ng]);
                 }
             }
         }
     }
 
+    // SAFETY: All `nxo * nyo * ngrd` elements of `fo` have been initialized in one of the branches above.
+    let fo_init = unsafe { S::as_init_f64_slice_mut(fo) };
+
     // Row cleanup pass (`fill_missing_rows`): each `fo[:, ny, ng]` row of length `nxo` is contiguous.
     if n_pts * ngrd >= PAR_WORK_THRESHOLD {
-        fo.par_chunks_mut(nxo)
+        fo_init
+            .par_chunks_mut(nxo)
+            .with_min_len(16)
             .for_each(|row| dlinmsg_interior_short_gaps(row, xmsg));
     } else {
-        for row in fo.chunks_mut(nxo) {
+        for row in fo_init.chunks_mut(nxo) {
             dlinmsg_interior_short_gaps(row, xmsg);
         }
     }
 
     Ok(0)
+}
+
+/// Interpolate a curvilinear source grid `(nxi, nyi, ngrd)` (Fortran order) directly
+/// into an existing `(nxo, nyo, ngrd)` Fortran-order buffer `fo`.
+#[allow(clippy::too_many_arguments)]
+pub fn drcm2rgrid_into(
+    ngrd: usize,
+    nyi: usize,
+    nxi: usize,
+    yi: &[f64],
+    xi: &[f64],
+    fi: &[f64],
+    nyo: usize,
+    yo: &[f64],
+    nxo: usize,
+    xo: &[f64],
+    xmsg: f64,
+    ncrit: i32,
+    opt: i32,
+    fo: &mut [f64],
+) -> Result<i32, String> {
+    drcm2rgrid_into_slot(
+        ngrd, nyi, nxi, yi, xi, fi, nyo, yo, nxo, xo, xmsg, ncrit, opt, fo,
+    )
+}
+
+/// Uninitialized-output variant of [`drcm2rgrid_into`] writing every element of `fo`.
+#[allow(clippy::too_many_arguments)]
+pub fn drcm2rgrid_into_uninit(
+    ngrd: usize,
+    nyi: usize,
+    nxi: usize,
+    yi: &[f64],
+    xi: &[f64],
+    fi: &[f64],
+    nyo: usize,
+    yo: &[f64],
+    nxo: usize,
+    xo: &[f64],
+    xmsg: f64,
+    ncrit: i32,
+    opt: i32,
+    fo: &mut [MaybeUninit<f64>],
+) -> Result<i32, String> {
+    drcm2rgrid_into_slot(
+        ngrd, nyi, nxi, yi, xi, fi, nyo, yo, nxo, xo, xmsg, ncrit, opt, fo,
+    )
 }
 
 /// Interpolate a curvilinear source grid `(nxi, nyi, ngrd)` (Fortran order) to a
@@ -1098,7 +1580,7 @@ fn interpolate_regular_cell_point(
 /// Interpolate a rectilinear source grid `(nxi, nyi, ngrd)` (Fortran order) directly
 /// into an existing `(nxo, nyo, ngrd)` Fortran-order buffer `fo`.
 #[allow(clippy::too_many_arguments)]
-pub fn drgrid2rcm_into(
+fn drgrid2rcm_into_slot<S: F64OutSlot>(
     ngrd: usize,
     nyi: usize,
     nxi: usize,
@@ -1112,7 +1594,7 @@ pub fn drgrid2rcm_into(
     xmsg: f64,
     ncrit: i32,
     _opt: i32,
-    fo: &mut [f64],
+    fo: &mut [S],
 ) -> Result<i32, String> {
     if xi.len() != nxi || yi.len() != nyi {
         return Err("xi and yi lengths must match nxi and nyi".to_string());
@@ -1128,7 +1610,7 @@ pub fn drgrid2rcm_into(
     }
 
     if nxi <= 1 || nyi <= 1 || nxo <= 1 || nyo <= 1 {
-        fo.fill(xmsg);
+        fill_slice_val(fo, xmsg);
         return Ok(1);
     }
     if ngrd == 0 {
@@ -1198,12 +1680,21 @@ pub fn drgrid2rcm_into(
 
     if ngrd == 1 {
         if use_par {
-            fo.par_chunks_mut(1)
+            fo.par_chunks_mut(64)
                 .enumerate()
-                .for_each(|(pt, slice)| solve_point(pt, slice));
+                .for_each(|(chunk_idx, chunk)| {
+                    let base = chunk_idx * 64;
+                    let mut val = 0.0_f64;
+                    for (off, dst) in chunk.iter_mut().enumerate() {
+                        solve_point(base + off, std::slice::from_mut(&mut val));
+                        dst.put(val);
+                    }
+                });
         } else {
-            for (pt, slice) in fo.chunks_mut(1).enumerate() {
-                solve_point(pt, slice);
+            let mut val = 0.0_f64;
+            for (pt, dst) in fo.iter_mut().enumerate() {
+                solve_point(pt, std::slice::from_mut(&mut val));
+                dst.put(val);
             }
         }
         return Ok(0);
@@ -1218,12 +1709,12 @@ pub fn drgrid2rcm_into(
             for (ng, &val) in local_ng.iter().enumerate() {
                 // SAFETY: Each `pt` writes only to `ng * n_pts + pt`, disjoint across threads.
                 unsafe {
-                    fo_ptr.write_at(ng * n_pts + pt, val);
+                    fo_ptr.put_at(ng * n_pts + pt, val);
                 }
             }
         };
         if use_par {
-            (0..n_pts).into_par_iter().for_each(run_pt);
+            (0..n_pts).into_par_iter().with_min_len(64).for_each(run_pt);
         } else {
             for pt in 0..n_pts {
                 run_pt(pt);
@@ -1235,6 +1726,7 @@ pub fn drgrid2rcm_into(
     let mut tmp = vec![xmsg; n_pts * ngrd];
     if use_par {
         tmp.par_chunks_mut(ngrd)
+            .with_min_len(16)
             .enumerate()
             .for_each(|(pt, out_ng)| solve_point(pt, out_ng));
     } else {
@@ -1246,10 +1738,57 @@ pub fn drgrid2rcm_into(
     for pt in 0..n_pts {
         let src = &tmp[pt * ngrd..(pt + 1) * ngrd];
         for ng in 0..ngrd {
-            fo[ng * n_pts + pt] = src[ng];
+            fo[ng * n_pts + pt].put(src[ng]);
         }
     }
     Ok(0)
+}
+
+/// Interpolate a rectilinear source grid `(nxi, nyi, ngrd)` (Fortran order) directly
+/// into an existing `(nxo, nyo, ngrd)` Fortran-order buffer `fo`.
+#[allow(clippy::too_many_arguments)]
+pub fn drgrid2rcm_into(
+    ngrd: usize,
+    nyi: usize,
+    nxi: usize,
+    yi: &[f64],
+    xi: &[f64],
+    fi: &[f64],
+    nyo: usize,
+    nxo: usize,
+    yo: &[f64],
+    xo: &[f64],
+    xmsg: f64,
+    ncrit: i32,
+    opt: i32,
+    fo: &mut [f64],
+) -> Result<i32, String> {
+    drgrid2rcm_into_slot(
+        ngrd, nyi, nxi, yi, xi, fi, nyo, nxo, yo, xo, xmsg, ncrit, opt, fo,
+    )
+}
+
+/// Uninitialized-output variant of [`drgrid2rcm_into`] writing every element of `fo`.
+#[allow(clippy::too_many_arguments)]
+pub fn drgrid2rcm_into_uninit(
+    ngrd: usize,
+    nyi: usize,
+    nxi: usize,
+    yi: &[f64],
+    xi: &[f64],
+    fi: &[f64],
+    nyo: usize,
+    nxo: usize,
+    yo: &[f64],
+    xo: &[f64],
+    xmsg: f64,
+    ncrit: i32,
+    opt: i32,
+    fo: &mut [MaybeUninit<f64>],
+) -> Result<i32, String> {
+    drgrid2rcm_into_slot(
+        ngrd, nyi, nxi, yi, xi, fi, nyo, nxo, yo, xo, xmsg, ncrit, opt, fo,
+    )
 }
 
 /// Interpolate a rectilinear source grid `(nxi, nyi, ngrd)` (Fortran order) to a
@@ -1353,5 +1892,66 @@ mod tests {
         // Interior curvilinear point (ix=1, iy=1) -> (101, 21)
         let val = fo_c[1 * nxi + 1];
         assert!((val - (2.0 * 101.0 - 3.0 * 21.0)).abs() < 1e-12);
+
+        // Curved non-rectilinear grid (forces CurvPointBins & CurvCellBins path)
+        let mut cxi = vec![0.0_f64; 10 * 10];
+        let mut cyi = vec![0.0_f64; 10 * 10];
+        let mut cfi = vec![0.0_f64; 10 * 10];
+        for iy in 0..10 {
+            for ix in 0..10 {
+                let lon = -100.0 + ix as f64 + 0.3 * (iy as f64 * 0.6).sin();
+                let lat = 20.0 + iy as f64 - 0.5 * (ix as f64 * 0.4).sin();
+                cxi[iy * 10 + ix] = lon;
+                cyi[iy * 10 + ix] = lat;
+                cfi[iy * 10 + ix] = 3.0 * lon + 2.0 * lat;
+            }
+        }
+        let xo_curv = [-98.5, -95.2, -92.1];
+        let yo_curv = [21.5, 24.3, 27.1];
+        let (fo_cr, ier_cr) =
+            drcm2rgrid(1, 10, 10, &cyi, &cxi, &cfi, 3, &yo_curv, 3, &xo_curv, -99.0, 1, 1)
+                .unwrap();
+        assert_eq!(ier_cr, 0);
+        assert!(fo_cr.iter().all(|&v| v != -99.0 && v.is_finite()));
+
+        let (fo_cp, ier_cp) = drcm2points(
+            1, 10, 10, &cyi, &cxi, &cfi, 3, &yo_curv, &xo_curv, -99.0, 2, 1, 1,
+        )
+        .unwrap();
+        assert_eq!(ier_cp, 0);
+        for k in 0..3 {
+            let xov = xo_curv[k];
+            let yov = yo_curv[k];
+            let mut hit = None;
+            'scan: for iy in 0..9 {
+                for ix in 0..9 {
+                    let x0 = cxi[iy * 10 + ix];
+                    let x1 = cxi[iy * 10 + ix + 1];
+                    let y0 = cyi[iy * 10 + ix];
+                    let y1 = cyi[(iy + 1) * 10 + ix];
+                    if xov >= x0 && xov <= x1 && yov >= y0 && yov <= y1 {
+                        hit = Some((ix, iy));
+                        break 'scan;
+                    }
+                }
+            }
+            let (ix, iy) = hit.expect("curved test point inside grid");
+            let i11 = iy * 10 + ix;
+            let i21 = iy * 10 + ix + 1;
+            let i12 = (iy + 1) * 10 + ix;
+            let i22 = (iy + 1) * 10 + ix + 1;
+            let wx = (xov - cxi[i11]) / (cxi[i21] - cxi[i11]);
+            let wy = (yov - cyi[i11]) / (cyi[i12] - cyi[i11]);
+            let expected = (1.0 - wx) * (1.0 - wy) * cfi[i11]
+                + wx * (1.0 - wy) * cfi[i21]
+                + (1.0 - wx) * wy * cfi[i12]
+                + wx * wy * cfi[i22];
+            assert!(
+                (fo_cp[k] - expected).abs() < 1e-13,
+                "curved drcm2points mismatch at {k}: {} vs {}",
+                fo_cp[k],
+                expected
+            );
+        }
     }
 }

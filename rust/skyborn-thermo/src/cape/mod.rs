@@ -9,15 +9,17 @@ mod profile;
 #[cfg(test)]
 mod tests;
 
+pub use crate::GridInput3D;
 pub use grid::{
-    cape_grid_into_uninit, most_unstable_parcel_grid_into_uninit, mucape_grid_into_uninit,
-    parcel_profile_grid_into_uninit,
+    cape_grid_into_uninit, cape_grid_with_order, most_unstable_parcel_grid_into_uninit,
+    most_unstable_parcel_grid_with_order, mucape_grid_into_uninit, mucape_grid_with_order,
+    parcel_profile_grid_into_uninit, parcel_profile_grid_with_order,
 };
 pub use profile::{
     cape_profile, most_unstable_parcel, mucape_profile, parcel_profile_into_uninit,
 };
 
-pub(super) const STACK_LEVELS: usize = 256;
+pub(super) const STACK_LEVELS: usize = crate::common::INLINE_LEVELS;
 
 /// Output tuple from a single-profile CAPE/CIN computation.
 #[derive(Clone, Copy, Debug)]
@@ -63,29 +65,6 @@ impl Default for MostUnstableParcel {
             temperature: f64::NAN,
             dewpoint: f64::NAN,
             index: -1,
-        }
-    }
-}
-
-/// Borrowed 3D `(nlev, nlat, nlon)` `float64` grid layout for zero-copy column access.
-#[derive(Clone, Copy, Debug)]
-pub enum GridInput3D<'a> {
-    /// Fortran-contiguous `(nlev, nlat, nlon)`: level `k` is fastest; column `i * nlat + j` is contiguous.
-    Fortran(&'a [f64]),
-    /// C-contiguous `(nlev, nlat, nlon)`: longitude `i` is fastest; `(k, j, i)` is at `k * nlat * nlon + j * nlon + i`.
-    COrder(&'a [f64]),
-}
-
-impl<'a> GridInput3D<'a> {
-    #[inline]
-    pub(super) fn expected_len(self, nlev: usize, nlat: usize, nlon: usize) -> Option<usize> {
-        nlev.checked_mul(nlat)?.checked_mul(nlon)
-    }
-
-    #[inline]
-    pub(super) fn slice_len(self) -> usize {
-        match self {
-            Self::Fortran(s) | Self::COrder(s) => s.len(),
         }
     }
 }

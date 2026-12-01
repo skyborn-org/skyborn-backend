@@ -1,8 +1,42 @@
 //! Duchon (1979) Lanczos-windowed sinc filter weights and 1D/2D/3D reflect & periodic convolutions.
 
 use rayon::prelude::*;
-use skyborn_core::PAR_WORK_THRESHOLD;
+use std::cell::RefCell;
 use std::f64::consts::PI;
+use std::mem::MaybeUninit;
+
+/// Minimum scalar multiply-add work (`elements * weights`) before dispatching `rayon`.
+const LANCZOS_PAR_OPS_THRESHOLD: usize = 500_000;
+
+/// Maximum scratch buffer elements retained per thread (16 MiB).
+const MAX_THREAD_SCRATCH_ELEMS: usize = 2_097_152;
+
+thread_local! {
+    static LANCZOS_SCRATCH: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn with_scratch_f64<R>(len: usize, f: impl FnOnce(&mut [MaybeUninit<f64>]) -> R) -> R {
+    if len <= MAX_THREAD_SCRATCH_ELEMS {
+        LANCZOS_SCRATCH.with(|cell| {
+            if let Ok(mut buf) = cell.try_borrow_mut() {
+                buf.clear();
+                if buf.capacity() < len {
+                    buf.reserve(len);
+                }
+                let spare = &mut buf.spare_capacity_mut()[..len];
+                return f(spare);
+            }
+            let mut fallback = Vec::<f64>::with_capacity(len);
+            let spare = &mut fallback.spare_capacity_mut()[..len];
+            f(spare)
+        })
+    } else {
+        let mut fallback = Vec::<f64>::with_capacity(len);
+        let spare = &mut fallback.spare_capacity_mut()[..len];
+        f(spare)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LanczosError {
@@ -22,7 +56,7 @@ pub fn compute_lanczos_weights(
     if nwt < 3 {
         return Err(LanczosError::WindowTooSmall);
     }
-    if nwt % 2 == 0 {
+    if nwt.is_multiple_of(2) {
         return Err(LanczosError::WindowEven);
     }
     if cutoff_freq <= 0.0 || cutoff_freq >= 0.5 {
@@ -81,86 +115,288 @@ fn reflect_index(k: isize, n: usize) -> usize {
     }
 }
 
-/// Apply 1D Lanczos filter with mirror/reflect boundaries (`idx = |k|` at 0, `2n-2-k` at `n-1`).
-pub fn apply_filter_1d(data: &[f64], weights: &[f64], out: &mut [f64]) {
+/// Convolve an interior 1D slice `src[start..end]` (where `start >= mwt` and `end + mwt <= src.len()`)
+/// into `dst[0..end - start]` using 8-wide unrolling for vectorization.
+#[inline]
+fn convolve_1d_interior_uninit(
+    src: &[f64],
+    weights: &[f64],
+    mwt: usize,
+    start: usize,
+    end: usize,
+    dst: &mut [MaybeUninit<f64>],
+) {
+    let len = end - start;
+    let nwt = weights.len();
+    let mut k = 0usize;
+    while k + 8 <= len {
+        let base = start - mwt + k;
+        let s_win = &src[base..base + nwt + 7];
+        let mut a0 = 0.0_f64;
+        let mut a1 = 0.0_f64;
+        let mut a2 = 0.0_f64;
+        let mut a3 = 0.0_f64;
+        let mut a4 = 0.0_f64;
+        let mut a5 = 0.0_f64;
+        let mut a6 = 0.0_f64;
+        let mut a7 = 0.0_f64;
+        for (wj, &w) in weights.iter().enumerate() {
+            let p = &s_win[wj..wj + 8];
+            a0 = p[0].mul_add(w, a0);
+            a1 = p[1].mul_add(w, a1);
+            a2 = p[2].mul_add(w, a2);
+            a3 = p[3].mul_add(w, a3);
+            a4 = p[4].mul_add(w, a4);
+            a5 = p[5].mul_add(w, a5);
+            a6 = p[6].mul_add(w, a6);
+            a7 = p[7].mul_add(w, a7);
+        }
+        let d_out = &mut dst[k..k + 8];
+        d_out[0].write(a0);
+        d_out[1].write(a1);
+        d_out[2].write(a2);
+        d_out[3].write(a3);
+        d_out[4].write(a4);
+        d_out[5].write(a5);
+        d_out[6].write(a6);
+        d_out[7].write(a7);
+        k += 8;
+    }
+    while k < len {
+        let base = start - mwt + k;
+        let s_win = &src[base..base + nwt];
+        let mut a = 0.0_f64;
+        for (wj, &w) in weights.iter().enumerate() {
+            a += s_win[wj] * w;
+        }
+        dst[k].write(a);
+        k += 1;
+    }
+}
+
+#[inline]
+fn convolve_1d_reflect_range_uninit(
+    data: &[f64],
+    weights: &[f64],
+    start: usize,
+    dst: &mut [MaybeUninit<f64>],
+) {
     let n = data.len();
     let nwt = weights.len();
-    let mwt = ((nwt - 1) / 2) as isize;
-    if n == 0 || nwt == 0 {
+    let mwt = (nwt - 1) / 2;
+    let mwt_i = mwt as isize;
+    let end = start + dst.len();
+
+    if n < 2 * mwt + 1 {
+        for (off, out_slot) in dst.iter_mut().enumerate() {
+            let ii = (start + off) as isize;
+            let mut acc = 0.0_f64;
+            for (wj, &w) in weights.iter().enumerate() {
+                acc += data[reflect_index(ii + (wj as isize) - mwt_i, n)] * w;
+            }
+            out_slot.write(acc);
+        }
         return;
     }
 
-    let do_range = |start: usize, dst: &mut [f64]| {
-        for (off, out_val) in dst.iter_mut().enumerate() {
-            let i = start + off;
-            let mut acc = 0.0_f64;
-            let ii = i as isize;
-            if ii >= mwt && ii + mwt < n as isize {
-                let base = (ii - mwt) as usize;
-                for (wj, &w) in weights.iter().enumerate() {
-                    acc += data[base + wj] * w;
-                }
-            } else {
-                for (wj, &w) in weights.iter().enumerate() {
-                    let k = ii + (wj as isize) - mwt;
-                    acc += data[reflect_index(k, n)] * w;
-                }
-            }
-            *out_val = acc;
-        }
-    };
+    let int_lo = mwt;
+    let int_hi = n - mwt;
 
-    if n * nwt >= PAR_WORK_THRESHOLD * 4 {
-        let chunk = (n / rayon::current_num_threads().max(1)).max(256);
-        out[..n]
-            .par_chunks_mut(chunk)
-            .enumerate()
-            .for_each(|(ci, dst)| {
-                let s = ci * chunk;
-                do_range(s, dst);
-            });
+    // Left boundary portion within [start, end)
+    let left_end = end.min(int_lo);
+    for i in start..left_end {
+        let ii = i as isize;
+        let mut acc = 0.0_f64;
+        for (wj, &w) in weights.iter().enumerate() {
+            acc += data[reflect_index(ii + (wj as isize) - mwt_i, n)] * w;
+        }
+        dst[i - start].write(acc);
+    }
+
+    // Interior portion within [start, end)
+    let mid_start = start.max(int_lo);
+    let mid_end = end.min(int_hi);
+    if mid_start < mid_end {
+        convolve_1d_interior_uninit(
+            data,
+            weights,
+            mwt,
+            mid_start,
+            mid_end,
+            &mut dst[mid_start - start..mid_end - start],
+        );
+    }
+
+    // Right boundary portion within [start, end)
+    let right_start = start.max(int_hi);
+    for i in right_start..end {
+        let ii = i as isize;
+        let mut acc = 0.0_f64;
+        for (wj, &w) in weights.iter().enumerate() {
+            acc += data[reflect_index(ii + (wj as isize) - mwt_i, n)] * w;
+        }
+        dst[i - start].write(acc);
+    }
+}
+
+#[inline]
+fn convolve_1d_periodic_range_uninit(
+    data: &[f64],
+    weights: &[f64],
+    start: usize,
+    dst: &mut [MaybeUninit<f64>],
+) {
+    let n = data.len();
+    let nwt = weights.len();
+    let mwt = (nwt - 1) / 2;
+    let mwt_i = mwt as isize;
+    let end = start + dst.len();
+
+    if n < 2 * mwt + 1 {
+        for (off, out_slot) in dst.iter_mut().enumerate() {
+            let ii = (start + off) as isize;
+            let mut acc = 0.0_f64;
+            for (wj, &w) in weights.iter().enumerate() {
+                let idx = (ii + (wj as isize) - mwt_i).rem_euclid(n as isize) as usize;
+                acc += data[idx] * w;
+            }
+            out_slot.write(acc);
+        }
+        return;
+    }
+
+    let int_lo = mwt;
+    let int_hi = n - mwt;
+
+    let left_end = end.min(int_lo);
+    for i in start..left_end {
+        let ii = i as isize;
+        let mut acc = 0.0_f64;
+        for (wj, &w) in weights.iter().enumerate() {
+            let idx = (ii + (wj as isize) - mwt_i).rem_euclid(n as isize) as usize;
+            acc += data[idx] * w;
+        }
+        dst[i - start].write(acc);
+    }
+
+    let mid_start = start.max(int_lo);
+    let mid_end = end.min(int_hi);
+    if mid_start < mid_end {
+        convolve_1d_interior_uninit(
+            data,
+            weights,
+            mwt,
+            mid_start,
+            mid_end,
+            &mut dst[mid_start - start..mid_end - start],
+        );
+    }
+
+    let right_start = start.max(int_hi);
+    for i in right_start..end {
+        let ii = i as isize;
+        let mut acc = 0.0_f64;
+        for (wj, &w) in weights.iter().enumerate() {
+            let idx = (ii + (wj as isize) - mwt_i).rem_euclid(n as isize) as usize;
+            acc += data[idx] * w;
+        }
+        dst[i - start].write(acc);
+    }
+}
+
+/// Apply 1D Lanczos filter with mirror/reflect boundaries into an uninitialized slice.
+pub fn apply_filter_1d_uninit(data: &[f64], weights: &[f64], out: &mut [MaybeUninit<f64>]) {
+    let n = data.len();
+    let nwt = weights.len();
+    if n == 0 || nwt == 0 {
+        return;
+    }
+    let dst = &mut out[..n];
+    if n * nwt >= LANCZOS_PAR_OPS_THRESHOLD {
+        let chunk = (n / rayon::current_num_threads().max(1)).max(1024);
+        dst.par_chunks_mut(chunk).enumerate().for_each(|(ci, d)| {
+            convolve_1d_reflect_range_uninit(data, weights, ci * chunk, d);
+        });
     } else {
-        do_range(0, &mut out[..n]);
+        convolve_1d_reflect_range_uninit(data, weights, 0, dst);
+    }
+}
+
+/// Apply 1D Lanczos filter with mirror/reflect boundaries (`idx = |k|` at 0, `2n-2-k` at `n-1`).
+pub fn apply_filter_1d(data: &[f64], weights: &[f64], out: &mut [f64]) {
+    let n = data.len().min(out.len());
+    let uninit_out =
+        unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut MaybeUninit<f64>, n) };
+    apply_filter_1d_uninit(&data[..n], weights, uninit_out);
+}
+
+/// Apply 1D Lanczos filter with periodic boundaries into an uninitialized slice.
+pub fn apply_filter_1d_periodic_uninit(
+    data: &[f64],
+    weights: &[f64],
+    out: &mut [MaybeUninit<f64>],
+) {
+    let n = data.len();
+    let nwt = weights.len();
+    if n == 0 || nwt == 0 {
+        return;
+    }
+    let dst = &mut out[..n];
+    if n * nwt >= LANCZOS_PAR_OPS_THRESHOLD {
+        let chunk = (n / rayon::current_num_threads().max(1)).max(1024);
+        dst.par_chunks_mut(chunk).enumerate().for_each(|(ci, d)| {
+            convolve_1d_periodic_range_uninit(data, weights, ci * chunk, d);
+        });
+    } else {
+        convolve_1d_periodic_range_uninit(data, weights, 0, dst);
     }
 }
 
 /// Apply 1D Lanczos filter with periodic boundaries.
 pub fn apply_filter_1d_periodic(data: &[f64], weights: &[f64], out: &mut [f64]) {
-    let n = data.len();
-    let nwt = weights.len();
-    let mwt = ((nwt - 1) / 2) as isize;
-    if n == 0 || nwt == 0 {
+    let n = data.len().min(out.len());
+    let uninit_out =
+        unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut MaybeUninit<f64>, n) };
+    apply_filter_1d_periodic_uninit(&data[..n], weights, uninit_out);
+}
+
+/// Batched C-order `(nseries, n)` 1D filter into an uninitialized output slice.
+pub fn apply_filter_1d_batch_uninit(
+    data: &[f64],
+    nseries: usize,
+    n: usize,
+    weights: &[f64],
+    periodic: bool,
+    out: &mut [MaybeUninit<f64>],
+) {
+    if nseries == 0 || n == 0 || weights.is_empty() {
         return;
     }
-
-    let do_range = |start: usize, dst: &mut [f64]| {
-        for (off, out_val) in dst.iter_mut().enumerate() {
-            let i = start + off;
-            let ii = i as isize;
-            let mut acc = 0.0_f64;
-            if ii >= mwt && ii + mwt < n as isize {
-                let base = (ii - mwt) as usize;
-                for (wj, &w) in weights.iter().enumerate() {
-                    acc += data[base + wj] * w;
-                }
-            } else {
-                for (wj, &w) in weights.iter().enumerate() {
-                    let idx = (ii + (wj as isize) - mwt).rem_euclid(n as isize) as usize;
-                    acc += data[idx] * w;
-                }
-            }
-            *out_val = acc;
+    let total = nseries * n;
+    let total_ops = total.saturating_mul(weights.len());
+    let run_one = |(src, dst): (&[f64], &mut [MaybeUninit<f64>])| {
+        if periodic {
+            convolve_1d_periodic_range_uninit(src, weights, 0, dst);
+        } else {
+            convolve_1d_reflect_range_uninit(src, weights, 0, dst);
         }
     };
-
-    if n * nwt >= PAR_WORK_THRESHOLD * 4 {
-        let chunk = (n / rayon::current_num_threads().max(1)).max(256);
-        out[..n]
-            .par_chunks_mut(chunk)
-            .enumerate()
-            .for_each(|(ci, dst)| do_range(ci * chunk, dst));
+    if nseries >= 2 && total_ops >= LANCZOS_PAR_OPS_THRESHOLD {
+        let target_tasks = rayon::current_num_threads().max(1) * 4;
+        let rows_per_task = (nseries / target_tasks).max(4);
+        let chunk_elems = rows_per_task * n;
+        data[..total]
+            .par_chunks(chunk_elems)
+            .zip(out[..total].par_chunks_mut(chunk_elems))
+            .for_each(|(s_blk, d_blk)| {
+                for pair in s_blk.chunks(n).zip(d_blk.chunks_mut(n)) {
+                    run_one(pair);
+                }
+            });
     } else {
-        do_range(0, &mut out[..n]);
+        for pair in data[..total].chunks(n).zip(out[..total].chunks_mut(n)) {
+            run_one(pair);
+        }
     }
 }
 
@@ -173,31 +409,227 @@ pub fn apply_filter_1d_batch(
     periodic: bool,
     out: &mut [f64],
 ) {
-    let par = nseries >= 2 && nseries * n * weights.len() >= PAR_WORK_THRESHOLD;
-    let run_one = |(src, dst): (&[f64], &mut [f64])| {
-        if periodic {
-            apply_filter_1d_periodic(src, weights, dst);
-        } else {
-            apply_filter_1d(src, weights, dst);
-        }
-    };
-    if par {
-        data[..nseries * n]
-            .par_chunks(n)
-            .zip(out[..nseries * n].par_chunks_mut(n))
-            .for_each(run_one);
+    let total = nseries * n;
+    let uninit_out =
+        unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut MaybeUninit<f64>, total) };
+    apply_filter_1d_batch_uninit(data, nseries, n, weights, periodic, uninit_out);
+}
+
+/// Filter along the outer axis (`outer`, stride `inner`) broadcasting scalar weights across
+/// contiguous unit-stride `inner` lanes. Writes every element of `dst[..outer * inner]`.
+#[inline]
+fn filter_outer_axis_row(
+    src: &[f64],
+    outer: usize,
+    inner: usize,
+    weights: &[f64],
+    o: usize,
+    dst_row: &mut [MaybeUninit<f64>],
+) {
+    let wlen = weights.len();
+    let mw = ((wlen - 1) / 2) as isize;
+    let oo = o as isize;
+
+    // Collect row slice offsets once per row (stack-allocated for common window sizes <= 128).
+    let mut stack_offs = [0usize; 128];
+    let mut heap_offs = Vec::new();
+    let offs: &mut [usize] = if wlen <= 128 {
+        &mut stack_offs[..wlen]
     } else {
-        for pair in data[..nseries * n]
-            .chunks(n)
-            .zip(out[..nseries * n].chunks_mut(n))
-        {
-            run_one(pair);
+        heap_offs.resize(wlen, 0);
+        &mut heap_offs
+    };
+
+    if o >= mw as usize && o + (mw as usize) < outer {
+        let base_row = o - (mw as usize);
+        for (wj, slot) in offs.iter_mut().enumerate() {
+            *slot = (base_row + wj) * inner;
+        }
+    } else {
+        for (wj, slot) in offs.iter_mut().enumerate() {
+            *slot = reflect_index(oo + (wj as isize) - mw, outer) * inner;
+        }
+    }
+
+    // Batch 4 weights at a time: first batch writes dst_row without reading it;
+    // remaining batches accumulate in-place.
+    let first_end = wlen.min(4);
+    match first_end {
+        1 => {
+            let s0 = &src[offs[0]..offs[0] + inner];
+            let w0 = weights[0];
+            for (d, &x0) in dst_row.iter_mut().zip(s0.iter()) {
+                d.write(x0 * w0);
+            }
+        }
+        2 => {
+            let s0 = &src[offs[0]..offs[0] + inner];
+            let s1 = &src[offs[1]..offs[1] + inner];
+            let (w0, w1) = (weights[0], weights[1]);
+            for i in 0..inner {
+                dst_row[i].write(s0[i] * w0 + s1[i] * w1);
+            }
+        }
+        3 => {
+            let s0 = &src[offs[0]..offs[0] + inner];
+            let s1 = &src[offs[1]..offs[1] + inner];
+            let s2 = &src[offs[2]..offs[2] + inner];
+            let (w0, w1, w2) = (weights[0], weights[1], weights[2]);
+            for i in 0..inner {
+                dst_row[i].write(s0[i] * w0 + s1[i] * w1 + s2[i] * w2);
+            }
+        }
+        _ => {
+            let s0 = &src[offs[0]..offs[0] + inner];
+            let s1 = &src[offs[1]..offs[1] + inner];
+            let s2 = &src[offs[2]..offs[2] + inner];
+            let s3 = &src[offs[3]..offs[3] + inner];
+            let (w0, w1, w2, w3) = (weights[0], weights[1], weights[2], weights[3]);
+            for i in 0..inner {
+                dst_row[i].write(s0[i] * w0 + s1[i] * w1 + s2[i] * w2 + s3[i] * w3);
+            }
+        }
+    }
+
+    if wlen <= first_end {
+        return;
+    }
+
+    // Safety: first_end >= 1 wrote every element of dst_row[..inner].
+    let dst_init = unsafe {
+        std::slice::from_raw_parts_mut(dst_row.as_mut_ptr() as *mut f64, inner)
+    };
+
+    let mut wj = first_end;
+    while wj + 4 <= wlen {
+        let s0 = &src[offs[wj]..offs[wj] + inner];
+        let s1 = &src[offs[wj + 1]..offs[wj + 1] + inner];
+        let s2 = &src[offs[wj + 2]..offs[wj + 2] + inner];
+        let s3 = &src[offs[wj + 3]..offs[wj + 3] + inner];
+        let (w0, w1, w2, w3) = (
+            weights[wj],
+            weights[wj + 1],
+            weights[wj + 2],
+            weights[wj + 3],
+        );
+        for i in 0..inner {
+            dst_init[i] += s0[i] * w0 + s1[i] * w1 + s2[i] * w2 + s3[i] * w3;
+        }
+        wj += 4;
+    }
+
+    match wlen - wj {
+        0 => {}
+        1 => {
+            let s0 = &src[offs[wj]..offs[wj] + inner];
+            let w0 = weights[wj];
+            for i in 0..inner {
+                dst_init[i] += s0[i] * w0;
+            }
+        }
+        2 => {
+            let s0 = &src[offs[wj]..offs[wj] + inner];
+            let s1 = &src[offs[wj + 1]..offs[wj + 1] + inner];
+            let (w0, w1) = (weights[wj], weights[wj + 1]);
+            for i in 0..inner {
+                dst_init[i] += s0[i] * w0 + s1[i] * w1;
+            }
+        }
+        _ => {
+            let s0 = &src[offs[wj]..offs[wj] + inner];
+            let s1 = &src[offs[wj + 1]..offs[wj + 1] + inner];
+            let s2 = &src[offs[wj + 2]..offs[wj + 2] + inner];
+            let (w0, w1, w2) = (weights[wj], weights[wj + 1], weights[wj + 2]);
+            for i in 0..inner {
+                dst_init[i] += s0[i] * w0 + s1[i] * w1 + s2[i] * w2;
+            }
         }
     }
 }
 
-/// Filter column-major `temp_in(ny, nx)` into C/strided or F-order axis pass.
-/// Specifically handles column-major `(ny, nx)`: axis `y` (stride 1, len `ny`), then axis `x` (stride `ny`, len `nx`).
+fn filter_outer_axis_uninit(
+    src: &[f64],
+    outer: usize,
+    inner: usize,
+    weights: &[f64],
+    dst: &mut [MaybeUninit<f64>],
+) {
+    if outer == 0 || inner == 0 || weights.is_empty() {
+        return;
+    }
+    let total = outer * inner;
+    let total_ops = total.saturating_mul(weights.len());
+    if outer >= 2 && total_ops >= LANCZOS_PAR_OPS_THRESHOLD {
+        let target_tasks = rayon::current_num_threads().max(1) * 4;
+        let rows_per_task = (outer / target_tasks).max(4);
+        let chunk_elems = rows_per_task * inner;
+        dst[..total]
+            .par_chunks_mut(chunk_elems)
+            .enumerate()
+            .for_each(|(ci, d_blk)| {
+                let row0 = ci * rows_per_task;
+                for (off, dst_row) in d_blk.chunks_mut(inner).enumerate() {
+                    filter_outer_axis_row(src, outer, inner, weights, row0 + off, dst_row);
+                }
+            });
+    } else {
+        for (o, dst_row) in dst[..total].chunks_mut(inner).enumerate() {
+            filter_outer_axis_row(src, outer, inner, weights, o, dst_row);
+        }
+    }
+}
+
+/// Filter row-major (C-order) `data(ny, nx)` along `y` (axis 0) then `x` (axis 1) into uninitialized `filtered`.
+pub fn apply_filter_2d_c_uninit(
+    data: &[f64],
+    ny: usize,
+    nx: usize,
+    weights_y: &[f64],
+    weights_x: &[f64],
+    filtered: &mut [MaybeUninit<f64>],
+) {
+    let total = ny * nx;
+    if total == 0 || weights_y.is_empty() || weights_x.is_empty() {
+        return;
+    }
+    with_scratch_f64(total, |temp_uninit| {
+        // Pass 1: filter along y (outer axis, stride nx)
+        filter_outer_axis_uninit(data, ny, nx, weights_y, temp_uninit);
+        // Safety: filter_outer_axis_uninit initialized all `total` elements.
+        let temp_init = unsafe {
+            std::slice::from_raw_parts(temp_uninit.as_ptr() as *const f64, total)
+        };
+        // Pass 2: filter along x (contiguous rows of length nx)
+        apply_filter_1d_batch_uninit(temp_init, ny, nx, weights_x, false, filtered);
+    });
+}
+
+/// Filter column-major (F-order) `data(ny, nx)` along `y` (axis 0) then `x` (axis 1) into uninitialized `filtered`.
+pub fn apply_filter_2d_f_uninit(
+    data: &[f64],
+    ny: usize,
+    nx: usize,
+    weights_y: &[f64],
+    weights_x: &[f64],
+    filtered: &mut [MaybeUninit<f64>],
+) {
+    let total = ny * nx;
+    if total == 0 || weights_y.is_empty() || weights_x.is_empty() {
+        return;
+    }
+    with_scratch_f64(total, |temp_uninit| {
+        // Pass 1: filter along y (contiguous columns of length ny)
+        apply_filter_1d_batch_uninit(data, nx, ny, weights_y, false, temp_uninit);
+        // Safety: apply_filter_1d_batch_uninit initialized all `total` elements.
+        let temp_init = unsafe {
+            std::slice::from_raw_parts(temp_uninit.as_ptr() as *const f64, total)
+        };
+        // Pass 2: filter along x (outer axis of F-order `(nx, ny)`, broadcasting weights across contiguous y-lanes)
+        filter_outer_axis_uninit(temp_init, nx, ny, weights_x, filtered);
+    });
+}
+
+/// Filter column-major `data(ny, nx)`: axis `y` (stride 1, len `ny`), then axis `x` (stride `ny`, len `nx`).
 pub fn apply_filter_2d_f(
     data: &[f64],
     ny: usize,
@@ -206,56 +638,136 @@ pub fn apply_filter_2d_f(
     weights_x: &[f64],
     filtered: &mut [f64],
 ) {
-    let mut temp = vec![0.0_f64; ny * nx];
-    let wy = weights_y.len();
-    let mwy = ((wy - 1) / 2) as isize;
-    let wx = weights_x.len();
-    let mwx = ((wx - 1) / 2) as isize;
+    let total = ny * nx;
+    let uninit_out =
+        unsafe { std::slice::from_raw_parts_mut(filtered.as_mut_ptr() as *mut MaybeUninit<f64>, total) };
+    apply_filter_2d_f_uninit(data, ny, nx, weights_y, weights_x, uninit_out);
+}
 
-    // Pass 1: filter along y (contiguous columns of length ny)
-    let pass_y = |(src_col, tmp_col): (&[f64], &mut [f64])| {
-        for i in 0..ny {
-            let mut acc = 0.0_f64;
-            let ii = i as isize;
-            for (wj, &w) in weights_y.iter().enumerate() {
-                acc += src_col[reflect_index(ii + (wj as isize) - mwy, ny)] * w;
-            }
-            tmp_col[i] = acc;
-        }
-    };
-    if nx >= 2 && ny * nx >= PAR_WORK_THRESHOLD {
-        data[..ny * nx]
-            .par_chunks(ny)
-            .zip(temp.par_chunks_mut(ny))
-            .for_each(pass_y);
+/// Filter row-major (C-order) `data(nz, ny, nx)` along `z`, `y`, and `x` axes with reflect boundaries.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_filter_3d_c_uninit(
+    data: &[f64],
+    nz: usize,
+    ny: usize,
+    nx: usize,
+    weights_z: &[f64],
+    weights_y: &[f64],
+    weights_x: &[f64],
+    filtered: &mut [MaybeUninit<f64>],
+) {
+    let total = nz * ny * nx;
+    if total == 0 || weights_z.is_empty() || weights_y.is_empty() || weights_x.is_empty() {
+        return;
+    }
+    let plane_yx = ny * nx;
+    let mut temp1 = Vec::<f64>::with_capacity(total);
+    let temp1_uninit = &mut temp1.spare_capacity_mut()[..total];
+    // Pass 1: z (outer axis, stride ny * nx)
+    filter_outer_axis_uninit(data, nz, plane_yx, weights_z, temp1_uninit);
+    unsafe { temp1.set_len(total) };
+
+    let mut temp2 = Vec::<f64>::with_capacity(total);
+    let temp2_uninit = &mut temp2.spare_capacity_mut()[..total];
+    // Pass 2: y (middle axis within each z-plane of shape (ny, nx))
+    let total_ops_y = total.saturating_mul(weights_y.len());
+    if nz >= 2 && total_ops_y >= LANCZOS_PAR_OPS_THRESHOLD {
+        temp1
+            .par_chunks(plane_yx)
+            .zip(temp2_uninit.par_chunks_mut(plane_yx))
+            .for_each(|(src_p, dst_p)| {
+                for i in 0..ny {
+                    filter_outer_axis_row(
+                        src_p,
+                        ny,
+                        nx,
+                        weights_y,
+                        i,
+                        &mut dst_p[i * nx..(i + 1) * nx],
+                    );
+                }
+            });
     } else {
-        for pair in data[..ny * nx].chunks(ny).zip(temp.chunks_mut(ny)) {
-            pass_y(pair);
+        for (src_p, dst_p) in temp1.chunks(plane_yx).zip(temp2_uninit.chunks_mut(plane_yx)) {
+            for i in 0..ny {
+                filter_outer_axis_row(
+                    src_p,
+                    ny,
+                    nx,
+                    weights_y,
+                    i,
+                    &mut dst_p[i * nx..(i + 1) * nx],
+                );
+            }
         }
     }
+    unsafe { temp2.set_len(total) };
 
-    // Pass 2: filter along x (write column by column into `filtered` using parallel j-chunks)
-    let pass_x = |(j, dst_col): (usize, &mut [f64])| {
-        let jj = j as isize;
-        for i in 0..ny {
-            let mut acc = 0.0_f64;
-            for (wj, &w) in weights_x.iter().enumerate() {
-                let x_idx = reflect_index(jj + (wj as isize) - mwx, nx);
-                acc += temp[x_idx * ny + i] * w;
-            }
-            dst_col[i] = acc;
-        }
-    };
-    if nx >= 2 && ny * nx >= PAR_WORK_THRESHOLD {
-        filtered[..ny * nx]
-            .par_chunks_mut(ny)
-            .enumerate()
-            .for_each(pass_x);
+    // Pass 3: x (contiguous rows of length nx)
+    apply_filter_1d_batch_uninit(&temp2, nz * ny, nx, weights_x, false, filtered);
+}
+
+/// Filter column-major (F-order) `data(nz, ny, nx)` along `z`, `y`, and `x` axes into uninitialized `filtered`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_filter_3d_f_uninit(
+    data: &[f64],
+    nz: usize,
+    ny: usize,
+    nx: usize,
+    weights_z: &[f64],
+    weights_y: &[f64],
+    weights_x: &[f64],
+    filtered: &mut [MaybeUninit<f64>],
+) {
+    let total = nz * ny * nx;
+    if total == 0 || weights_z.is_empty() || weights_y.is_empty() || weights_x.is_empty() {
+        return;
+    }
+    let plane_zy = nz * ny;
+    let mut temp1 = Vec::<f64>::with_capacity(total);
+    let temp1_uninit = &mut temp1.spare_capacity_mut()[..total];
+    // Pass 1: z (contiguous length nz)
+    apply_filter_1d_batch_uninit(data, ny * nx, nz, weights_z, false, temp1_uninit);
+    unsafe { temp1.set_len(total) };
+
+    let mut temp2 = Vec::<f64>::with_capacity(total);
+    let temp2_uninit = &mut temp2.spare_capacity_mut()[..total];
+    // Pass 2: y (per x-plane of shape (ny, nz) in F-order)
+    let total_ops_y = total.saturating_mul(weights_y.len());
+    if nx >= 2 && total_ops_y >= LANCZOS_PAR_OPS_THRESHOLD {
+        temp1
+            .par_chunks(plane_zy)
+            .zip(temp2_uninit.par_chunks_mut(plane_zy))
+            .for_each(|(src_p, dst_p)| {
+                for i in 0..ny {
+                    filter_outer_axis_row(
+                        src_p,
+                        ny,
+                        nz,
+                        weights_y,
+                        i,
+                        &mut dst_p[i * nz..(i + 1) * nz],
+                    );
+                }
+            });
     } else {
-        for pair in filtered[..ny * nx].chunks_mut(ny).enumerate() {
-            pass_x(pair);
+        for (src_p, dst_p) in temp1.chunks(plane_zy).zip(temp2_uninit.chunks_mut(plane_zy)) {
+            for i in 0..ny {
+                filter_outer_axis_row(
+                    src_p,
+                    ny,
+                    nz,
+                    weights_y,
+                    i,
+                    &mut dst_p[i * nz..(i + 1) * nz],
+                );
+            }
         }
     }
+    unsafe { temp2.set_len(total) };
+
+    // Pass 3: x (outer axis of F-order `(nx, nz * ny)`)
+    filter_outer_axis_uninit(&temp2, nx, plane_zy, weights_x, filtered);
 }
 
 /// Filter column-major `data(nz, ny, nx)` along `z`, `y`, and `x` axes with reflect boundaries.
@@ -271,86 +783,28 @@ pub fn apply_filter_3d_f(
     filtered: &mut [f64],
 ) {
     let total = nz * ny * nx;
-    let mut temp1 = vec![0.0_f64; total];
-    let mut temp2 = vec![0.0_f64; total];
-    let mwz = ((weights_z.len() - 1) / 2) as isize;
-    let mwy = ((weights_y.len() - 1) / 2) as isize;
-    let mwx = ((weights_x.len() - 1) / 2) as isize;
-    let plane_zy = nz * ny;
-
-    // Pass 1: z (contiguous length nz)
-    let pass_z = |(src_col, dst_col): (&[f64], &mut [f64])| {
-        for k in 0..nz {
-            let mut acc = 0.0_f64;
-            let kk = k as isize;
-            for (wj, &w) in weights_z.iter().enumerate() {
-                acc += src_col[reflect_index(kk + (wj as isize) - mwz, nz)] * w;
-            }
-            dst_col[k] = acc;
-        }
-    };
-    if ny * nx >= 2 && total >= PAR_WORK_THRESHOLD {
-        data[..total]
-            .par_chunks(nz)
-            .zip(temp1.par_chunks_mut(nz))
-            .for_each(pass_z);
-    } else {
-        for pair in data[..total].chunks(nz).zip(temp1.chunks_mut(nz)) {
-            pass_z(pair);
-        }
-    }
-
-    // Pass 2: y (per x-plane temp2[:, :, j])
-    let pass_y = |(j, dst_plane): (usize, &mut [f64])| {
-        let src_plane = &temp1[j * plane_zy..(j + 1) * plane_zy];
-        for i in 0..ny {
-            let ii = i as isize;
-            let dst_col = &mut dst_plane[i * nz..(i + 1) * nz];
-            dst_col.fill(0.0);
-            for (wj, &w) in weights_y.iter().enumerate() {
-                let yi = reflect_index(ii + (wj as isize) - mwy, ny);
-                let src_col = &src_plane[yi * nz..(yi + 1) * nz];
-                for k in 0..nz {
-                    dst_col[k] += src_col[k] * w;
-                }
-            }
-        }
-    };
-    if nx >= 2 && total >= PAR_WORK_THRESHOLD {
-        temp2.par_chunks_mut(plane_zy).enumerate().for_each(pass_y);
-    } else {
-        for pair in temp2.chunks_mut(plane_zy).enumerate() {
-            pass_y(pair);
-        }
-    }
-
-    // Pass 3: x (write plane by plane)
-    let pass_x = |(j, dst_plane): (usize, &mut [f64])| {
-        let jj = j as isize;
-        dst_plane.fill(0.0);
-        for (wj, &w) in weights_x.iter().enumerate() {
-            let xj = reflect_index(jj + (wj as isize) - mwx, nx);
-            let src_plane = &temp2[xj * plane_zy..(xj + 1) * plane_zy];
-            for (d, &s) in dst_plane.iter_mut().zip(src_plane.iter()) {
-                *d += s * w;
-            }
-        }
-    };
-    if nx >= 2 && total >= PAR_WORK_THRESHOLD {
-        filtered[..total]
-            .par_chunks_mut(plane_zy)
-            .enumerate()
-            .for_each(pass_x);
-    } else {
-        for pair in filtered[..total].chunks_mut(plane_zy).enumerate() {
-            pass_x(pair);
-        }
-    }
+    let uninit_out =
+        unsafe { std::slice::from_raw_parts_mut(filtered.as_mut_ptr() as *mut MaybeUninit<f64>, total) };
+    apply_filter_3d_f_uninit(data, nz, ny, nx, weights_z, weights_y, weights_x, uninit_out);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn naive_apply_1d_reflect(data: &[f64], weights: &[f64]) -> Vec<f64> {
+        let n = data.len();
+        let mwt = ((weights.len() - 1) / 2) as isize;
+        (0..n)
+            .map(|i| {
+                let mut acc = 0.0;
+                for (wj, &w) in weights.iter().enumerate() {
+                    acc += data[reflect_index(i as isize + wj as isize - mwt, n)] * w;
+                }
+                acc
+            })
+            .collect()
+    }
 
     #[test]
     fn lanczos_weights_and_constant_preservation() {
@@ -369,5 +823,92 @@ mod tests {
         for &v in &out {
             assert!((v - 3.25).abs() < 1e-14);
         }
+    }
+
+    #[test]
+    fn lanczos_1d_2d_3d_c_f_parity() {
+        let wy = compute_lanczos_weights(0.18, 15, 1).unwrap();
+        let wx = compute_lanczos_weights(0.12, 21, 2).unwrap();
+        let wz = compute_lanczos_weights(0.25, 5, 1).unwrap();
+
+        // 1D exact parity vs naive
+        let s: Vec<f64> = (0..137).map(|i| (i as f64 * 0.17).sin() + 0.3).collect();
+        let mut out1d = vec![0.0_f64; s.len()];
+        apply_filter_1d(&s, &wy, &mut out1d);
+        let ref1d = naive_apply_1d_reflect(&s, &wy);
+        let max_d1 = out1d
+            .iter()
+            .zip(ref1d.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_d1 < 1e-14, "1d diff {max_d1}");
+
+        // 2D C-order vs F-order parity
+        let (ny, nx) = (41usize, 63usize);
+        let mut data_c = vec![0.0_f64; ny * nx];
+        let mut data_f = vec![0.0_f64; ny * nx];
+        for i in 0..ny {
+            for j in 0..nx {
+                let v = ((i * 7 + j * 13) as f64 * 0.05).sin() + 0.2 * (j as f64 * 0.1).cos();
+                data_c[i * nx + j] = v;
+                data_f[j * ny + i] = v;
+            }
+        }
+        let mut out_c_vec = Vec::<f64>::with_capacity(ny * nx);
+        apply_filter_2d_c_uninit(&data_c, ny, nx, &wy, &wx, &mut out_c_vec.spare_capacity_mut()[..ny * nx]);
+        unsafe { out_c_vec.set_len(ny * nx) };
+
+        let mut out_f_vec = vec![0.0_f64; ny * nx];
+        apply_filter_2d_f(&data_f, ny, nx, &wy, &wx, &mut out_f_vec);
+
+        let mut max_d2 = 0.0_f64;
+        for i in 0..ny {
+            for j in 0..nx {
+                max_d2 = max_d2.max((out_c_vec[i * nx + j] - out_f_vec[j * ny + i]).abs());
+            }
+        }
+        assert!(max_d2 < 1e-14, "2d C vs F diff {max_d2}");
+
+        // 3D C-order vs F-order parity
+        let (nz, ny3, nx3) = (9usize, 17usize, 23usize);
+        let total3 = nz * ny3 * nx3;
+        let mut d3_c = vec![0.0_f64; total3];
+        let mut d3_f = vec![0.0_f64; total3];
+        for k in 0..nz {
+            for i in 0..ny3 {
+                for j in 0..nx3 {
+                    let v = ((k * 11 + i * 5 + j * 3) as f64 * 0.07).cos();
+                    d3_c[(k * ny3 + i) * nx3 + j] = v;
+                    d3_f[(j * ny3 + i) * nz + k] = v;
+                }
+            }
+        }
+        let mut o3_c = Vec::<f64>::with_capacity(total3);
+        apply_filter_3d_c_uninit(
+            &d3_c,
+            nz,
+            ny3,
+            nx3,
+            &wz,
+            &wy,
+            &wx,
+            &mut o3_c.spare_capacity_mut()[..total3],
+        );
+        unsafe { o3_c.set_len(total3) };
+
+        let mut o3_f = vec![0.0_f64; total3];
+        apply_filter_3d_f(&d3_f, nz, ny3, nx3, &wz, &wy, &wx, &mut o3_f);
+
+        let mut max_d3 = 0.0_f64;
+        for k in 0..nz {
+            for i in 0..ny3 {
+                for j in 0..nx3 {
+                    max_d3 = max_d3.max(
+                        (o3_c[(k * ny3 + i) * nx3 + j] - o3_f[(j * ny3 + i) * nz + k]).abs(),
+                    );
+                }
+            }
+        }
+        assert!(max_d3 < 1e-14, "3d C vs F diff {max_d3}");
     }
 }

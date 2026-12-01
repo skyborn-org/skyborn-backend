@@ -5,19 +5,26 @@
 //! moist-adiabatic ascent and `f32` outer PI iteration, parallelized across
 //! spatial/temporal grid points via `rayon`.
 
+pub(crate) mod fast_math;
 mod gridded;
 mod pcmin;
 #[cfg(test)]
 mod tests;
 
 pub use gridded::{
-    calculate_pi_4d_data_into, calculate_pi_4d_data_uninit, calculate_pi_4d_diagnostics_into,
-    calculate_pi_4d_diagnostics_uninit, calculate_pi_4d_diagnostics_with_missing_into,
-    calculate_pi_4d_diagnostics_with_missing_uninit, calculate_pi_4d_with_missing_into,
-    calculate_pi_4d_with_missing_uninit, calculate_pi_gridded_data_into,
-    calculate_pi_gridded_data_uninit, calculate_pi_gridded_diagnostics_into,
-    calculate_pi_gridded_diagnostics_uninit, calculate_pi_gridded_diagnostics_with_missing_into,
-    calculate_pi_gridded_diagnostics_with_missing_uninit, calculate_pi_gridded_with_missing_into,
+    calculate_pi_4d_data_c_uninit, calculate_pi_4d_data_into, calculate_pi_4d_data_uninit,
+    calculate_pi_4d_diagnostics_c_uninit, calculate_pi_4d_diagnostics_into,
+    calculate_pi_4d_diagnostics_uninit, calculate_pi_4d_diagnostics_with_missing_c_uninit,
+    calculate_pi_4d_diagnostics_with_missing_into,
+    calculate_pi_4d_diagnostics_with_missing_uninit, calculate_pi_4d_with_missing_c_uninit,
+    calculate_pi_4d_with_missing_into, calculate_pi_4d_with_missing_uninit,
+    calculate_pi_gridded_data_c_uninit, calculate_pi_gridded_data_into,
+    calculate_pi_gridded_data_uninit, calculate_pi_gridded_diagnostics_c_uninit,
+    calculate_pi_gridded_diagnostics_into, calculate_pi_gridded_diagnostics_uninit,
+    calculate_pi_gridded_diagnostics_with_missing_c_uninit,
+    calculate_pi_gridded_diagnostics_with_missing_into,
+    calculate_pi_gridded_diagnostics_with_missing_uninit,
+    calculate_pi_gridded_with_missing_c_uninit, calculate_pi_gridded_with_missing_into,
     calculate_pi_gridded_with_missing_uninit,
 };
 pub use pcmin::{calculate_pi_profile_diagnostics, calculate_pi_single_profile, cape};
@@ -30,7 +37,6 @@ pub const GPI_WORK_FACTOR: usize = 8;
 
 pub(super) const PA_TO_MB: f32 = 0.01_f32;
 pub(super) const K_TO_C: f32 = -273.15_f32;
-pub(super) const KG_TO_G: f32 = 1000.0_f32;
 pub(super) const CKCD_SOLVER: f32 = 0.9_f32;
 
 /// Output of a single-parcel Emanuel CAPE calculation.

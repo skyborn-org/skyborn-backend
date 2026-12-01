@@ -9,6 +9,7 @@
 use std::mem::MaybeUninit;
 
 use rayon::prelude::*;
+use skyborn_core::fast_math::fast_ln_f64_hp;
 use skyborn_core::{BackendFloat, PAR_WORK_THRESHOLD};
 
 /// Missing-value configuration shared across `int2p` and `isentropic` kernels.
@@ -119,13 +120,15 @@ fn interpolate_linear(x_hi: f64, x_lo: f64, p_target: f64, p_hi: f64, p_lo: f64)
 
 #[inline]
 fn interpolate_log(x_hi: f64, x_lo: f64, p_target: f64, p_hi: f64, p_lo: f64) -> f64 {
-    x_lo + ((x_hi - x_lo) / (p_hi.ln() - p_lo.ln())) * (p_target.ln() - p_lo.ln())
+    let ln_lo = fast_ln_f64_hp(p_lo);
+    x_lo + ((x_hi - x_lo) / (fast_ln_f64_hp(p_hi) - ln_lo)) * (fast_ln_f64_hp(p_target) - ln_lo)
 }
 
 /// Preserves the archived `DINT2P` low-end log extrapolation convention from `int2p_kernels.f90`.
 #[inline]
 fn extrapolate_log_low_compat(x_hi: f64, x_lo: f64, p_target: f64, p_hi: f64, p_lo: f64) -> f64 {
-    x_lo + ((x_lo - x_hi) / (p_lo.ln() - p_hi.ln())) * (p_target.ln() - p_hi.ln())
+    let ln_hi = fast_ln_f64_hp(p_hi);
+    x_lo + ((x_lo - x_hi) / (fast_ln_f64_hp(p_lo) - ln_hi)) * (fast_ln_f64_hp(p_target) - ln_hi)
 }
 
 #[inline]
@@ -288,6 +291,113 @@ impl F64OutSlot for MaybeUninit<f64> {
 
 const STACK_NLEV_CAP: usize = 256;
 
+#[inline(always)]
+fn eval_desc_monotonic<S: F64OutSlot>(
+    ppout: &[f64],
+    xxout: &mut [S],
+    p_valid: &[f64],
+    x_valid: &[f64],
+    linlog: i32,
+    xmsg: f64,
+    reverse_output: bool,
+) {
+    let nvalid = p_valid.len();
+    let npout = ppout.len();
+    let p_top = p_valid[0];
+    let p_bot = p_valid[nvalid - 1];
+    let loglin = linlog.abs();
+
+    let mut cursor = 0usize;
+    let mut cached_idx = usize::MAX;
+    let mut cached_ln_hi = 0.0_f64;
+    let mut cached_ln_lo = 0.0_f64;
+
+    let mut step = |dst_idx: usize| {
+        let p_target = ppout[dst_idx];
+        let val = if p_target == xmsg {
+            xmsg
+        } else if p_target > p_top {
+            if linlog < 0 {
+                interpolate_value(x_valid[0], x_valid[1], p_target, p_top, p_valid[1], loglin)
+            } else {
+                xmsg
+            }
+        } else if p_target < p_bot {
+            if linlog < 0 {
+                if loglin == 1 {
+                    interpolate_value(
+                        x_valid[nvalid - 2],
+                        x_valid[nvalid - 1],
+                        p_target,
+                        p_valid[nvalid - 2],
+                        p_bot,
+                        loglin,
+                    )
+                } else {
+                    extrapolate_log_low_compat(
+                        x_valid[nvalid - 2],
+                        x_valid[nvalid - 1],
+                        p_target,
+                        p_valid[nvalid - 2],
+                        p_bot,
+                    )
+                }
+            } else {
+                xmsg
+            }
+        } else if p_target == p_top {
+            x_valid[0]
+        } else if p_target == p_bot {
+            x_valid[nvalid - 1]
+        } else if p_target > p_valid[cursor] {
+            eval_point_desc(p_target, p_valid, x_valid, linlog, xmsg)
+        } else {
+            while cursor + 2 < nvalid && p_valid[cursor + 1] > p_target {
+                cursor += 1;
+            }
+            let p_hi = p_valid[cursor];
+            let p_lo = p_valid[cursor + 1];
+            if p_target == p_hi {
+                x_valid[cursor]
+            } else if p_target == p_lo {
+                x_valid[cursor + 1]
+            } else if p_target < p_hi && p_target > p_lo {
+                if loglin == 1 {
+                    interpolate_linear(x_valid[cursor], x_valid[cursor + 1], p_target, p_hi, p_lo)
+                } else {
+                    if cursor != cached_idx {
+                        if cached_idx != usize::MAX && cursor == cached_idx + 1 {
+                            cached_ln_hi = cached_ln_lo;
+                            cached_ln_lo = fast_ln_f64_hp(p_lo);
+                        } else {
+                            cached_ln_hi = fast_ln_f64_hp(p_hi);
+                            cached_ln_lo = fast_ln_f64_hp(p_lo);
+                        }
+                        cached_idx = cursor;
+                    }
+                    let x_hi = x_valid[cursor];
+                    let x_lo = x_valid[cursor + 1];
+                    x_lo + ((x_hi - x_lo) / (cached_ln_hi - cached_ln_lo))
+                        * (fast_ln_f64_hp(p_target) - cached_ln_lo)
+                }
+            } else {
+                eval_point_desc(p_target, p_valid, x_valid, linlog, xmsg)
+            }
+        };
+        xxout[dst_idx].put(val);
+    };
+
+    if reverse_output {
+        for dst_idx in (0..npout).rev() {
+            step(dst_idx);
+        }
+    } else {
+        for dst_idx in 0..npout {
+            step(dst_idx);
+        }
+    }
+}
+
 fn dinterp_pressure_1d_impl<S: F64OutSlot>(
     ppin: &[f64],
     xxin: &[f64],
@@ -314,9 +424,26 @@ fn dinterp_pressure_1d_impl<S: F64OutSlot>(
     let reverse_input = ppin[0] < ppin[1];
     let reverse_output = npout > 1 && ppout[0] < ppout[1];
 
+    // Fast zero-copy path when input is already descending and contains no `xmsg`.
+    if !reverse_input && !ppin.contains(&xmsg) && !xxin.contains(&xmsg) {
+        if npout >= PAR_WORK_THRESHOLD {
+            xxout.par_iter_mut().enumerate().for_each(|(dst_idx, slot)| {
+                let p_target = ppout[dst_idx];
+                slot.put(if p_target == xmsg {
+                    xmsg
+                } else {
+                    eval_point_desc(p_target, ppin, xxin, linlog, xmsg)
+                });
+            });
+        } else {
+            eval_desc_monotonic(ppout, xxout, ppin, xxin, linlog, xmsg, reverse_output);
+        }
+        return Ok(0);
+    }
+
     let (p_valid_ref, x_valid_ref): (&[f64], &[f64]);
-    let mut p_stack = [0.0_f64; STACK_NLEV_CAP];
-    let mut x_stack = [0.0_f64; STACK_NLEV_CAP];
+    let mut p_stack = [const { MaybeUninit::<f64>::uninit() }; STACK_NLEV_CAP];
+    let mut x_stack = [const { MaybeUninit::<f64>::uninit() }; STACK_NLEV_CAP];
     let mut p_heap = Vec::new();
     let mut x_heap = Vec::new();
     let mut nvalid = 0usize;
@@ -327,8 +454,8 @@ fn dinterp_pressure_1d_impl<S: F64OutSlot>(
                 let p = ppin[i];
                 let x = xxin[i];
                 if p != xmsg && x != xmsg {
-                    p_stack[nvalid] = p;
-                    x_stack[nvalid] = x;
+                    p_stack[nvalid].write(p);
+                    x_stack[nvalid].write(x);
                     nvalid += 1;
                 }
             }
@@ -337,14 +464,17 @@ fn dinterp_pressure_1d_impl<S: F64OutSlot>(
                 let p = ppin[i];
                 let x = xxin[i];
                 if p != xmsg && x != xmsg {
-                    p_stack[nvalid] = p;
-                    x_stack[nvalid] = x;
+                    p_stack[nvalid].write(p);
+                    x_stack[nvalid].write(x);
                     nvalid += 1;
                 }
             }
         }
-        p_valid_ref = &p_stack[..nvalid];
-        x_valid_ref = &x_stack[..nvalid];
+        // SAFETY: `0..nvalid` elements were initialized right above.
+        unsafe {
+            p_valid_ref = std::slice::from_raw_parts(p_stack.as_ptr() as *const f64, nvalid);
+            x_valid_ref = std::slice::from_raw_parts(x_stack.as_ptr() as *const f64, nvalid);
+        }
     } else {
         p_heap.reserve(npin);
         x_heap.reserve(npin);
@@ -379,28 +509,25 @@ fn dinterp_pressure_1d_impl<S: F64OutSlot>(
         return Ok(1000);
     }
 
-    let eval_at_dst = |dst_idx: usize| -> f64 {
-        let p_target = ppout[dst_idx];
-        if p_target == xmsg {
-            xmsg
-        } else {
-            eval_point_desc(p_target, p_valid_ref, x_valid_ref, linlog, xmsg)
-        }
-    };
-
     if npout >= PAR_WORK_THRESHOLD {
         xxout.par_iter_mut().enumerate().for_each(|(dst_idx, slot)| {
-            slot.put(eval_at_dst(dst_idx));
+            let p_target = ppout[dst_idx];
+            slot.put(if p_target == xmsg {
+                xmsg
+            } else {
+                eval_point_desc(p_target, p_valid_ref, x_valid_ref, linlog, xmsg)
+            });
         });
-    } else if reverse_output {
-        for idx_desc in 0..npout {
-            let dst_idx = npout - 1 - idx_desc;
-            xxout[dst_idx].put(eval_at_dst(dst_idx));
-        }
     } else {
-        for (dst_idx, slot) in xxout.iter_mut().enumerate() {
-            slot.put(eval_at_dst(dst_idx));
-        }
+        eval_desc_monotonic(
+            ppout,
+            xxout,
+            p_valid_ref,
+            x_valid_ref,
+            linlog,
+            xmsg,
+            reverse_output,
+        );
     }
 
     Ok(0)
@@ -558,7 +685,8 @@ fn build_1d_pin_plan<P: BackendFloat>(
                 let weight = if loglin == 1 {
                     (p_target - p_lo) / (p_hi - p_lo)
                 } else {
-                    (p_target.ln() - p_lo.ln()) / (p_hi.ln() - p_lo.ln())
+                    (fast_ln_f64_hp(p_target) - fast_ln_f64_hp(p_lo))
+                        / (fast_ln_f64_hp(p_hi) - fast_ln_f64_hp(p_lo))
                 };
                 plans.push(PoutPlan::Interp {
                     idx_hi: valid_indices[0],
@@ -583,10 +711,11 @@ fn build_1d_pin_plan<P: BackendFloat>(
                         low_extrap_compat: false,
                     });
                 } else {
+                    let ln_hi = fast_ln_f64_hp(p_hi);
                     plans.push(PoutPlan::Interp {
                         idx_hi: valid_indices[nvalid - 2],
                         idx_lo: valid_indices[nvalid - 1],
-                        weight: (p_target.ln() - p_hi.ln()) / (p_lo.ln() - p_hi.ln()),
+                        weight: (fast_ln_f64_hp(p_target) - ln_hi) / (fast_ln_f64_hp(p_lo) - ln_hi),
                         low_extrap_compat: true,
                     });
                 }
@@ -601,7 +730,8 @@ fn build_1d_pin_plan<P: BackendFloat>(
             let weight = if loglin == 1 {
                 (p_target - p_lo) / (p_hi - p_lo)
             } else {
-                (p_target.ln() - p_lo.ln()) / (p_hi.ln() - p_lo.ln())
+                let ln_lo = fast_ln_f64_hp(p_lo);
+                (fast_ln_f64_hp(p_target) - ln_lo) / (fast_ln_f64_hp(p_hi) - ln_lo)
             };
             plans.push(PoutPlan::Interp {
                 idx_hi: valid_indices[idx],
@@ -618,6 +748,7 @@ fn build_1d_pin_plan<P: BackendFloat>(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn eval_with_1d_plan<X: BackendFloat, O: BackendFloat>(
     plans: &[PoutPlan],
     valid_indices: &[usize],

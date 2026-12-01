@@ -1,16 +1,20 @@
 //! PyO3 bindings for `skyborn-interp::regrid` (100% parity with `regrid_module.c`).
 
+use std::mem::MaybeUninit;
+
+use numpy::ndarray::IxDyn;
 use numpy::{
-    PyArray1, PyArray2, PyArrayDescrMethods, PyArrayDyn, PyArrayMethods, PyReadonlyArray1,
+    PyArray, PyArray1, PyArray2, PyArrayDescrMethods, PyArrayDyn, PyArrayMethods, PyReadonlyArray1,
     PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArray, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 use skyborn_interp::regrid::{
-    bilinear_regrid_nd as rs_bilinear_regrid_nd,
+    bilinear_regrid_nd_uninit as rs_bilinear_regrid_nd_uninit,
     conservative_latitude_weights as rs_cons_lat_weights,
-    conservative_longitude_weights as rs_cons_lon_weights, conservative_regrid as rs_cons_regrid,
+    conservative_longitude_weights as rs_cons_lon_weights,
+    conservative_regrid_uninit as rs_cons_regrid_uninit,
     nearest_neighbor_indices as rs_nearest_indices, nearest_regrid_apply_bytes,
 };
 
@@ -25,11 +29,7 @@ fn conservative_latitude_weights<'py>(
     let s = src_lat.as_slice()?;
     let t = tgt_lat.as_slice()?;
     let w = rs_cons_lat_weights(s, t).map_err(PyValueError::new_err)?;
-    let arr = PyArray2::from_vec2(
-        py,
-        &w.chunks(s.len()).map(|c| c.to_vec()).collect::<Vec<_>>(),
-    )
-    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let arr = PyArray1::from_vec(py, w).reshape([t.len(), s.len()])?;
     Ok(arr.unbind())
 }
 
@@ -42,11 +42,7 @@ fn conservative_longitude_weights<'py>(
     let s = src_lon.as_slice()?;
     let t = tgt_lon.as_slice()?;
     let w = rs_cons_lon_weights(s, t).map_err(PyValueError::new_err)?;
-    let arr = PyArray2::from_vec2(
-        py,
-        &w.chunks(s.len()).map(|c| c.to_vec()).collect::<Vec<_>>(),
-    )
-    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let arr = PyArray1::from_vec(py, w).reshape([t.len(), s.len()])?;
     Ok(arr.unbind())
 }
 
@@ -91,23 +87,29 @@ fn conservative_regrid<'py>(
     let lw_slice = lw_contig.as_slice().expect("standard layout");
     let aw_slice = aw_contig.as_slice().expect("standard layout");
 
-    let mut out = vec![0.0_f64; outer_size * ntgt_lon * ntgt_lat];
-    maybe_detach(py, out.len(), || {
-        rs_cons_regrid(
-            f_slice,
-            lw_slice,
-            aw_slice,
-            outer_size,
-            nsrc_lon,
-            nsrc_lat,
-            ntgt_lon,
-            ntgt_lat,
-            &mut out,
-        );
-    });
-
-    let py_out = PyArray1::from_vec(py, out).reshape(out_shape)?;
-    Ok(py_out.unbind())
+    let out_len = outer_size * ntgt_lon * ntgt_lat;
+    // SAFETY: `rs_cons_regrid_uninit` initializes all `out_len` elements.
+    unsafe {
+        let py_out = PyArray::<f64, IxDyn>::new(py, IxDyn(&out_shape), false);
+        if out_len > 0 {
+            let out_uninit =
+                std::slice::from_raw_parts_mut(py_out.data() as *mut MaybeUninit<f64>, out_len);
+            maybe_detach(py, out_len, || {
+                rs_cons_regrid_uninit(
+                    f_slice,
+                    lw_slice,
+                    aw_slice,
+                    outer_size,
+                    nsrc_lon,
+                    nsrc_lat,
+                    ntgt_lon,
+                    ntgt_lat,
+                    out_uninit,
+                );
+            });
+        }
+        Ok(py_out.unbind())
+    }
 }
 
 #[pyfunction]
@@ -131,13 +133,20 @@ fn bilinear_regrid<'py>(
     }
     let f_contig = f_arr.as_standard_layout();
     let f_slice = f_contig.as_slice().expect("standard layout");
-    let mut out = vec![0.0_f64; tlon.len() * tlat.len()];
-    maybe_detach(py, out.len(), || {
-        rs_bilinear_regrid_nd(f_slice, slon, slat, tlon, tlat, 1, &mut out)
-    })
-    .map_err(PyValueError::new_err)?;
-    let py_out = PyArray1::from_vec(py, out).reshape([tlon.len(), tlat.len()])?;
-    Ok(py_out.unbind())
+    let out_len = tlon.len() * tlat.len();
+    // SAFETY: `rs_bilinear_regrid_nd_uninit` initializes all `out_len` elements when `Ok(())`.
+    unsafe {
+        let py_out = PyArray2::<f64>::new(py, [tlon.len(), tlat.len()], false);
+        if out_len > 0 {
+            let out_uninit =
+                std::slice::from_raw_parts_mut(py_out.data() as *mut MaybeUninit<f64>, out_len);
+            maybe_detach(py, out_len, || {
+                rs_bilinear_regrid_nd_uninit(f_slice, slon, slat, tlon, tlat, 1, out_uninit)
+            })
+            .map_err(PyValueError::new_err)?;
+        }
+        Ok(py_out.unbind())
+    }
 }
 
 #[pyfunction]
@@ -173,13 +182,20 @@ fn bilinear_regrid_nd<'py>(
 
     let f_contig = f_arr.as_standard_layout();
     let f_slice = f_contig.as_slice().expect("standard layout");
-    let mut out = vec![0.0_f64; outer_size * tlon.len() * tlat.len()];
-    maybe_detach(py, out.len(), || {
-        rs_bilinear_regrid_nd(f_slice, slon, slat, tlon, tlat, outer_size, &mut out)
-    })
-    .map_err(PyValueError::new_err)?;
-    let py_out = PyArray1::from_vec(py, out).reshape(out_shape)?;
-    Ok(py_out.unbind())
+    let out_len = outer_size * tlon.len() * tlat.len();
+    // SAFETY: `rs_bilinear_regrid_nd_uninit` initializes all `out_len` elements when `Ok(())`.
+    unsafe {
+        let py_out = PyArray::<f64, IxDyn>::new(py, IxDyn(&out_shape), false);
+        if out_len > 0 {
+            let out_uninit =
+                std::slice::from_raw_parts_mut(py_out.data() as *mut MaybeUninit<f64>, out_len);
+            maybe_detach(py, out_len, || {
+                rs_bilinear_regrid_nd_uninit(f_slice, slon, slat, tlon, tlat, outer_size, out_uninit)
+            })
+            .map_err(PyValueError::new_err)?;
+        }
+        Ok(py_out.unbind())
+    }
 }
 
 #[pyfunction]

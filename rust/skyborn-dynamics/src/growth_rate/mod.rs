@@ -9,6 +9,7 @@
 
 mod baroc;
 mod barot;
+mod eig;
 mod qz;
 
 #[cfg(test)]
@@ -26,6 +27,8 @@ pub use qz::{epslon, generalized_eig_max_imag, qzhes, qzit, qzval};
 
 use std::f64::consts::PI;
 use std::mem::MaybeUninit;
+
+use eig::{solve_tridiag_mode_fast, FastEigScratch};
 
 use rayon::prelude::*;
 use skyborn_core::PAR_WORK_THRESHOLD;
@@ -124,55 +127,10 @@ impl<T: Send> OutSlot<T> for MaybeUninit<T> {
     }
 }
 
-/// Reusable scratch matrices for solving `n x n` generalized QZ eigenproblems.
-#[derive(Clone, Debug, Default)]
-pub(super) struct QzScratch {
-    n: usize,
-    a: Vec<f64>,
-    b: Vec<f64>,
-    alfr: Vec<f64>,
-    alfi: Vec<f64>,
-    beta: Vec<f64>,
-}
-
-impl QzScratch {
-    pub(super) fn with_order(n: usize) -> Self {
-        let nn = n * n;
-        Self {
-            n,
-            a: vec![0.0; nn],
-            b: vec![0.0; nn],
-            alfr: vec![0.0; n],
-            alfi: vec![0.0; n],
-            beta: vec![0.0; n],
-        }
-    }
-
-    pub(super) fn ensure_order(&mut self, n: usize) {
-        self.n = n;
-        let nn = n * n;
-        if self.a.len() < nn {
-            self.a.resize(nn, 0.0);
-        }
-        if self.b.len() < nn {
-            self.b.resize(nn, 0.0);
-        }
-        if self.alfr.len() < n {
-            self.alfr.resize(n, 0.0);
-        }
-        if self.alfi.len() < n {
-            self.alfi.resize(n, 0.0);
-        }
-        if self.beta.len() < n {
-            self.beta.resize(n, 0.0);
-        }
-    }
-}
-
 /// Scratch buffers used by `dbaroc_growth_rate_1d_impl`, kept disjoint from
 /// profile-interpolation buffers so `solve_one_profile` can borrow both cleanly.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Baroc1dScratch {
+pub(in crate::growth_rate) struct Baroc1dScratch {
     pub(super) dz1: Vec<f64>,
     pub(super) dz2: Vec<f64>,
     pub(super) rho: Vec<f64>,
@@ -185,7 +143,7 @@ pub(super) struct Baroc1dScratch {
     pub(super) b_upper_coeff: Vec<f64>,
     pub(super) growth: Vec<f64>,
     pub(super) growth_smoothed: Vec<f64>,
-    pub(super) qz: QzScratch,
+    pub(super) qz: FastEigScratch,
 }
 
 impl Baroc1dScratch {
@@ -204,7 +162,7 @@ impl Baroc1dScratch {
             b_upper_coeff: Vec::with_capacity(off),
             growth: Vec::with_capacity(wavenumber_count),
             growth_smoothed: Vec::with_capacity(wavenumber_count),
-            qz: QzScratch::with_order(nlev_out),
+            qz: FastEigScratch::with_order(nlev_out),
         }
     }
 }
@@ -215,15 +173,13 @@ impl Baroc1dScratch {
 /// per-wavenumber heap allocations during [`dbaroc_growth_rate_profiles`].
 #[derive(Clone, Debug, Default)]
 pub struct BarocProfileScratch {
-    pub(super) pressure_work: Vec<f64>,
-    pub(super) values_work: Vec<f64>,
     pub(super) u_in_col: Vec<f64>,
     pub(super) t_in_col: Vec<f64>,
     pub(super) p_target_col: Vec<f64>,
     pub(super) u_solver: Vec<f64>,
     pub(super) temperature_solver: Vec<f64>,
     pub(super) theta_solver: Vec<f64>,
-    pub(super) baroc_1d: Baroc1dScratch,
+    pub(in crate::growth_rate) baroc_1d: Baroc1dScratch,
 }
 
 impl BarocProfileScratch {
@@ -231,8 +187,6 @@ impl BarocProfileScratch {
     /// `nlev_out` solver levels, and `wavenumber_count` zonal wavenumber samples.
     pub fn with_capacities(nlev_in: usize, nlev_out: usize, wavenumber_count: usize) -> Self {
         Self {
-            pressure_work: Vec::with_capacity(nlev_in),
-            values_work: Vec::with_capacity(nlev_in),
             u_in_col: Vec::with_capacity(nlev_in),
             t_in_col: Vec::with_capacity(nlev_in),
             p_target_col: Vec::with_capacity(nlev_out),
@@ -266,64 +220,8 @@ pub(super) fn max_non_nan(values: &[f64]) -> Option<f64> {
     }
 }
 
-/// Assembles and solves the tridiagonal generalized eigenproblem `A(k) psi = lambda B(k) psi`
-/// at wavenumber `kval`, returning `Some(max_imag)` when `generalized_eig_max_imag` succeeds.
 #[allow(clippy::too_many_arguments)]
-#[inline]
-fn solve_tridiag_mode_at_k(
-    n_order: usize,
-    u: &[f64],
-    a_diag_linear: &[f64],
-    a_lower_coeff: &[f64],
-    a_upper_coeff: &[f64],
-    b_diag_base: &[f64],
-    b_lower_coeff: &[f64],
-    b_upper_coeff: &[f64],
-    kval: f64,
-    qz: &mut QzScratch,
-) -> Option<f64> {
-    let nn = n_order * n_order;
-    qz.ensure_order(n_order);
-    let a = &mut qz.a[..nn];
-    let b = &mut qz.b[..nn];
-    a.fill(0.0);
-    b.fill(0.0);
-
-    let kval2 = kval * kval;
-    let kval3 = kval2 * kval;
-
-    for n in 0..n_order {
-        let diag = n * n_order + n;
-        a[diag] = kval * a_diag_linear[n] - kval3 * u[n];
-        b[diag] = b_diag_base[n] - kval2;
-    }
-    for n in 0..n_order - 1 {
-        let lower = n * n_order + (n + 1);
-        let upper = (n + 1) * n_order + n;
-        a[lower] = kval * a_lower_coeff[n];
-        a[upper] = kval * a_upper_coeff[n];
-        b[lower] = b_lower_coeff[n];
-        b[upper] = b_upper_coeff[n];
-    }
-
-    let (max_imag, info) = generalized_eig_max_imag(
-        n_order,
-        a,
-        b,
-        &mut qz.alfr[..n_order],
-        &mut qz.alfi[..n_order],
-        &mut qz.beta[..n_order],
-    )
-    .ok()?;
-    if info == 0 {
-        Some(max_imag)
-    } else {
-        None
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn solve_wavenumber_spectrum(
+pub(in crate::growth_rate) fn solve_wavenumber_spectrum(
     n_order: usize,
     u: &[f64],
     a_diag_linear: &[f64],
@@ -334,10 +232,25 @@ pub(super) fn solve_wavenumber_spectrum(
     b_upper_coeff: &[f64],
     wavenumber_factor: f64,
     growth: &mut [f64],
-    qz_seq: Option<&mut QzScratch>,
+    qz_seq: Option<&mut FastEigScratch>,
 ) {
     let nw = growth.len();
     growth.fill(f64::NAN);
+    if nw == 0 {
+        return;
+    }
+
+    // Fast path for k == 0: A(0) = 0, so generalized eigenvalues have zero imaginary part
+    // whenever B(0) is finite and has at least one nonzero entry.
+    let b0_all_finite = b_diag_base.iter().all(|v| v.is_finite())
+        && b_lower_coeff.iter().all(|v| v.is_finite())
+        && b_upper_coeff.iter().all(|v| v.is_finite());
+    let b0_has_nonzero = b_diag_base.iter().any(|&v| v != 0.0)
+        || b_lower_coeff.iter().any(|&v| v != 0.0)
+        || b_upper_coeff.iter().any(|&v| v != 0.0);
+    if b0_all_finite && b0_has_nonzero {
+        growth[0] = 0.0;
+    }
 
     let use_par = qz_seq.is_none()
         && nw >= 2
@@ -347,23 +260,29 @@ pub(super) fn solve_wavenumber_spectrum(
             >= PAR_WORK_THRESHOLD;
 
     if use_par {
-        growth.par_iter_mut().enumerate().for_each_init(
-            || QzScratch::with_order(n_order),
-            |qz, (k, slot)| {
-                let kval = (k as f64) * wavenumber_factor;
-                if let Some(g) = solve_tridiag_mode_at_k(
-                    n_order,
-                    u,
-                    a_diag_linear,
-                    a_lower_coeff,
-                    a_upper_coeff,
-                    b_diag_base,
-                    b_lower_coeff,
-                    b_upper_coeff,
-                    kval,
-                    qz,
-                ) {
-                    *slot = g;
+        let rest = &mut growth[1..];
+        let chunk_k = (rest.len() / 16).clamp(1, 16);
+        rest.par_chunks_mut(chunk_k).enumerate().for_each_init(
+            || FastEigScratch::with_order(n_order),
+            |qz, (chunk_idx, chunk)| {
+                let k_start = 1 + chunk_idx * chunk_k;
+                for (local, slot) in chunk.iter_mut().enumerate() {
+                    let k = k_start + local;
+                    let kval = (k as f64) * wavenumber_factor;
+                    if let Some(g) = solve_tridiag_mode_fast(
+                        n_order,
+                        u,
+                        a_diag_linear,
+                        a_lower_coeff,
+                        a_upper_coeff,
+                        b_diag_base,
+                        b_lower_coeff,
+                        b_upper_coeff,
+                        kval,
+                        qz,
+                    ) {
+                        *slot = g;
+                    }
                 }
             },
         );
@@ -372,13 +291,14 @@ pub(super) fn solve_wavenumber_spectrum(
         let qz = match qz_seq {
             Some(s) => s,
             None => {
-                owned_qz = QzScratch::with_order(n_order);
+                owned_qz = FastEigScratch::with_order(n_order);
                 &mut owned_qz
             }
         };
-        for (k, slot) in growth.iter_mut().enumerate() {
+        for (offset, slot) in growth[1..].iter_mut().enumerate() {
+            let k = 1 + offset;
             let kval = (k as f64) * wavenumber_factor;
-            if let Some(g) = solve_tridiag_mode_at_k(
+            if let Some(g) = solve_tridiag_mode_fast(
                 n_order,
                 u,
                 a_diag_linear,

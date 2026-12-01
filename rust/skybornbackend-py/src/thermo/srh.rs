@@ -9,10 +9,12 @@ use numpy::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use skyborn_thermo::srh::{
-    srh_grid_into_uninit as rs_srh_grid_into_uninit, srh_profile as rs_srh_profile, GridInput3D,
+    srh_grid_with_order as rs_srh_grid_with_order, srh_profile as rs_srh_profile, GridInput3D,
 };
 
 use crate::maybe_detach;
+
+type SrhGridOut = (Py<PyArray2<f64>>, Py<PyArray2<f64>>, Py<PyArray2<f64>>);
 
 enum F64Seq<'py> {
     Borrowed(PyReadonlyArrayDyn<'py, f64>),
@@ -80,6 +82,10 @@ enum F64Grid3D<'py> {
         arr: PyReadonlyArrayDyn<'py, f64>,
         shape: [usize; 3],
     },
+    Broadcast1D {
+        buf: Vec<f64>,
+        shape: [usize; 3],
+    },
     OwnedFortran {
         buf: Vec<f64>,
         shape: [usize; 3],
@@ -92,7 +98,21 @@ impl<'py> F64Grid3D<'py> {
         match self {
             Self::BorrowedFortran { shape, .. }
             | Self::BorrowedCOrder { shape, .. }
+            | Self::Broadcast1D { shape, .. }
             | Self::OwnedFortran { shape, .. } => *shape,
+        }
+    }
+
+    #[inline]
+    fn is_c_order(&self) -> bool {
+        matches!(self, Self::BorrowedCOrder { .. })
+    }
+
+    #[inline]
+    fn as_height_1d(&self) -> Option<&[f64]> {
+        match self {
+            Self::Broadcast1D { buf, .. } => Some(buf.as_slice()),
+            _ => None,
         }
     }
 
@@ -108,6 +128,7 @@ impl<'py> F64Grid3D<'py> {
             Self::BorrowedCOrder { arr, .. } => {
                 GridInput3D::COrder(arr.as_slice().expect("validated C-contiguous"))
             }
+            Self::Broadcast1D { .. } => GridInput3D::Fortran(&[]),
             Self::OwnedFortran { buf, .. } => GridInput3D::Fortran(buf.as_slice()),
         }
     }
@@ -130,10 +151,28 @@ fn pack_3d_f_order<T: Copy + Into<f64>>(arr: &numpy::ndarray::ArrayViewD<'_, T>)
     out
 }
 
+fn try_extract_broadcast_1d<T: Copy + Into<f64>>(
+    arr: &numpy::ndarray::ArrayViewD<'_, T>,
+    strides: &[isize],
+    shape: [usize; 3],
+) -> Option<Vec<f64>> {
+    if strides.len() == 3 && strides[1] == 0 && strides[2] == 0 && shape[1] > 0 && shape[2] > 0 {
+        let v3 = arr.view().into_dimensionality::<Ix3>().ok()?;
+        let mut buf = Vec::with_capacity(shape[0]);
+        for k in 0..shape[0] {
+            buf.push(v3[[k, 0, 0]].into());
+        }
+        Some(buf)
+    } else {
+        None
+    }
+}
+
 fn extract_f64_3d<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     ndim_err: &str,
+    allow_broadcast_1d: bool,
 ) -> PyResult<F64Grid3D<'py>> {
     if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
         if arr.ndim() != 3 {
@@ -147,6 +186,11 @@ fn extract_f64_3d<'py>(
         if arr.is_c_contiguous() && arr.as_slice().is_ok() {
             return Ok(F64Grid3D::BorrowedCOrder { arr, shape });
         }
+        if allow_broadcast_1d {
+            if let Some(buf) = try_extract_broadcast_1d(&arr.as_array(), arr.strides(), shape) {
+                return Ok(F64Grid3D::Broadcast1D { buf, shape });
+            }
+        }
         let buf = pack_3d_f_order(&arr.as_array());
         return Ok(F64Grid3D::OwnedFortran { buf, shape });
     }
@@ -156,6 +200,11 @@ fn extract_f64_3d<'py>(
         }
         let s = arr32.shape();
         let shape = [s[0], s[1], s[2]];
+        if allow_broadcast_1d {
+            if let Some(buf) = try_extract_broadcast_1d(&arr32.as_array(), arr32.strides(), shape) {
+                return Ok(F64Grid3D::Broadcast1D { buf, shape });
+            }
+        }
         let buf = pack_3d_f_order(&arr32.as_array());
         return Ok(F64Grid3D::OwnedFortran { buf, shape });
     }
@@ -178,6 +227,12 @@ fn extract_f64_3d<'py>(
         Ok(F64Grid3D::BorrowedFortran { arr, shape })
     } else if arr.is_c_contiguous() && arr.as_slice().is_ok() {
         Ok(F64Grid3D::BorrowedCOrder { arr, shape })
+    } else if allow_broadcast_1d {
+        if let Some(buf) = try_extract_broadcast_1d(&arr.as_array(), arr.strides(), shape) {
+            return Ok(F64Grid3D::Broadcast1D { buf, shape });
+        }
+        let buf = pack_3d_f_order(&arr.as_array());
+        Ok(F64Grid3D::OwnedFortran { buf, shape })
     } else {
         let buf = pack_3d_f_order(&arr.as_array());
         Ok(F64Grid3D::OwnedFortran { buf, shape })
@@ -185,14 +240,11 @@ fn extract_f64_3d<'py>(
 }
 
 #[inline]
-unsafe fn raw_uninit_mut<'a, T: numpy::Element, D: numpy::ndarray::Dimension>(
-    arr: &'a Bound<'_, numpy::PyArray<T, D>>,
-    len: usize,
-) -> &'a mut [MaybeUninit<T>] {
+unsafe fn ptr_uninit_mut<'a, T>(ptr: *mut T, len: usize) -> &'a mut [MaybeUninit<T>] {
     if len == 0 {
         &mut []
     } else {
-        std::slice::from_raw_parts_mut(arr.data() as *mut MaybeUninit<T>, len)
+        std::slice::from_raw_parts_mut(ptr as *mut MaybeUninit<T>, len)
     }
 }
 
@@ -245,11 +297,11 @@ fn srh_grid<'py>(
     bottom: f64,
     storm_u: f64,
     storm_v: f64,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray2<f64>>, Py<PyArray2<f64>>)> {
+) -> PyResult<SrhGridOut> {
     const NDIM_ERR: &str = "height, u, and v must be 3D arrays";
-    let h = extract_f64_3d(py, height, NDIM_ERR)?;
-    let ua = extract_f64_3d(py, u, NDIM_ERR)?;
-    let va = extract_f64_3d(py, v, NDIM_ERR)?;
+    let h = extract_f64_3d(py, height, NDIM_ERR, true)?;
+    let ua = extract_f64_3d(py, u, NDIM_ERR, false)?;
+    let va = extract_f64_3d(py, v, NDIM_ERR, false)?;
 
     let hs = h.shape();
     if ua.shape() != hs || va.shape() != hs {
@@ -263,22 +315,37 @@ fn srh_grid<'py>(
         .checked_mul(ncols)
         .ok_or_else(|| PyValueError::new_err("grid dimensions overflow"))?;
 
+    let c_order_out = ua.is_c_order() && va.is_c_order();
+    let h_1d = h.as_height_1d();
     let h_g = h.as_grid_input();
     let u_g = ua.as_grid_input();
     let v_g = va.as_grid_input();
 
-    let pos_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], true) };
-    let neg_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], true) };
-    let tot_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], true) };
+    let pos_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out) };
+    let neg_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out) };
+    let tot_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out) };
 
     unsafe {
-        let pos_raw = raw_uninit_mut(&pos_arr, ncols);
-        let neg_raw = raw_uninit_mut(&neg_arr, ncols);
-        let tot_raw = raw_uninit_mut(&tot_arr, ncols);
+        let pos_raw = ptr_uninit_mut(pos_arr.data(), ncols);
+        let neg_raw = ptr_uninit_mut(neg_arr.data(), ncols);
+        let tot_raw = ptr_uninit_mut(tot_arr.data(), ncols);
         maybe_detach(py, total, || {
-            rs_srh_grid_into_uninit(
-                nlev, nlat, nlon, h_g, u_g, v_g, depth, bottom, storm_u, storm_v, pos_raw,
-                neg_raw, tot_raw,
+            rs_srh_grid_with_order(
+                nlev,
+                nlat,
+                nlon,
+                h_1d,
+                h_g,
+                u_g,
+                v_g,
+                depth,
+                bottom,
+                storm_u,
+                storm_v,
+                c_order_out,
+                pos_raw,
+                neg_raw,
+                tot_raw,
             )
         })
         .map_err(PyValueError::new_err)?;

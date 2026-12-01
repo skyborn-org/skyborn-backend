@@ -6,9 +6,7 @@ use std::mem::MaybeUninit;
 use rayon::prelude::*;
 use skyborn_core::PAR_WORK_THRESHOLD;
 
-use super::barot::{
-    apply_centered_running_mean_unchecked, interp_pressure_profile_no_extrap_with_scratch,
-};
+use super::barot::{apply_centered_running_mean_unchecked, PreparedSourcePressure};
 use super::{
     max_non_nan, solve_wavenumber_spectrum, Baroc1dScratch, BarocProfileScratch, OutSlot,
     ProfileMatrixView, GAS_CONSTANT_DRY, KAPPA, REFERENCE_PRESSURE_PA, WAVENUMBER_STEP,
@@ -111,37 +109,45 @@ fn dbaroc_growth_rate_1d_impl(
         scratch.rho[i] = pressure[i] / (GAS_CONSTANT_DRY * temperature[i]);
     }
     for i in 0..off {
-        scratch.nz[i] =
-            -((theta[i + 1] - theta[i]) * (1.0 / (scratch.rho[i] * theta[i])));
+        scratch.nz[i] = -((theta[i + 1] - theta[i]) / (scratch.rho[i] * theta[i]));
     }
 
     let dz2 = &scratch.dz2;
-    let nz = &scratch.nz;
-
-    scratch.a_diag_linear[0] = beta
-        + u[0] * f2 / dz2[0] * (-1.0 / nz[0])
-        - f2 / dz2[0] * ((u[1] - u[0]) / nz[0]);
-    scratch.b_diag_base[0] = f2 / dz2[0] * (-1.0 / nz[0]);
-    scratch.a_upper_coeff[0] = u[0] * f2 / (dz2[0] * nz[0]);
-    scratch.b_upper_coeff[0] = f2 / (dz2[0] * nz[0]);
-
-    for n in 1..off {
-        scratch.a_lower_coeff[n - 1] = u[n] * f2 / (dz2[n] * nz[n - 1]);
-        scratch.a_upper_coeff[n] = u[n] * f2 / (dz2[n] * nz[n]);
-        scratch.a_diag_linear[n] = beta
-            + u[n] * f2 / dz2[n] * (-1.0 / nz[n - 1] - 1.0 / nz[n])
-            - f2 / dz2[n] * (((u[n - 1] - u[n]) / nz[n - 1]) - ((u[n] - u[n + 1]) / nz[n]));
-        scratch.b_lower_coeff[n - 1] = f2 / (dz2[n] * nz[n - 1]);
-        scratch.b_upper_coeff[n] = f2 / (dz2[n] * nz[n]);
-        scratch.b_diag_base[n] = f2 / dz2[n] * (-1.0 / nz[n - 1] - 1.0 / nz[n]);
+    let inv_nz = &mut scratch.rho; // Reuse `rho[..off]` for `1.0 / nz[i]`
+    for i in 0..off {
+        inv_nz[i] = 1.0 / scratch.nz[i];
     }
 
-    scratch.a_lower_coeff[off - 1] = u[off] * f2 / (dz2[off] * nz[off - 1]);
-    scratch.b_lower_coeff[off - 1] = f2 / (dz2[off] * nz[off - 1]);
+    let f2_d0 = f2 / dz2[0];
+    let inv_nz0 = inv_nz[0];
+    scratch.a_diag_linear[0] =
+        beta + u[0] * f2_d0 * (-inv_nz0) - f2_d0 * ((u[1] - u[0]) * inv_nz0);
+    scratch.b_diag_base[0] = f2_d0 * (-inv_nz0);
+    scratch.a_upper_coeff[0] = u[0] * f2_d0 * inv_nz0;
+    scratch.b_upper_coeff[0] = f2_d0 * inv_nz0;
+
+    for n in 1..off {
+        let f2_dn = f2 / dz2[n];
+        let inv_nzm = inv_nz[n - 1];
+        let inv_nzp = inv_nz[n];
+        scratch.a_lower_coeff[n - 1] = u[n] * f2_dn * inv_nzm;
+        scratch.a_upper_coeff[n] = u[n] * f2_dn * inv_nzp;
+        scratch.a_diag_linear[n] = beta
+            + u[n] * f2_dn * (-inv_nzm - inv_nzp)
+            - f2_dn * (((u[n - 1] - u[n]) * inv_nzm) - ((u[n] - u[n + 1]) * inv_nzp));
+        scratch.b_lower_coeff[n - 1] = f2_dn * inv_nzm;
+        scratch.b_upper_coeff[n] = f2_dn * inv_nzp;
+        scratch.b_diag_base[n] = f2_dn * (-inv_nzm - inv_nzp);
+    }
+
+    let f2_dlast = f2 / dz2[off];
+    let inv_nzlast = inv_nz[off - 1];
+    scratch.a_lower_coeff[off - 1] = u[off] * f2_dlast * inv_nzlast;
+    scratch.b_lower_coeff[off - 1] = f2_dlast * inv_nzlast;
     scratch.a_diag_linear[off] = beta
-        + u[off] * f2 / dz2[off] * (-1.0 / nz[off - 1])
-        - f2 / dz2[off] * ((u[off - 1] - u[off]) / nz[off - 1]);
-    scratch.b_diag_base[off] = f2 / dz2[off] * (-1.0 / nz[off - 1]);
+        + u[off] * f2_dlast * (-inv_nzlast)
+        - f2_dlast * ((u[off - 1] - u[off]) * inv_nzlast);
+    scratch.b_diag_base[off] = f2_dlast * (-inv_nzlast);
 
     let wavenumber_factor = if wavenumber_mode == 1 {
         WAVENUMBER_STEP
@@ -220,11 +226,10 @@ fn solve_one_profile(
     col: usize,
     u_input: &ProfileMatrixView<'_>,
     temperature_input: &ProfileMatrixView<'_>,
-    source_pressure: &[f64],
+    prep_source: &PreparedSourcePressure,
     target_pressure: &ProfileMatrixView<'_>,
     f_cor: f64,
     beta: f64,
-    interp_kind: i32,
     smooth_window: i32,
     wavenumber_mode: i32,
     wavenumber_count: i32,
@@ -260,30 +265,15 @@ fn solve_one_profile(
     };
 
     scratch.u_solver.resize(nlev_out, 0.0);
-    let interp_u = interp_pressure_profile_no_extrap_with_scratch(
-        source_pressure,
-        u_src,
-        p_target,
-        interp_kind,
-        &mut scratch.u_solver,
-        &mut scratch.pressure_work,
-        &mut scratch.values_work,
-    );
-    if interp_u != 0 {
-        return (f64::NAN, 100);
-    }
-
     scratch.temperature_solver.resize(nlev_out, 0.0);
-    let interp_t = interp_pressure_profile_no_extrap_with_scratch(
-        source_pressure,
+    let interp_err = prep_source.interp_pair_no_extrap(
+        u_src,
         t_src,
         p_target,
-        interp_kind,
+        &mut scratch.u_solver,
         &mut scratch.temperature_solver,
-        &mut scratch.pressure_work,
-        &mut scratch.values_work,
     );
-    if interp_t != 0 {
+    if interp_err != 0 {
         return (f64::NAN, 100);
     }
 
@@ -353,6 +343,15 @@ fn dbaroc_growth_rate_profiles_impl<G: OutSlot<f64>, I: OutSlot<i32>>(
         return Ok(());
     }
 
+    let prep_source = PreparedSourcePressure::new(source_pressure, interp_kind);
+    if !prep_source.valid {
+        for (g_slot, i_slot) in growth.iter_mut().zip(ier.iter_mut()) {
+            g_slot.put(f64::NAN);
+            i_slot.put(100);
+        }
+        return Ok(());
+    }
+
     let nw = usize::try_from(wavenumber_count).unwrap_or(0);
     let work_per_profile = nw
         .max(1)
@@ -361,31 +360,37 @@ fn dbaroc_growth_rate_profiles_impl<G: OutSlot<f64>, I: OutSlot<i32>>(
     let total_work = nprofile.saturating_mul(work_per_profile);
 
     if nprofile >= 4 && total_work >= PAR_WORK_THRESHOLD {
+        let chunk_cols = (nprofile / 64).clamp(1, 8);
         growth
-            .par_iter_mut()
-            .zip(ier.par_iter_mut())
+            .par_chunks_mut(chunk_cols)
+            .zip(ier.par_chunks_mut(chunk_cols))
             .enumerate()
             .for_each_init(
                 || BarocProfileScratch::with_capacities(nlev_in, nlev_out, nw),
-                |scratch, (col, (g_slot, i_slot))| {
-                    let (g, code) = solve_one_profile(
-                        col,
-                        &u_input,
-                        &temperature_input,
-                        source_pressure,
-                        &target_pressure,
-                        f_cor[col],
-                        beta[col],
-                        interp_kind,
-                        smooth_window,
-                        wavenumber_mode,
-                        wavenumber_count,
-                        zonal_length[col],
-                        scratch,
-                        false,
-                    );
-                    g_slot.put(g);
-                    i_slot.put(code);
+                |scratch, (chunk_idx, (g_chunk, i_chunk))| {
+                    let col_start = chunk_idx * chunk_cols;
+                    for (local, (g_slot, i_slot)) in
+                        g_chunk.iter_mut().zip(i_chunk.iter_mut()).enumerate()
+                    {
+                        let col = col_start + local;
+                        let (g, code) = solve_one_profile(
+                            col,
+                            &u_input,
+                            &temperature_input,
+                            &prep_source,
+                            &target_pressure,
+                            f_cor[col],
+                            beta[col],
+                            smooth_window,
+                            wavenumber_mode,
+                            wavenumber_count,
+                            zonal_length[col],
+                            scratch,
+                            false,
+                        );
+                        g_slot.put(g);
+                        i_slot.put(code);
+                    }
                 },
             );
     } else {
@@ -396,11 +401,10 @@ fn dbaroc_growth_rate_profiles_impl<G: OutSlot<f64>, I: OutSlot<i32>>(
                 col,
                 &u_input,
                 &temperature_input,
-                source_pressure,
+                &prep_source,
                 &target_pressure,
                 f_cor[col],
                 beta[col],
-                interp_kind,
                 smooth_window,
                 wavenumber_mode,
                 wavenumber_count,

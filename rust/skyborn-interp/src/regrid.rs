@@ -1,8 +1,28 @@
 //! Pure-Rust rectilinear grid regridding kernels (conservative, bilinear, nearest-neighbor).
 
+use std::mem::MaybeUninit;
+
 use rayon::prelude::*;
 use skyborn_core::PAR_WORK_THRESHOLD;
 use std::f64::consts::PI;
+
+trait F64OutSlot: Send + Sync {
+    fn put(&mut self, val: f64);
+}
+
+impl F64OutSlot for f64 {
+    #[inline(always)]
+    fn put(&mut self, val: f64) {
+        *self = val;
+    }
+}
+
+impl F64OutSlot for MaybeUninit<f64> {
+    #[inline(always)]
+    fn put(&mut self, val: f64) {
+        self.write(val);
+    }
+}
 
 fn is_strictly_increasing(values: &[f64]) -> bool {
     values.windows(2).all(|w| w[1] > w[0])
@@ -144,32 +164,839 @@ pub fn conservative_longitude_weights(
     Ok(weights)
 }
 
-fn active_bounds(weights: &[f64], nrows: usize, ncols: usize) -> (Vec<usize>, Vec<usize>) {
-    let mut starts = Vec::with_capacity(nrows);
-    let mut stops = Vec::with_capacity(nrows);
-    for i in 0..nrows {
-        let row = &weights[i * ncols..(i + 1) * ncols];
-        let mut s = ncols;
-        let mut e = 0usize;
-        for (j, &w) in row.iter().enumerate() {
-            if w > 0.0 {
-                if s == ncols {
-                    s = j;
+enum WeightPlan {
+    Sparse {
+        row_off: Vec<usize>,
+        cols: Vec<usize>,
+        vals: Vec<f64>,
+        row_sums: Vec<f64>,
+    },
+    Dense {
+        row_sums: Vec<f64>,
+        lb: Vec<usize>,
+        le: Vec<usize>,
+        has_neg: bool,
+    },
+}
+
+impl WeightPlan {
+    fn build(weights: &[f64], nrows: usize, ncols: usize) -> Self {
+        let mut nnz = 0usize;
+        let mut row_sums = vec![0.0_f64; nrows];
+        let mut has_neg = false;
+        let mut lb = Vec::with_capacity(nrows);
+        let mut le = Vec::with_capacity(nrows);
+        for (i, row) in weights.chunks_exact(ncols).enumerate() {
+            let mut s = ncols;
+            let mut e = 0usize;
+            for (j, &w) in row.iter().enumerate() {
+                if w > 0.0 {
+                    if s == ncols {
+                        s = j;
+                    }
+                    e = j + 1;
+                } else if w < 0.0 {
+                    has_neg = true;
                 }
-                e = j + 1;
+            }
+            if s == ncols {
+                s = 0;
+                e = ncols;
+            }
+            let mut sum = 0.0_f64;
+            for &w in &row[s..e] {
+                sum += w;
+                if w != 0.0 {
+                    nnz += 1;
+                }
+            }
+            row_sums[i] = sum;
+            lb.push(s);
+            le.push(e);
+        }
+
+        // Use sparse CSR when nonzeros inside `[lb[i]..le[i])` are <= 30% of matrix entries.
+        if nnz * 10 <= nrows * ncols * 3 {
+            let mut row_off = Vec::with_capacity(nrows + 1);
+            let mut cols = Vec::with_capacity(nnz);
+            let mut vals = Vec::with_capacity(nnz);
+            row_off.push(0);
+            for (i, row) in weights.chunks_exact(ncols).enumerate() {
+                let s = lb[i];
+                let e = le[i];
+                for (j, &w) in row.iter().enumerate().take(e).skip(s) {
+                    if w != 0.0 {
+                        cols.push(j);
+                        vals.push(w);
+                    }
+                }
+                row_off.push(cols.len());
+            }
+            Self::Sparse {
+                row_off,
+                cols,
+                vals,
+                row_sums,
+            }
+        } else {
+            Self::Dense {
+                row_sums,
+                lb,
+                le,
+                has_neg,
             }
         }
-        if s == ncols {
-            s = 0;
-            e = ncols;
-        }
-        starts.push(s);
-        stops.push(e);
     }
-    (starts, stops)
+}
+
+/// Pass 1 (no NaNs): `tmp_total[lon0..lon1, ntgt_lat] = field[lon0..lon1, nsrc_lat] * lat_weights^T`.
+#[allow(clippy::too_many_arguments)]
+fn pass1_nonan(
+    field_rows: &[f64],
+    lat_weights: &[f64],
+    lat_plan: &WeightPlan,
+    nsrc_lat: usize,
+    ntgt_lat: usize,
+    nlon_chunk: usize,
+    tmp_total_rows: &mut [f64],
+) {
+    match lat_plan {
+        WeightPlan::Sparse {
+            row_off,
+            cols,
+            vals,
+            ..
+        } => {
+            let mut lon = 0usize;
+            while lon + 4 <= nlon_chunk {
+                let r0 = &field_rows[lon * nsrc_lat..(lon + 1) * nsrc_lat];
+                let r1 = &field_rows[(lon + 1) * nsrc_lat..(lon + 2) * nsrc_lat];
+                let r2 = &field_rows[(lon + 2) * nsrc_lat..(lon + 3) * nsrc_lat];
+                let r3 = &field_rows[(lon + 3) * nsrc_lat..(lon + 4) * nsrc_lat];
+                let t_base = lon * ntgt_lat;
+                for itgt_lat in 0..ntgt_lat {
+                    let s = row_off[itgt_lat];
+                    let e = row_off[itgt_lat + 1];
+                    let mut a0 = 0.0_f64;
+                    let mut a1 = 0.0_f64;
+                    let mut a2 = 0.0_f64;
+                    let mut a3 = 0.0_f64;
+                    for p in s..e {
+                        let c = cols[p];
+                        let w = vals[p];
+                        a0 += w * r0[c];
+                        a1 += w * r1[c];
+                        a2 += w * r2[c];
+                        a3 += w * r3[c];
+                    }
+                    tmp_total_rows[t_base + itgt_lat] = a0;
+                    tmp_total_rows[t_base + ntgt_lat + itgt_lat] = a1;
+                    tmp_total_rows[t_base + 2 * ntgt_lat + itgt_lat] = a2;
+                    tmp_total_rows[t_base + 3 * ntgt_lat + itgt_lat] = a3;
+                }
+                lon += 4;
+            }
+            while lon < nlon_chunk {
+                let r0 = &field_rows[lon * nsrc_lat..(lon + 1) * nsrc_lat];
+                let dst = &mut tmp_total_rows[lon * ntgt_lat..(lon + 1) * ntgt_lat];
+                for itgt_lat in 0..ntgt_lat {
+                    let s = row_off[itgt_lat];
+                    let e = row_off[itgt_lat + 1];
+                    let mut acc = 0.0_f64;
+                    for p in s..e {
+                        acc += vals[p] * r0[cols[p]];
+                    }
+                    dst[itgt_lat] = acc;
+                }
+                lon += 1;
+            }
+        }
+        WeightPlan::Dense {
+            lb, le, has_neg, ..
+        } => {
+            if *has_neg {
+                // Keep exact per-row `lb[j]..le[j]` bounds while unrolling 4 longitudes in L1.
+                let mut lon = 0usize;
+                while lon + 4 <= nlon_chunk {
+                    let a0 = &field_rows[lon * nsrc_lat..(lon + 1) * nsrc_lat];
+                    let a1 = &field_rows[(lon + 1) * nsrc_lat..(lon + 2) * nsrc_lat];
+                    let a2 = &field_rows[(lon + 2) * nsrc_lat..(lon + 3) * nsrc_lat];
+                    let a3 = &field_rows[(lon + 3) * nsrc_lat..(lon + 4) * nsrc_lat];
+                    let t_base = lon * ntgt_lat;
+                    for j in 0..ntgt_lat {
+                        let bj = &lat_weights[j * nsrc_lat..(j + 1) * nsrc_lat];
+                        let mut c0 = 0.0_f64;
+                        let mut c1 = 0.0_f64;
+                        let mut c2 = 0.0_f64;
+                        let mut c3 = 0.0_f64;
+                        for k in lb[j]..le[j] {
+                            let w = bj[k];
+                            c0 += a0[k] * w;
+                            c1 += a1[k] * w;
+                            c2 += a2[k] * w;
+                            c3 += a3[k] * w;
+                        }
+                        tmp_total_rows[t_base + j] = c0;
+                        tmp_total_rows[t_base + ntgt_lat + j] = c1;
+                        tmp_total_rows[t_base + 2 * ntgt_lat + j] = c2;
+                        tmp_total_rows[t_base + 3 * ntgt_lat + j] = c3;
+                    }
+                    lon += 4;
+                }
+                while lon < nlon_chunk {
+                    let a0 = &field_rows[lon * nsrc_lat..(lon + 1) * nsrc_lat];
+                    let dst = &mut tmp_total_rows[lon * ntgt_lat..(lon + 1) * ntgt_lat];
+                    for j in 0..ntgt_lat {
+                        let bj = &lat_weights[j * nsrc_lat..(j + 1) * nsrc_lat];
+                        let mut c0 = 0.0_f64;
+                        for k in lb[j]..le[j] {
+                            c0 += a0[k] * bj[k];
+                        }
+                        dst[j] = c0;
+                    }
+                    lon += 1;
+                }
+                return;
+            }
+            // Register-tiled 4x4 microkernel: 4 field rows x 4 lat_weights rows (all weights outside lb..le are 0).
+            let mut lon = 0usize;
+            while lon + 4 <= nlon_chunk {
+                let a0 = &field_rows[lon * nsrc_lat..(lon + 1) * nsrc_lat];
+                let a1 = &field_rows[(lon + 1) * nsrc_lat..(lon + 2) * nsrc_lat];
+                let a2 = &field_rows[(lon + 2) * nsrc_lat..(lon + 3) * nsrc_lat];
+                let a3 = &field_rows[(lon + 3) * nsrc_lat..(lon + 4) * nsrc_lat];
+                let t_base = lon * ntgt_lat;
+
+                let mut j = 0usize;
+                while j + 4 <= ntgt_lat {
+                    let b0 = &lat_weights[j * nsrc_lat..(j + 1) * nsrc_lat];
+                    let b1 = &lat_weights[(j + 1) * nsrc_lat..(j + 2) * nsrc_lat];
+                    let b2 = &lat_weights[(j + 2) * nsrc_lat..(j + 3) * nsrc_lat];
+                    let b3 = &lat_weights[(j + 3) * nsrc_lat..(j + 4) * nsrc_lat];
+                    let k_start = lb[j].min(lb[j + 1]).min(lb[j + 2]).min(lb[j + 3]);
+                    let k_end = le[j].max(le[j + 1]).max(le[j + 2]).max(le[j + 3]);
+                    let mut c00 = 0.0_f64;
+                    let mut c01 = 0.0_f64;
+                    let mut c02 = 0.0_f64;
+                    let mut c03 = 0.0_f64;
+                    let mut c10 = 0.0_f64;
+                    let mut c11 = 0.0_f64;
+                    let mut c12 = 0.0_f64;
+                    let mut c13 = 0.0_f64;
+                    let mut c20 = 0.0_f64;
+                    let mut c21 = 0.0_f64;
+                    let mut c22 = 0.0_f64;
+                    let mut c23 = 0.0_f64;
+                    let mut c30 = 0.0_f64;
+                    let mut c31 = 0.0_f64;
+                    let mut c32 = 0.0_f64;
+                    let mut c33 = 0.0_f64;
+                    for k in k_start..k_end {
+                        let av0 = a0[k];
+                        let av1 = a1[k];
+                        let av2 = a2[k];
+                        let av3 = a3[k];
+                        let bv0 = b0[k];
+                        let bv1 = b1[k];
+                        let bv2 = b2[k];
+                        let bv3 = b3[k];
+                        c00 += av0 * bv0;
+                        c01 += av0 * bv1;
+                        c02 += av0 * bv2;
+                        c03 += av0 * bv3;
+                        c10 += av1 * bv0;
+                        c11 += av1 * bv1;
+                        c12 += av1 * bv2;
+                        c13 += av1 * bv3;
+                        c20 += av2 * bv0;
+                        c21 += av2 * bv1;
+                        c22 += av2 * bv2;
+                        c23 += av2 * bv3;
+                        c30 += av3 * bv0;
+                        c31 += av3 * bv1;
+                        c32 += av3 * bv2;
+                        c33 += av3 * bv3;
+                    }
+                    tmp_total_rows[t_base + j] = c00;
+                    tmp_total_rows[t_base + j + 1] = c01;
+                    tmp_total_rows[t_base + j + 2] = c02;
+                    tmp_total_rows[t_base + j + 3] = c03;
+                    tmp_total_rows[t_base + ntgt_lat + j] = c10;
+                    tmp_total_rows[t_base + ntgt_lat + j + 1] = c11;
+                    tmp_total_rows[t_base + ntgt_lat + j + 2] = c12;
+                    tmp_total_rows[t_base + ntgt_lat + j + 3] = c13;
+                    tmp_total_rows[t_base + 2 * ntgt_lat + j] = c20;
+                    tmp_total_rows[t_base + 2 * ntgt_lat + j + 1] = c21;
+                    tmp_total_rows[t_base + 2 * ntgt_lat + j + 2] = c22;
+                    tmp_total_rows[t_base + 2 * ntgt_lat + j + 3] = c23;
+                    tmp_total_rows[t_base + 3 * ntgt_lat + j] = c30;
+                    tmp_total_rows[t_base + 3 * ntgt_lat + j + 1] = c31;
+                    tmp_total_rows[t_base + 3 * ntgt_lat + j + 2] = c32;
+                    tmp_total_rows[t_base + 3 * ntgt_lat + j + 3] = c33;
+                    j += 4;
+                }
+                while j < ntgt_lat {
+                    let bj = &lat_weights[j * nsrc_lat..(j + 1) * nsrc_lat];
+                    let mut c0 = 0.0_f64;
+                    let mut c1 = 0.0_f64;
+                    let mut c2 = 0.0_f64;
+                    let mut c3 = 0.0_f64;
+                    for k in lb[j]..le[j] {
+                        let w = bj[k];
+                        c0 += a0[k] * w;
+                        c1 += a1[k] * w;
+                        c2 += a2[k] * w;
+                        c3 += a3[k] * w;
+                    }
+                    tmp_total_rows[t_base + j] = c0;
+                    tmp_total_rows[t_base + ntgt_lat + j] = c1;
+                    tmp_total_rows[t_base + 2 * ntgt_lat + j] = c2;
+                    tmp_total_rows[t_base + 3 * ntgt_lat + j] = c3;
+                    j += 1;
+                }
+                lon += 4;
+            }
+            while lon < nlon_chunk {
+                let a0 = &field_rows[lon * nsrc_lat..(lon + 1) * nsrc_lat];
+                let dst = &mut tmp_total_rows[lon * ntgt_lat..(lon + 1) * ntgt_lat];
+                for j in 0..ntgt_lat {
+                    let bj = &lat_weights[j * nsrc_lat..(j + 1) * nsrc_lat];
+                    let mut c0 = 0.0_f64;
+                    for k in lb[j]..le[j] {
+                        c0 += a0[k] * bj[k];
+                    }
+                    dst[j] = c0;
+                }
+                lon += 1;
+            }
+        }
+    }
+}
+
+/// Pass 2 (no NaNs): `out[tgt0..tgt1, ntgt_lat] = lon_weights[tgt0..tgt1, nsrc_lon] * tmp_total[nsrc_lon, ntgt_lat]`.
+#[allow(clippy::too_many_arguments)]
+fn pass2_nonan<S: F64OutSlot>(
+    tmp_total: &[f64],
+    lon_weights: &[f64],
+    lon_plan: &WeightPlan,
+    lat_sums: &[f64],
+    nsrc_lon: usize,
+    ntgt_lat: usize,
+    tgt_start: usize,
+    tgt_count: usize,
+    out_rows: &mut [S],
+    row_scratch: &mut Vec<f64>,
+) {
+    let normalize_write = |dst: &mut [S], acc: &[f64], lon_sum: f64| {
+        for (slot, (&val, &lat_sum)) in dst.iter_mut().zip(acc.iter().zip(lat_sums.iter())) {
+            let denom = lon_sum * lat_sum;
+            slot.put(if denom > 0.0 { val / denom } else { f64::NAN });
+        }
+    };
+
+    match lon_plan {
+        WeightPlan::Sparse {
+            row_off,
+            cols,
+            vals,
+            row_sums,
+        } => {
+            if row_scratch.len() < ntgt_lat {
+                row_scratch.resize(ntgt_lat, 0.0);
+            }
+            let acc = &mut row_scratch[..ntgt_lat];
+            for local_i in 0..tgt_count {
+                let itgt_lon = tgt_start + local_i;
+                let s = row_off[itgt_lon];
+                let e = row_off[itgt_lon + 1];
+                let dst = &mut out_rows[local_i * ntgt_lat..(local_i + 1) * ntgt_lat];
+                if s == e {
+                    for slot in dst.iter_mut() {
+                        slot.put(f64::NAN);
+                    }
+                    continue;
+                }
+                let c0 = cols[s];
+                let w0 = vals[s];
+                let src0 = &tmp_total[c0 * ntgt_lat..(c0 + 1) * ntgt_lat];
+                for j in 0..ntgt_lat {
+                    acc[j] = w0 * src0[j];
+                }
+                let mut p = s + 1;
+                while p + 1 < e {
+                    let ca = cols[p];
+                    let wa = vals[p];
+                    let cb = cols[p + 1];
+                    let wb = vals[p + 1];
+                    let sa = &tmp_total[ca * ntgt_lat..(ca + 1) * ntgt_lat];
+                    let sb = &tmp_total[cb * ntgt_lat..(cb + 1) * ntgt_lat];
+                    for j in 0..ntgt_lat {
+                        acc[j] += wa * sa[j] + wb * sb[j];
+                    }
+                    p += 2;
+                }
+                if p < e {
+                    let ca = cols[p];
+                    let wa = vals[p];
+                    let sa = &tmp_total[ca * ntgt_lat..(ca + 1) * ntgt_lat];
+                    for j in 0..ntgt_lat {
+                        acc[j] += wa * sa[j];
+                    }
+                }
+                normalize_write(dst, acc, row_sums[itgt_lon]);
+            }
+        }
+        WeightPlan::Dense {
+            row_sums,
+            lb,
+            le,
+            has_neg,
+        } => {
+            if *has_neg {
+                if row_scratch.len() < ntgt_lat {
+                    row_scratch.resize(ntgt_lat, 0.0);
+                }
+                let acc = &mut row_scratch[..ntgt_lat];
+                for local_i in 0..tgt_count {
+                    let itgt_lon = tgt_start + local_i;
+                    let w0 = &lon_weights[itgt_lon * nsrc_lon..(itgt_lon + 1) * nsrc_lon];
+                    let ls0 = row_sums[itgt_lon];
+                    let dst = &mut out_rows[local_i * ntgt_lat..(local_i + 1) * ntgt_lat];
+                    acc.fill(0.0);
+                    for k in lb[itgt_lon]..le[itgt_lon] {
+                        let wk = w0[k];
+                        let src = &tmp_total[k * ntgt_lat..(k + 1) * ntgt_lat];
+                        for j in 0..ntgt_lat {
+                            acc[j] += wk * src[j];
+                        }
+                    }
+                    normalize_write(dst, acc, ls0);
+                }
+                return;
+            }
+            // Register-tiled 4x8 microkernel over `(4 target lon rows) x (8 target lat cols)`.
+            const NR: usize = 8;
+            let mut local_i = 0usize;
+            while local_i + 4 <= tgt_count {
+                let i0 = tgt_start + local_i;
+                let w0 = &lon_weights[i0 * nsrc_lon..(i0 + 1) * nsrc_lon];
+                let w1 = &lon_weights[(i0 + 1) * nsrc_lon..(i0 + 2) * nsrc_lon];
+                let w2 = &lon_weights[(i0 + 2) * nsrc_lon..(i0 + 3) * nsrc_lon];
+                let w3 = &lon_weights[(i0 + 3) * nsrc_lon..(i0 + 4) * nsrc_lon];
+                let k_start = lb[i0].min(lb[i0 + 1]).min(lb[i0 + 2]).min(lb[i0 + 3]);
+                let k_end = le[i0].max(le[i0 + 1]).max(le[i0 + 2]).max(le[i0 + 3]);
+                let ls0 = row_sums[i0];
+                let ls1 = row_sums[i0 + 1];
+                let ls2 = row_sums[i0 + 2];
+                let ls3 = row_sums[i0 + 3];
+
+                let mut j = 0usize;
+                while j + NR <= ntgt_lat {
+                    let mut c0 = [0.0_f64; NR];
+                    let mut c1 = [0.0_f64; NR];
+                    let mut c2 = [0.0_f64; NR];
+                    let mut c3 = [0.0_f64; NR];
+                    for k in k_start..k_end {
+                        let a0 = w0[k];
+                        let a1 = w1[k];
+                        let a2 = w2[k];
+                        let a3 = w3[k];
+                        let b = &tmp_total[k * ntgt_lat + j..k * ntgt_lat + j + NR];
+                        for lane in 0..NR {
+                            let bv = b[lane];
+                            c0[lane] += a0 * bv;
+                            c1[lane] += a1 * bv;
+                            c2[lane] += a2 * bv;
+                            c3[lane] += a3 * bv;
+                        }
+                    }
+                    let d_base = local_i * ntgt_lat + j;
+                    for lane in 0..NR {
+                        let lat_s = lat_sums[j + lane];
+                        let d0 = ls0 * lat_s;
+                        let d1 = ls1 * lat_s;
+                        let d2 = ls2 * lat_s;
+                        let d3 = ls3 * lat_s;
+                        out_rows[d_base + lane].put(if d0 > 0.0 { c0[lane] / d0 } else { f64::NAN });
+                        out_rows[d_base + ntgt_lat + lane]
+                            .put(if d1 > 0.0 { c1[lane] / d1 } else { f64::NAN });
+                        out_rows[d_base + 2 * ntgt_lat + lane]
+                            .put(if d2 > 0.0 { c2[lane] / d2 } else { f64::NAN });
+                        out_rows[d_base + 3 * ntgt_lat + lane]
+                            .put(if d3 > 0.0 { c3[lane] / d3 } else { f64::NAN });
+                    }
+                    j += NR;
+                }
+                while j < ntgt_lat {
+                    let mut c0 = 0.0_f64;
+                    let mut c1 = 0.0_f64;
+                    let mut c2 = 0.0_f64;
+                    let mut c3 = 0.0_f64;
+                    for k in k_start..k_end {
+                        let bv = tmp_total[k * ntgt_lat + j];
+                        c0 += w0[k] * bv;
+                        c1 += w1[k] * bv;
+                        c2 += w2[k] * bv;
+                        c3 += w3[k] * bv;
+                    }
+                    let lat_s = lat_sums[j];
+                    let d_base = local_i * ntgt_lat + j;
+                    out_rows[d_base]
+                        .put(if ls0 * lat_s > 0.0 { c0 / (ls0 * lat_s) } else { f64::NAN });
+                    out_rows[d_base + ntgt_lat]
+                        .put(if ls1 * lat_s > 0.0 { c1 / (ls1 * lat_s) } else { f64::NAN });
+                    out_rows[d_base + 2 * ntgt_lat]
+                        .put(if ls2 * lat_s > 0.0 { c2 / (ls2 * lat_s) } else { f64::NAN });
+                    out_rows[d_base + 3 * ntgt_lat]
+                        .put(if ls3 * lat_s > 0.0 { c3 / (ls3 * lat_s) } else { f64::NAN });
+                    j += 1;
+                }
+                local_i += 4;
+            }
+            while local_i < tgt_count {
+                let itgt_lon = tgt_start + local_i;
+                let w0 = &lon_weights[itgt_lon * nsrc_lon..(itgt_lon + 1) * nsrc_lon];
+                let ls0 = row_sums[itgt_lon];
+                let dst = &mut out_rows[local_i * ntgt_lat..(local_i + 1) * ntgt_lat];
+                if row_scratch.len() < ntgt_lat {
+                    row_scratch.resize(ntgt_lat, 0.0);
+                }
+                let acc = &mut row_scratch[..ntgt_lat];
+                acc.fill(0.0);
+                for k in lb[itgt_lon]..le[itgt_lon] {
+                    let wk = w0[k];
+                    let src = &tmp_total[k * ntgt_lat..(k + 1) * ntgt_lat];
+                    for j in 0..ntgt_lat {
+                        acc[j] += wk * src[j];
+                    }
+                }
+                normalize_write(dst, acc, ls0);
+                local_i += 1;
+            }
+        }
+    }
+}
+
+/// Pass 1 & Pass 2 when a frame contains NaNs: uses branchless `f_val` + `f_mask` buffers.
+#[allow(clippy::too_many_arguments)]
+fn run_frame_with_nans<S: F64OutSlot>(
+    field_slice: &[f64],
+    lon_weights: &[f64],
+    lat_weights: &[f64],
+    lon_plan: &WeightPlan,
+    lat_plan: &WeightPlan,
+    nsrc_lon: usize,
+    nsrc_lat: usize,
+    ntgt_lon: usize,
+    ntgt_lat: usize,
+    out_slice: &mut [S],
+    f_val: &mut Vec<f64>,
+    f_mask: &mut Vec<f64>,
+    tmp_total: &mut Vec<f64>,
+    tmp_count: &mut Vec<f64>,
+    acc_buf: &mut Vec<f64>,
+    cnt_buf: &mut Vec<f64>,
+) {
+    let src_plane = nsrc_lon * nsrc_lat;
+    let tmp_plane = nsrc_lon * ntgt_lat;
+    f_val.resize(src_plane, 0.0);
+    f_mask.resize(src_plane, 0.0);
+    tmp_total.resize(tmp_plane, 0.0);
+    tmp_count.resize(tmp_plane, 0.0);
+
+    for i in 0..src_plane {
+        let v = field_slice[i];
+        let valid = !v.is_nan();
+        f_val[i] = if valid { v } else { 0.0 };
+        f_mask[i] = if valid { 1.0 } else { 0.0 };
+    }
+
+    match lat_plan {
+        WeightPlan::Sparse {
+            row_off,
+            cols,
+            vals,
+            ..
+        } => {
+            for isrc_lon in 0..nsrc_lon {
+                let vr = &f_val[isrc_lon * nsrc_lat..(isrc_lon + 1) * nsrc_lat];
+                let mr = &f_mask[isrc_lon * nsrc_lat..(isrc_lon + 1) * nsrc_lat];
+                let dst_t = &mut tmp_total[isrc_lon * ntgt_lat..(isrc_lon + 1) * ntgt_lat];
+                let dst_c = &mut tmp_count[isrc_lon * ntgt_lat..(isrc_lon + 1) * ntgt_lat];
+                for itgt_lat in 0..ntgt_lat {
+                    let s = row_off[itgt_lat];
+                    let e = row_off[itgt_lat + 1];
+                    let mut tot = 0.0_f64;
+                    let mut cnt = 0.0_f64;
+                    for p in s..e {
+                        let c = cols[p];
+                        let w = vals[p];
+                        tot += w * vr[c];
+                        cnt += w * mr[c];
+                    }
+                    dst_t[itgt_lat] = tot;
+                    dst_c[itgt_lat] = cnt;
+                }
+            }
+        }
+        WeightPlan::Dense { lb, le, .. } => {
+            pass1_nonan(
+                f_val,
+                lat_weights,
+                lat_plan,
+                nsrc_lat,
+                ntgt_lat,
+                nsrc_lon,
+                tmp_total,
+            );
+            // Compute tmp_count using the same dense bounds
+            for isrc_lon in 0..nsrc_lon {
+                let mr = &f_mask[isrc_lon * nsrc_lat..(isrc_lon + 1) * nsrc_lat];
+                let dst_c = &mut tmp_count[isrc_lon * ntgt_lat..(isrc_lon + 1) * ntgt_lat];
+                for itgt_lat in 0..ntgt_lat {
+                    let lw = &lat_weights[itgt_lat * nsrc_lat..(itgt_lat + 1) * nsrc_lat];
+                    let mut cnt = 0.0_f64;
+                    for k in lb[itgt_lat]..le[itgt_lat] {
+                        cnt += lw[k] * mr[k];
+                    }
+                    dst_c[itgt_lat] = cnt;
+                }
+            }
+        }
+    }
+
+    acc_buf.resize(ntgt_lat, 0.0);
+    cnt_buf.resize(ntgt_lat, 0.0);
+    match lon_plan {
+        WeightPlan::Sparse {
+            row_off,
+            cols,
+            vals,
+            ..
+        } => {
+            for itgt_lon in 0..ntgt_lon {
+                let s = row_off[itgt_lon];
+                let e = row_off[itgt_lon + 1];
+                let dst = &mut out_slice[itgt_lon * ntgt_lat..(itgt_lon + 1) * ntgt_lat];
+                if s == e {
+                    for slot in dst.iter_mut() {
+                        slot.put(f64::NAN);
+                    }
+                    continue;
+                }
+                acc_buf.fill(0.0);
+                cnt_buf.fill(0.0);
+                for p in s..e {
+                    let c = cols[p];
+                    let w = vals[p];
+                    let st = &tmp_total[c * ntgt_lat..(c + 1) * ntgt_lat];
+                    let sc = &tmp_count[c * ntgt_lat..(c + 1) * ntgt_lat];
+                    for j in 0..ntgt_lat {
+                        acc_buf[j] += w * st[j];
+                        cnt_buf[j] += w * sc[j];
+                    }
+                }
+                for j in 0..ntgt_lat {
+                    let c = cnt_buf[j];
+                    dst[j].put(if c > 0.0 { acc_buf[j] / c } else { f64::NAN });
+                }
+            }
+        }
+        WeightPlan::Dense { lb, le, .. } => {
+            for itgt_lon in 0..ntgt_lon {
+                let lw = &lon_weights[itgt_lon * nsrc_lon..(itgt_lon + 1) * nsrc_lon];
+                let dst = &mut out_slice[itgt_lon * ntgt_lat..(itgt_lon + 1) * ntgt_lat];
+                acc_buf.fill(0.0);
+                cnt_buf.fill(0.0);
+                for isrc_lon in lb[itgt_lon]..le[itgt_lon] {
+                    let w = lw[isrc_lon];
+                    let st = &tmp_total[isrc_lon * ntgt_lat..(isrc_lon + 1) * ntgt_lat];
+                    let sc = &tmp_count[isrc_lon * ntgt_lat..(isrc_lon + 1) * ntgt_lat];
+                    for j in 0..ntgt_lat {
+                        acc_buf[j] += w * st[j];
+                        cnt_buf[j] += w * sc[j];
+                    }
+                }
+                for j in 0..ntgt_lat {
+                    let c = cnt_buf[j];
+                    dst[j].put(if c > 0.0 { acc_buf[j] / c } else { f64::NAN });
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn conservative_regrid_impl<S: F64OutSlot>(
+    field: &[f64],
+    lon_weights: &[f64],
+    lat_weights: &[f64],
+    outer_size: usize,
+    nsrc_lon: usize,
+    nsrc_lat: usize,
+    ntgt_lon: usize,
+    ntgt_lat: usize,
+    out: &mut [S],
+) {
+    if outer_size == 0 || ntgt_lon == 0 || ntgt_lat == 0 {
+        return;
+    }
+    if nsrc_lon == 0 || nsrc_lat == 0 {
+        for slot in out.iter_mut() {
+            slot.put(f64::NAN);
+        }
+        return;
+    }
+
+    let src_plane = nsrc_lon * nsrc_lat;
+    let tmp_plane = nsrc_lon * ntgt_lat;
+    let tgt_plane = ntgt_lon * ntgt_lat;
+    let lon_plan = WeightPlan::build(lon_weights, ntgt_lon, nsrc_lon);
+    let lat_plan = WeightPlan::build(lat_weights, ntgt_lat, nsrc_lat);
+    let lat_sums = match &lat_plan {
+        WeightPlan::Sparse { row_sums, .. } | WeightPlan::Dense { row_sums, .. } => {
+            row_sums.as_slice()
+        }
+    };
+
+    // Fast batched 2D-parallel path when `outer_size` is moderate (e.g. 1..=16) and there are
+    // enough work items to saturate all cores evenly across both Pass 1 and Pass 2.
+    let work_est = outer_size * (src_plane + tgt_plane);
+    let all_no_nan = work_est >= PAR_WORK_THRESHOLD
+        && outer_size <= 24
+        && !field[..outer_size * src_plane]
+            .par_chunks(src_plane)
+            .any(|frame| frame.iter().any(|v| v.is_nan()));
+
+    if all_no_nan && work_est >= PAR_WORK_THRESHOLD {
+        let mut tmp_all = vec![0.0_f64; outer_size * tmp_plane];
+        let lon_block = (nsrc_lon / 4).clamp(16, 64);
+        let tgt_block = (ntgt_lon / 4).clamp(16, 64);
+
+        // Pass 1 across all `(frame, lon_block)` tiles in parallel
+        tmp_all
+            .par_chunks_mut(tmp_plane)
+            .zip(field[..outer_size * src_plane].par_chunks(src_plane))
+            .for_each(|(tmp_frame, field_frame)| {
+                tmp_frame
+                    .par_chunks_mut(lon_block * ntgt_lat)
+                    .zip(field_frame.par_chunks(lon_block * nsrc_lat))
+                    .for_each(|(tmp_chunk, f_chunk)| {
+                        let nlon = tmp_chunk.len() / ntgt_lat;
+                        pass1_nonan(
+                            f_chunk,
+                            lat_weights,
+                            &lat_plan,
+                            nsrc_lat,
+                            ntgt_lat,
+                            nlon,
+                            tmp_chunk,
+                        );
+                    });
+            });
+
+        // Pass 2 across all `(frame, tgt_lon_block)` tiles in parallel
+        out[..outer_size * tgt_plane]
+            .par_chunks_mut(tgt_plane)
+            .zip(tmp_all.par_chunks(tmp_plane))
+            .for_each(|(out_frame, tmp_frame)| {
+                out_frame
+                    .par_chunks_mut(tgt_block * ntgt_lat)
+                    .enumerate()
+                    .for_each_init(Vec::new, |row_scratch, (b_idx, out_chunk)| {
+                        let tgt_start = b_idx * tgt_block;
+                        let tgt_count = out_chunk.len() / ntgt_lat;
+                        pass2_nonan(
+                            tmp_frame,
+                            lon_weights,
+                            &lon_plan,
+                            lat_sums,
+                            nsrc_lon,
+                            ntgt_lat,
+                            tgt_start,
+                            tgt_count,
+                            out_chunk,
+                            row_scratch,
+                        );
+                    });
+            });
+        return;
+    }
+
+    #[derive(Default)]
+    struct FrameScratch {
+        f_val: Vec<f64>,
+        f_mask: Vec<f64>,
+        tmp_total: Vec<f64>,
+        tmp_count: Vec<f64>,
+        acc_buf: Vec<f64>,
+        cnt_buf: Vec<f64>,
+    }
+
+    let run_frame = |st: &mut FrameScratch, (field_slice, out_slice): (&[f64], &mut [S])| {
+        if !field_slice.iter().any(|v| v.is_nan()) {
+            st.tmp_total.resize(tmp_plane, 0.0);
+            pass1_nonan(
+                field_slice,
+                lat_weights,
+                &lat_plan,
+                nsrc_lat,
+                ntgt_lat,
+                nsrc_lon,
+                &mut st.tmp_total,
+            );
+            pass2_nonan(
+                &st.tmp_total,
+                lon_weights,
+                &lon_plan,
+                lat_sums,
+                nsrc_lon,
+                ntgt_lat,
+                0,
+                ntgt_lon,
+                out_slice,
+                &mut st.acc_buf,
+            );
+        } else {
+            run_frame_with_nans(
+                field_slice,
+                lon_weights,
+                lat_weights,
+                &lon_plan,
+                &lat_plan,
+                nsrc_lon,
+                nsrc_lat,
+                ntgt_lon,
+                ntgt_lat,
+                out_slice,
+                &mut st.f_val,
+                &mut st.f_mask,
+                &mut st.tmp_total,
+                &mut st.tmp_count,
+                &mut st.acc_buf,
+                &mut st.cnt_buf,
+            );
+        }
+    };
+
+    if outer_size >= 2 && outer_size * tgt_plane >= PAR_WORK_THRESHOLD {
+        field[..outer_size * src_plane]
+            .par_chunks(src_plane)
+            .zip(out[..outer_size * tgt_plane].par_chunks_mut(tgt_plane))
+            .for_each_init(FrameScratch::default, run_frame);
+    } else {
+        let mut st = FrameScratch::default();
+        for pair in field[..outer_size * src_plane]
+            .chunks(src_plane)
+            .zip(out[..outer_size * tgt_plane].chunks_mut(tgt_plane))
+        {
+            run_frame(&mut st, pair);
+        }
+    }
 }
 
 /// NaN-aware separable 2-pass conservative regridding over `(outer, nsrc_lon, nsrc_lat)`.
+#[allow(clippy::too_many_arguments)]
 pub fn conservative_regrid(
     field: &[f64],
     lon_weights: &[f64],
@@ -181,80 +1008,43 @@ pub fn conservative_regrid(
     ntgt_lat: usize,
     out: &mut [f64],
 ) {
-    let src_plane = nsrc_lon * nsrc_lat;
-    let tmp_plane = nsrc_lon * ntgt_lat;
-    let tgt_plane = ntgt_lon * ntgt_lat;
-    let (lon_start, lon_stop) = active_bounds(lon_weights, ntgt_lon, nsrc_lon);
-    let (lat_start, lat_stop) = active_bounds(lat_weights, ntgt_lat, nsrc_lat);
+    conservative_regrid_impl(
+        field,
+        lon_weights,
+        lat_weights,
+        outer_size,
+        nsrc_lon,
+        nsrc_lat,
+        ntgt_lon,
+        ntgt_lat,
+        out,
+    );
+}
 
-    let run_slice = |(tmp_total, tmp_count): &mut (Vec<f64>, Vec<f64>),
-                     (field_slice, out_slice): (&[f64], &mut [f64])| {
-        for isrc_lon in 0..nsrc_lon {
-            let field_row = &field_slice[isrc_lon * nsrc_lat..];
-            for itgt_lat in 0..ntgt_lat {
-                let lat_row = &lat_weights[itgt_lat * nsrc_lat..];
-                let lb = lat_start[itgt_lat];
-                let le = lat_stop[itgt_lat];
-                let mut total = 0.0_f64;
-                let mut count = 0.0_f64;
-                for isrc_lat in lb..le {
-                    let v = field_row[isrc_lat];
-                    if !v.is_nan() {
-                        let w = lat_row[isrc_lat];
-                        total += w * v;
-                        count += w;
-                    }
-                }
-                let tidx = isrc_lon * ntgt_lat + itgt_lat;
-                tmp_total[tidx] = total;
-                tmp_count[tidx] = count;
-            }
-        }
-
-        for itgt_lon in 0..ntgt_lon {
-            let lon_row = &lon_weights[itgt_lon * nsrc_lon..];
-            let lb = lon_start[itgt_lon];
-            let le = lon_stop[itgt_lon];
-            let out_row = &mut out_slice[itgt_lon * ntgt_lat..(itgt_lon + 1) * ntgt_lat];
-            out_row.fill(0.0);
-            let mut cnt_acc = vec![0.0_f64; ntgt_lat];
-            for isrc_lon in lb..le {
-                let w = lon_row[isrc_lon];
-                let src_t = &tmp_total[isrc_lon * ntgt_lat..(isrc_lon + 1) * ntgt_lat];
-                let src_c = &tmp_count[isrc_lon * ntgt_lat..(isrc_lon + 1) * ntgt_lat];
-                for itgt_lat in 0..ntgt_lat {
-                    out_row[itgt_lat] += w * src_t[itgt_lat];
-                    cnt_acc[itgt_lat] += w * src_c[itgt_lat];
-                }
-            }
-            for itgt_lat in 0..ntgt_lat {
-                let c = cnt_acc[itgt_lat];
-                out_row[itgt_lat] = if c > 0.0 {
-                    out_row[itgt_lat] / c
-                } else {
-                    f64::NAN
-                };
-            }
-        }
-    };
-
-    if outer_size >= 2 && outer_size * tgt_plane >= PAR_WORK_THRESHOLD {
-        field[..outer_size * src_plane]
-            .par_chunks(src_plane)
-            .zip(out[..outer_size * tgt_plane].par_chunks_mut(tgt_plane))
-            .for_each_init(
-                || (vec![0.0_f64; tmp_plane], vec![0.0_f64; tmp_plane]),
-                run_slice,
-            );
-    } else {
-        let mut st = (vec![0.0_f64; tmp_plane], vec![0.0_f64; tmp_plane]);
-        for pair in field[..outer_size * src_plane]
-            .chunks(src_plane)
-            .zip(out[..outer_size * tgt_plane].chunks_mut(tgt_plane))
-        {
-            run_slice(&mut st, pair);
-        }
-    }
+/// NaN-aware separable 2-pass conservative regridding writing directly into uninitialized memory.
+#[allow(clippy::too_many_arguments)]
+pub fn conservative_regrid_uninit(
+    field: &[f64],
+    lon_weights: &[f64],
+    lat_weights: &[f64],
+    outer_size: usize,
+    nsrc_lon: usize,
+    nsrc_lat: usize,
+    ntgt_lon: usize,
+    ntgt_lat: usize,
+    out: &mut [MaybeUninit<f64>],
+) {
+    conservative_regrid_impl(
+        field,
+        lon_weights,
+        lat_weights,
+        outer_size,
+        nsrc_lon,
+        nsrc_lat,
+        ntgt_lon,
+        ntgt_lat,
+        out,
+    );
 }
 
 #[inline]
@@ -283,15 +1073,14 @@ fn bracket_clamped(x: f64, values: &[f64]) -> Result<(usize, f64), String> {
     Ok((lo, (x - values[lo]) / denom))
 }
 
-/// Bilinear interpolation on rectilinear `(..., nsrc_lon, nsrc_lat)` grids with precomputed 1D brackets.
-pub fn bilinear_regrid_nd(
+fn bilinear_regrid_nd_impl<S: F64OutSlot>(
     field: &[f64],
     src_lon: &[f64],
     src_lat: &[f64],
     tgt_lon: &[f64],
     tgt_lat: &[f64],
     outer_size: usize,
-    out: &mut [f64],
+    out: &mut [S],
 ) -> Result<(), String> {
     let nsrc_lon = src_lon.len();
     let nsrc_lat = src_lat.len();
@@ -323,7 +1112,7 @@ pub fn bilinear_regrid_nd(
     let src_plane = nsrc_lon * nsrc_lat;
     let tgt_plane = ntgt_lon * ntgt_lat;
 
-    let run_slice = |(field_slice, out_slice): (&[f64], &mut [f64])| {
+    let run_slice = |(field_slice, out_slice): (&[f64], &mut [S])| {
         for (ilon, &(l_left, l_frac)) in lon_b.iter().enumerate() {
             let l_right = if nsrc_lon > 1 { l_left + 1 } else { l_left };
             let r0 = &field_slice[l_left * nsrc_lat..(l_left + 1) * nsrc_lat];
@@ -337,7 +1126,7 @@ pub fn bilinear_regrid_nd(
                 let v11 = r1[a_right];
                 let v0 = v00 + l_frac * (v10 - v00);
                 let v1 = v01 + l_frac * (v11 - v01);
-                out_row[ilat] = v0 + a_frac * (v1 - v0);
+                out_row[ilat].put(v0 + a_frac * (v1 - v0));
             }
         }
     };
@@ -357,6 +1146,32 @@ pub fn bilinear_regrid_nd(
     }
 
     Ok(())
+}
+
+/// Bilinear interpolation on rectilinear `(..., nsrc_lon, nsrc_lat)` grids with precomputed 1D brackets.
+pub fn bilinear_regrid_nd(
+    field: &[f64],
+    src_lon: &[f64],
+    src_lat: &[f64],
+    tgt_lon: &[f64],
+    tgt_lat: &[f64],
+    outer_size: usize,
+    out: &mut [f64],
+) -> Result<(), String> {
+    bilinear_regrid_nd_impl(field, src_lon, src_lat, tgt_lon, tgt_lat, outer_size, out)
+}
+
+/// Bilinear interpolation writing directly into uninitialized memory.
+pub fn bilinear_regrid_nd_uninit(
+    field: &[f64],
+    src_lon: &[f64],
+    src_lat: &[f64],
+    tgt_lon: &[f64],
+    tgt_lat: &[f64],
+    outer_size: usize,
+    out: &mut [MaybeUninit<f64>],
+) -> Result<(), String> {
+    bilinear_regrid_nd_impl(field, src_lon, src_lat, tgt_lon, tgt_lat, outer_size, out)
 }
 
 /// Spherical great-circle nearest-neighbor flat source indices for `(ntgt_lon * ntgt_lat)`.
@@ -491,6 +1306,218 @@ mod tests {
         bilinear_regrid_nd(&f, &lon, &lat, &lon, &lat, 1, &mut out_b).unwrap();
         for (&a, &b) in f.iter().zip(out_b.iter()) {
             assert!((a - b).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn conservative_sparse_dense_and_nan_parity() {
+        // Test both sparse (radian) and dense (degree-aliased) weights with and without NaNs.
+        let nsrc_lon = 24;
+        let nsrc_lat = 13;
+        let ntgt_lon = 12;
+        let ntgt_lat = 7;
+
+        let slon_rad: Vec<f64> = (0..nsrc_lon)
+            .map(|i| (i as f64) * (2.0 * PI / nsrc_lon as f64))
+            .collect();
+        let slat_rad: Vec<f64> = (0..nsrc_lat)
+            .map(|i| -1.5 + (i as f64) * (3.0 / (nsrc_lat - 1) as f64))
+            .collect();
+        let tlon_rad: Vec<f64> = (0..ntgt_lon)
+            .map(|i| (i as f64) * (2.0 * PI / ntgt_lon as f64))
+            .collect();
+        let tlat_rad: Vec<f64> = (0..ntgt_lat)
+            .map(|i| -1.4 + (i as f64) * (2.8 / (ntgt_lat - 1) as f64))
+            .collect();
+
+        let wl_sparse = conservative_latitude_weights(&slat_rad, &tlat_rad).unwrap();
+        let wx_sparse = conservative_longitude_weights(&slon_rad, &tlon_rad).unwrap();
+
+        // Dense valid non-negative weights (e.g. wide overlapping bins / smoothing)
+        let mut wl_dense = vec![0.0_f64; ntgt_lat * nsrc_lat];
+        for ity in 0..ntgt_lat {
+            for isy in 0..nsrc_lat {
+                if (ity + isy) % 2 == 0 {
+                    wl_dense[ity * nsrc_lat + isy] = 1.0 + (isy as f64) * 0.1;
+                }
+            }
+            let s: f64 = wl_dense[ity * nsrc_lat..(ity + 1) * nsrc_lat].iter().sum();
+            for v in &mut wl_dense[ity * nsrc_lat..(ity + 1) * nsrc_lat] {
+                *v /= s;
+            }
+        }
+        let mut wx_dense = vec![0.0_f64; ntgt_lon * nsrc_lon];
+        for itx in 0..ntgt_lon {
+            for isx in 0..nsrc_lon {
+                if (itx + isx) % 2 == 0 {
+                    wx_dense[itx * nsrc_lon + isx] = 1.0 + (isx as f64) * 0.05;
+                }
+            }
+            let s: f64 = wx_dense[itx * nsrc_lon..(itx + 1) * nsrc_lon].iter().sum();
+            for v in &mut wx_dense[itx * nsrc_lon..(itx + 1) * nsrc_lon] {
+                *v /= s;
+            }
+        }
+
+        let outer = 4;
+        let mut field = vec![0.0_f64; outer * nsrc_lon * nsrc_lat];
+        for (idx, v) in field.iter_mut().enumerate() {
+            *v = ((idx * 17 + 3) % 97) as f64 * 0.25 - 10.0;
+        }
+        field[5] = f64::NAN;
+        field[nsrc_lon * nsrc_lat + 10] = f64::NAN;
+        field[2 * nsrc_lon * nsrc_lat + 30] = f64::NAN;
+
+        let naive = |f: &[f64], wx: &[f64], wl: &[f64]| -> Vec<f64> {
+            let mut out = vec![0.0_f64; outer * ntgt_lon * ntgt_lat];
+            for o in 0..outer {
+                let fs = &f[o * nsrc_lon * nsrc_lat..];
+                let os = &mut out[o * ntgt_lon * ntgt_lat..];
+                for itx in 0..ntgt_lon {
+                    for ity in 0..ntgt_lat {
+                        let mut num = 0.0;
+                        let mut den = 0.0;
+                        for isx in 0..nsrc_lon {
+                            let wxv = wx[itx * nsrc_lon + isx];
+                            if wxv <= 0.0 {
+                                continue;
+                            }
+                            for isy in 0..nsrc_lat {
+                                let wlv = wl[ity * nsrc_lat + isy];
+                                if wlv <= 0.0 {
+                                    continue;
+                                }
+                                let v = fs[isx * nsrc_lat + isy];
+                                if !v.is_nan() {
+                                    let w = wxv * wlv;
+                                    num += w * v;
+                                    den += w;
+                                }
+                            }
+                        }
+                        os[itx * ntgt_lat + ity] = if den > 0.0 { num / den } else { f64::NAN };
+                    }
+                }
+            }
+            out
+        };
+
+        for (name, (wx, wl)) in [("sparse", (wx_sparse, wl_sparse)), ("dense", (wx_dense, wl_dense))] {
+            let expected = naive(&field, &wx, &wl);
+            let mut got = vec![0.0_f64; expected.len()];
+            conservative_regrid(
+                &field, &wx, &wl, outer, nsrc_lon, nsrc_lat, ntgt_lon, ntgt_lat, &mut got,
+            );
+            for (idx, (a, b)) in expected.iter().zip(got.iter()).enumerate() {
+                if a.is_nan() {
+                    assert!(b.is_nan(), "{name} idx={idx} expected NaN got {b}");
+                } else {
+                    assert!((a - b).abs() < 1e-13, "{name} idx={idx} diff: {a} vs {b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conservative_negative_weights_degree_parity() {
+        let slon: Vec<f64> = (0..360).map(|i| i as f64).collect();
+        let slat: Vec<f64> = (0..181).map(|i| -90.0 + i as f64).collect();
+        let tlon: Vec<f64> = (0..180).map(|i| 1.0 + 2.0 * i as f64).collect();
+        let tlat: Vec<f64> = (0..91).map(|i| -88.0 + 2.0 * i as f64).collect();
+
+        let wlon = conservative_longitude_weights(&slon, &tlon).unwrap();
+        let wlat = conservative_latitude_weights(&slat, &tlat).unwrap();
+        assert!(wlat.iter().any(|&w| w < 0.0));
+
+        let outer = 3usize;
+        let nsrc_lon = 360usize;
+        let nsrc_lat = 181usize;
+        let ntgt_lon = 180usize;
+        let ntgt_lat = 91usize;
+        let mut field = vec![0.0_f64; outer * nsrc_lon * nsrc_lat];
+        for (i, v) in field.iter_mut().enumerate() {
+            *v = ((i * 31 + 7) % 113) as f64 * 0.3 - 15.0;
+        }
+        // Frame 2 has NaNs to verify NaN + negative weight parity too.
+        field[2 * nsrc_lon * nsrc_lat + 41] = f64::NAN;
+        field[2 * nsrc_lon * nsrc_lat + 180 * nsrc_lat + 83] = f64::NAN;
+
+        let legacy_ref = |f: &[f64]| -> Vec<f64> {
+            let bounds = |w: &[f64], ncol: usize| -> Vec<(usize, usize)> {
+                w.chunks_exact(ncol)
+                    .map(|row| {
+                        let mut s = ncol;
+                        let mut e = 0usize;
+                        for (j, &v) in row.iter().enumerate() {
+                            if v > 0.0 {
+                                if s == ncol {
+                                    s = j;
+                                }
+                                e = j + 1;
+                            }
+                        }
+                        if s == ncol {
+                            (0, ncol)
+                        } else {
+                            (s, e)
+                        }
+                    })
+                    .collect()
+            };
+            let lon_b = bounds(&wlon, nsrc_lon);
+            let lat_b = bounds(&wlat, nsrc_lat);
+            let mut out = vec![0.0_f64; outer * ntgt_lon * ntgt_lat];
+            for o in 0..outer {
+                let fs = &f[o * nsrc_lon * nsrc_lat..];
+                let os = &mut out[o * ntgt_lon * ntgt_lat..];
+                let mut tmp_t = vec![0.0_f64; nsrc_lon * ntgt_lat];
+                let mut tmp_c = vec![0.0_f64; nsrc_lon * ntgt_lat];
+                for isx in 0..nsrc_lon {
+                    let fr = &fs[isx * nsrc_lat..];
+                    for ity in 0..ntgt_lat {
+                        let (s, e) = lat_b[ity];
+                        let lw = &wlat[ity * nsrc_lat..];
+                        let mut tot = 0.0;
+                        let mut cnt = 0.0;
+                        for isy in s..e {
+                            let val = fr[isy];
+                            if !val.is_nan() {
+                                tot += lw[isy] * val;
+                                cnt += lw[isy];
+                            }
+                        }
+                        tmp_t[isx * ntgt_lat + ity] = tot;
+                        tmp_c[isx * ntgt_lat + ity] = cnt;
+                    }
+                }
+                for itx in 0..ntgt_lon {
+                    let (s, e) = lon_b[itx];
+                    let lw = &wlon[itx * nsrc_lon..];
+                    for ity in 0..ntgt_lat {
+                        let mut tot = 0.0;
+                        let mut cnt = 0.0;
+                        for isx in s..e {
+                            tot += lw[isx] * tmp_t[isx * ntgt_lat + ity];
+                            cnt += lw[isx] * tmp_c[isx * ntgt_lat + ity];
+                        }
+                        os[itx * ntgt_lat + ity] = if cnt > 0.0 { tot / cnt } else { f64::NAN };
+                    }
+                }
+            }
+            out
+        };
+
+        let expected = legacy_ref(&field);
+        let mut got = vec![0.0_f64; expected.len()];
+        conservative_regrid(
+            &field, &wlon, &wlat, outer, nsrc_lon, nsrc_lat, ntgt_lon, ntgt_lat, &mut got,
+        );
+        for (idx, (a, b)) in expected.iter().zip(got.iter()).enumerate() {
+            if a.is_nan() {
+                assert!(b.is_nan(), "idx={idx} expected NaN got {b}");
+            } else {
+                assert!((a - b).abs() < 1e-13, "idx={idx} diff: {a} vs {b}");
+            }
         }
     }
 }

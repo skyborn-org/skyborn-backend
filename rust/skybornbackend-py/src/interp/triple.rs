@@ -1,21 +1,70 @@
 //! PyO3 bindings for `skyborn-interp::triple` (`grid2triple` and `triple2grid1`).
 
-use std::borrow::Cow;
 use std::mem::MaybeUninit;
 
 use numpy::{
-    ndarray::Ix2, PyArray2, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods,
+    ndarray::Ix2, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyReadonlyArrayDyn, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use skyborn_core::PAR_WORK_THRESHOLD;
 use skyborn_interp::triple::{
+    grid2triple_c_in_into_uninit as rs_grid2triple_c_in_into_uninit,
     grid2triple_into_uninit as rs_grid2triple_into_uninit,
-    triple2grid1_into as rs_triple2grid1_into, GRID2TRIPLE_PAR_THRESHOLD,
+    triple2grid1_into_uninit as rs_triple2grid1_into_uninit, GRID2TRIPLE_PAR_THRESHOLD,
     TRIPLE_TRIG_PAR_THRESHOLD,
 };
 
 use crate::maybe_detach;
+
+enum F64Seq<'py> {
+    BorrowedSlice(&'py [f64]),
+    Owned(Vec<f64>),
+}
+
+impl<'py> F64Seq<'py> {
+    #[inline(always)]
+    fn as_slice(&self) -> &[f64] {
+        match self {
+            Self::BorrowedSlice(sl) => sl,
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+fn extract_1d_f64<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    err_msg: &str,
+) -> PyResult<F64Seq<'py>> {
+    if let Ok(arr1) = obj.cast::<PyArray1<f64>>() {
+        // SAFETY: GIL is held across array construction and slice extraction.
+        if let Ok(sl) = unsafe { arr1.as_slice() } {
+            let sl_static: &'py [f64] = unsafe { std::mem::transmute::<&[f64], &'py [f64]>(sl) };
+            return Ok(F64Seq::BorrowedSlice(sl_static));
+        }
+        return Ok(F64Seq::Owned(
+            unsafe { arr1.as_array() }.iter().copied().collect(),
+        ));
+    }
+    if let Ok(arr1) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
+        if let Ok(sl) = arr1.as_slice() {
+            let sl_static: &'py [f64] = unsafe { std::mem::transmute::<&[f64], &'py [f64]>(sl) };
+            return Ok(F64Seq::BorrowedSlice(sl_static));
+        }
+        return Ok(F64Seq::Owned(arr1.as_array().iter().copied().collect()));
+    }
+    let arr = to_f64_dyn(py, obj)?;
+    if arr.ndim() != 1 {
+        return Err(PyValueError::new_err(err_msg.to_string()));
+    }
+    if let Ok(sl) = arr.as_slice() {
+        let sl_static: &'py [f64] = unsafe { std::mem::transmute::<&[f64], &'py [f64]>(sl) };
+        return Ok(F64Seq::BorrowedSlice(sl_static));
+    }
+    Ok(F64Seq::Owned(arr.as_array().iter().copied().collect()))
+}
 
 fn to_f64_dyn<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>) -> PyResult<PyReadonlyArrayDyn<'py, f64>> {
     if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
@@ -27,31 +76,100 @@ fn to_f64_dyn<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>) -> PyResult<PyReado
     arr_obj.extract::<PyReadonlyArrayDyn<'py, f64>>()
 }
 
-fn to_contiguous_1d<'a>(arr: &'a PyReadonlyArrayDyn<'_, f64>) -> Cow<'a, [f64]> {
-    if let Ok(sl) = arr.as_slice() {
-        return Cow::Borrowed(sl);
-    }
-    Cow::Owned(arr.as_array().iter().copied().collect())
+enum F64MatF<'py> {
+    Borrowed2D(PyReadonlyArray2<'py, f64>, usize, usize),
+    BorrowedDyn(PyReadonlyArrayDyn<'py, f64>, usize, usize),
+    Owned(Vec<f64>, usize, usize),
 }
 
-fn to_fortran_2d<'a>(arr: &'a PyReadonlyArrayDyn<'_, f64>) -> Cow<'a, [f64]> {
-    if arr.is_fortran_contiguous() {
-        if let Some(sl) = arr.as_array().reversed_axes().to_slice() {
-            return Cow::Borrowed(sl);
+impl<'py> F64MatF<'py> {
+    #[inline(always)]
+    fn shape(&self) -> (usize, usize) {
+        match self {
+            Self::Borrowed2D(_, mx, ny)
+            | Self::BorrowedDyn(_, mx, ny)
+            | Self::Owned(_, mx, ny) => (*mx, *ny),
         }
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[f64] {
+        match self {
+            Self::Borrowed2D(a, _, _) => a
+                .as_array()
+                .reversed_axes()
+                .to_slice()
+                .expect("validated F-contiguous"),
+            Self::BorrowedDyn(a, _, _) => a
+                .as_array()
+                .reversed_axes()
+                .to_slice()
+                .expect("validated F-contiguous"),
+            Self::Owned(v, _, _) => v.as_slice(),
+        }
+    }
+}
+
+fn transpose_c_to_f(src: &[f64], mx: usize, ny: usize) -> Vec<f64> {
+    let mut out = vec![0.0_f64; mx * ny];
+    const TILE: usize = 16;
+    for m0 in (0..mx).step_by(TILE) {
+        let m1 = (m0 + TILE).min(mx);
+        for n0 in (0..ny).step_by(TILE) {
+            let n1 = (n0 + TILE).min(ny);
+            for m in m0..m1 {
+                for n in n0..n1 {
+                    out[n * mx + m] = src[m * ny + n];
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_2d_f<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    err_msg: &str,
+) -> PyResult<F64MatF<'py>> {
+    if let Ok(arr2) = obj.extract::<PyReadonlyArray2<'py, f64>>() {
+        let (mx, ny) = (arr2.shape()[0], arr2.shape()[1]);
+        if arr2.is_fortran_contiguous() && arr2.as_array().reversed_axes().to_slice().is_some() {
+            return Ok(F64MatF::Borrowed2D(arr2, mx, ny));
+        }
+        if arr2.is_c_contiguous() {
+            if let Ok(c_sl) = arr2.as_slice() {
+                return Ok(F64MatF::Owned(transpose_c_to_f(c_sl, mx, ny), mx, ny));
+            }
+        }
+        let v2 = arr2.as_array();
+        let mut out = Vec::with_capacity(mx * ny);
+        for n in 0..ny {
+            for m in 0..mx {
+                out.push(v2[[m, n]]);
+            }
+        }
+        return Ok(F64MatF::Owned(out, mx, ny));
+    }
+    let arr = to_f64_dyn(py, obj)?;
+    if arr.ndim() != 2 {
+        return Err(PyValueError::new_err(err_msg.to_string()));
+    }
+    let (mx, ny) = (arr.shape()[0], arr.shape()[1]);
+    if arr.is_fortran_contiguous() && arr.as_array().reversed_axes().to_slice().is_some() {
+        return Ok(F64MatF::BorrowedDyn(arr, mx, ny));
     }
     let v2 = arr
         .as_array()
         .into_dimensionality::<Ix2>()
         .expect("caller verified ndim == 2");
-    let (mx, ny) = (v2.shape()[0], v2.shape()[1]);
     let mut out = Vec::with_capacity(mx * ny);
     for n in 0..ny {
         for m in 0..mx {
             out.push(v2[[m, n]]);
         }
     }
-    Cow::Owned(out)
+    Ok(F64MatF::Owned(out, mx, ny))
 }
 
 /// Pack a 2D rectilinear grid `(mx, ny)` into a Fortran-order `(mx * ny, 3)`
@@ -64,26 +182,69 @@ fn grid2triple<'py>(
     z: &Bound<'py, PyAny>,
     zmsg: f64,
 ) -> PyResult<(Py<PyArray2<f64>>, i32)> {
-    let x_arr = to_f64_dyn(py, x)?;
-    let y_arr = to_f64_dyn(py, y)?;
-    let z_arr = to_f64_dyn(py, z)?;
+    let err_msg = "grid2triple expects x(1D), y(1D), z(2D)";
+    let xs = extract_1d_f64(py, x, err_msg)?;
+    let ys = extract_1d_f64(py, y, err_msg)?;
+    let x_sl = xs.as_slice();
+    let y_sl = ys.as_slice();
 
-    if x_arr.ndim() != 1 || y_arr.ndim() != 1 || z_arr.ndim() != 2 {
-        return Err(PyValueError::new_err(
-            "grid2triple expects x(1D), y(1D), z(2D)",
-        ));
+    // Fast path for contiguous f64 2D input (F-order -> direct; C-order -> streamed without transpose alloc).
+    if let Ok(arr2) = z.cast::<PyArray2<f64>>() {
+        let shape = arr2.shape();
+        let (mx, ny) = (shape[0], shape[1]);
+        if x_sl.len() != mx || y_sl.len() != ny {
+            return Err(PyValueError::new_err("z must have shape (mx, ny)"));
+        }
+        let is_f = arr2.is_fortran_contiguous();
+        let is_c = arr2.is_c_contiguous();
+        if is_f || is_c {
+            let ldmax = mx
+                .checked_mul(ny)
+                .ok_or_else(|| PyValueError::new_err("grid2triple grid dimensions overflow"))?;
+            let total_out = ldmax
+                .checked_mul(3)
+                .ok_or_else(|| PyValueError::new_err("grid2triple output dimensions overflow"))?;
+            // SAFETY: `arr2` is validated F-contiguous or C-contiguous with `ldmax` `f64` elements.
+            let z_sl = if ldmax > 0 {
+                unsafe { std::slice::from_raw_parts(arr2.data() as *const f64, ldmax) }
+            } else {
+                &[]
+            };
+            let out_arr = unsafe { PyArray2::<f64>::new(py, [ldmax, 3], true) };
+            let ld = if total_out > 0 {
+                let out_raw = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        out_arr.data() as *mut MaybeUninit<f64>,
+                        total_out,
+                    )
+                };
+                if is_f {
+                    if ldmax >= GRID2TRIPLE_PAR_THRESHOLD {
+                        py.detach(|| rs_grid2triple_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw))
+                    } else {
+                        rs_grid2triple_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw)
+                    }
+                } else if ldmax >= GRID2TRIPLE_PAR_THRESHOLD {
+                    py.detach(|| rs_grid2triple_c_in_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw))
+                } else {
+                    rs_grid2triple_c_in_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw)
+                }
+                .map_err(PyValueError::new_err)?
+            } else {
+                let mut empty: [MaybeUninit<f64>; 0] = [];
+                rs_grid2triple_into_uninit(x_sl, y_sl, z_sl, zmsg, &mut empty)
+                    .map_err(PyValueError::new_err)?
+            };
+            return Ok((out_arr.unbind(), ld as i32));
+        }
     }
 
-    let mx = x_arr.shape()[0];
-    let ny = y_arr.shape()[0];
-    if z_arr.shape()[0] != mx || z_arr.shape()[1] != ny {
+    let zs = extract_2d_f(py, z, err_msg)?;
+    let (mx, ny) = zs.shape();
+    if x_sl.len() != mx || y_sl.len() != ny {
         return Err(PyValueError::new_err("z must have shape (mx, ny)"));
     }
-
-    let xs = to_contiguous_1d(&x_arr);
-    let ys = to_contiguous_1d(&y_arr);
-    let zs = to_fortran_2d(&z_arr);
-    let (x_sl, y_sl, z_sl): (&[f64], &[f64], &[f64]) = (&xs, &ys, &zs);
+    let z_sl = zs.as_slice();
 
     let ldmax = mx
         .checked_mul(ny)
@@ -129,47 +290,39 @@ fn triple2grid1<'py>(
     method: Option<i32>,
     distmx: Option<f64>,
 ) -> PyResult<Py<PyArray2<f64>>> {
-    let xi_arr = to_f64_dyn(py, xi)?;
-    let yi_arr = to_f64_dyn(py, yi)?;
-    let zi_arr = to_f64_dyn(py, zi)?;
-    let gx_arr = to_f64_dyn(py, gx)?;
-    let gy_arr = to_f64_dyn(py, gy)?;
+    let err_msg = "triple2grid1 expects 1D xi, yi, zi, gx, and gy arrays";
+    let xis = extract_1d_f64(py, xi, err_msg)?;
+    let yis = extract_1d_f64(py, yi, err_msg)?;
+    let zis = extract_1d_f64(py, zi, err_msg)?;
+    let gxs = extract_1d_f64(py, gx, err_msg)?;
+    let gys = extract_1d_f64(py, gy, err_msg)?;
 
-    if xi_arr.ndim() != 1
-        || yi_arr.ndim() != 1
-        || zi_arr.ndim() != 1
-        || gx_arr.ndim() != 1
-        || gy_arr.ndim() != 1
-    {
-        return Err(PyValueError::new_err(
-            "triple2grid1 expects 1D xi, yi, zi, gx, and gy arrays",
-        ));
-    }
+    let xi_sl = xis.as_slice();
+    let yi_sl = yis.as_slice();
+    let zi_sl = zis.as_slice();
+    let gx_sl = gxs.as_slice();
+    let gy_sl = gys.as_slice();
 
-    let kz = xi_arr.shape()[0];
-    if yi_arr.shape()[0] != kz || zi_arr.shape()[0] != kz {
+    let kz = xi_sl.len();
+    if yi_sl.len() != kz || zi_sl.len() != kz {
         return Err(PyValueError::new_err(
             "xi, yi, and zi must have the same length",
         ));
     }
 
-    let mx = gx_arr.shape()[0];
-    let ny = gy_arr.shape()[0];
-
-    let xis = to_contiguous_1d(&xi_arr);
-    let yis = to_contiguous_1d(&yi_arr);
-    let zis = to_contiguous_1d(&zi_arr);
-    let gxs = to_contiguous_1d(&gx_arr);
-    let gys = to_contiguous_1d(&gy_arr);
-    let (xi_sl, yi_sl, zi_sl, gx_sl, gy_sl): (&[f64], &[f64], &[f64], &[f64], &[f64]) =
-        (&xis, &yis, &zis, &gxs, &gys);
+    let mx = gx_sl.len();
+    let ny = gy_sl.len();
 
     let zmsg_val = zmsg.unwrap_or(-99.0);
     let domain_val = domain.unwrap_or(1.0);
     let method_val = method.unwrap_or(1);
     let distmx_val = distmx.unwrap_or(1.0e20);
 
-    let out_arr = PyArray2::<f64>::zeros(py, [mx, ny], true);
+    let total_out = mx
+        .checked_mul(ny)
+        .ok_or_else(|| PyValueError::new_err("triple2grid1 grid dimensions overflow"))?;
+    // SAFETY: `rs_triple2grid1_into_uninit` initializes all `mx * ny` elements when `Ok(...)`.
+    let out_arr = unsafe { PyArray2::<f64>::new(py, [mx, ny], true) };
     let detach_work = if (method_val != 0 && kz >= TRIPLE_TRIG_PAR_THRESHOLD)
         || kz >= PAR_WORK_THRESHOLD
     {
@@ -178,20 +331,23 @@ fn triple2grid1<'py>(
         0
     };
 
-    let ier = {
-        let mut rw = out_arr.readwrite();
-        let mut view = rw.as_array_mut();
-        let out_slice = view
-            .view_mut()
-            .reversed_axes()
-            .into_slice()
-            .expect("fresh F-order PyArray2 is contiguous");
+    let ier = if total_out > 0 {
+        let out_raw = unsafe {
+            std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, total_out)
+        };
         maybe_detach(py, detach_work, || {
-            rs_triple2grid1_into(
+            rs_triple2grid1_into_uninit(
                 xi_sl, yi_sl, zi_sl, zmsg_val, gx_sl, gy_sl, domain_val, 0, method_val, distmx_val,
-                out_slice,
+                out_raw,
             )
         })
+        .map_err(PyValueError::new_err)?
+    } else {
+        let mut empty: [MaybeUninit<f64>; 0] = [];
+        rs_triple2grid1_into_uninit(
+            xi_sl, yi_sl, zi_sl, zmsg_val, gx_sl, gy_sl, domain_val, 0, method_val, distmx_val,
+            &mut empty,
+        )
         .map_err(PyValueError::new_err)?
     };
 

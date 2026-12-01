@@ -1,12 +1,17 @@
 // Modern Zero-Transpose ND Kernels (`f32` / `f64` I/O, `f64` internal precision)
 
+use std::mem::MaybeUninit;
+
 use rayon::prelude::*;
+use skyborn_core::fast_math::fast_ln_f64_hp;
 use skyborn_core::{BackendFloat, PAR_WORK_THRESHOLD};
 
 use super::{
-    interp_hybrid_column, prepare_hybrid_pressure_vectors, ColScratch, ColumnSink, ColumnSource,
-    EcmwfParams, FloatSlice, MissingRule, ReductionKind, StridedCol, StridedSink, RD_GEO,
-    TV_Q_COEFF,
+    double_log_pressure, extrapolate_geopotential, extrapolate_temperature,
+    interp_hybrid_column_with_bufs, interpolate_linear, interpolate_log,
+    interpolate_loglog_precomputed, precompute_ln_slice, prepare_hybrid_pressure_vectors,
+    ColScratch, ColumnSink, ColumnSource, EcmwfParams, FloatSlice, MissingRule, OutSlot,
+    OutputOrder, PreparedHybridLevels, ReductionKind, StridedCol, RD_GEO, TV_Q_COEFF,
 };
 
 /// Wrapper allowing parallel disjoint writes across `(outer, inner)` tiles.
@@ -25,18 +30,73 @@ impl<T> Clone for DisjointMutPtr<T> {
     }
 }
 
-struct DisjointStridedSink<T> {
-    ptr: DisjointMutPtr<T>,
-    base: usize,
-    stride: usize,
+struct OutSlotSliceSink<'a, T, S> {
+    slice: &'a mut [S],
+    _marker: std::marker::PhantomData<T>,
 }
 
-impl<T: BackendFloat> ColumnSink for DisjointStridedSink<T> {
+impl<'a, T: BackendFloat, S: OutSlot<T>> ColumnSink for OutSlotSliceSink<'a, T, S> {
+    #[inline(always)]
+    fn set_f64(&mut self, k: usize, val: f64) {
+        self.slice[k].put_f64(val);
+    }
+
+    #[inline(always)]
+    fn set_missing(&mut self, k: usize, missing_val: f64) {
+        self.slice[k].put_f64(missing_val);
+    }
+
+    #[inline(always)]
+    fn fill_missing(&mut self, nlevo: usize, missing_val: f64) {
+        let fill = T::from_f64(missing_val);
+        for slot in &mut self.slice[..nlevo] {
+            slot.put_val(fill);
+        }
+    }
+}
+
+struct OutSlotStridedSink<'a, T, S> {
+    slice: &'a mut [S],
+    base: usize,
+    stride: usize,
+    _marker: std::marker::PhantomData<T>,
+}
+
+impl<'a, T: BackendFloat, S: OutSlot<T>> ColumnSink for OutSlotStridedSink<'a, T, S> {
+    #[inline(always)]
+    fn set_f64(&mut self, k: usize, val: f64) {
+        self.slice[self.base + k * self.stride].put_f64(val);
+    }
+
+    #[inline(always)]
+    fn set_missing(&mut self, k: usize, missing_val: f64) {
+        self.slice[self.base + k * self.stride].put_f64(missing_val);
+    }
+
+    #[inline(always)]
+    fn fill_missing(&mut self, nlevo: usize, missing_val: f64) {
+        let fill = T::from_f64(missing_val);
+        let mut idx = self.base;
+        for _ in 0..nlevo {
+            self.slice[idx].put_val(fill);
+            idx += self.stride;
+        }
+    }
+}
+
+struct DisjointStridedSink<T, S> {
+    ptr: DisjointMutPtr<S>,
+    base: usize,
+    stride: usize,
+    _marker: std::marker::PhantomData<T>,
+}
+
+impl<T: BackendFloat, S: OutSlot<T>> ColumnSink for DisjointStridedSink<T, S> {
     #[inline(always)]
     fn set_f64(&mut self, k: usize, val: f64) {
         // SAFETY: `(base, k, stride)` belongs exclusively to the current task's `(outer, inner)` pair.
         unsafe {
-            *self.ptr.0.add(self.base + k * self.stride) = T::from_f64(val);
+            (*self.ptr.0.add(self.base + k * self.stride)).put_f64(val);
         }
     }
 
@@ -44,7 +104,7 @@ impl<T: BackendFloat> ColumnSink for DisjointStridedSink<T> {
     fn set_missing(&mut self, k: usize, missing_val: f64) {
         // SAFETY: Same disjoint `(outer, inner)` ownership invariant.
         unsafe {
-            *self.ptr.0.add(self.base + k * self.stride) = T::from_f64(missing_val);
+            (*self.ptr.0.add(self.base + k * self.stride)).put_f64(missing_val);
         }
     }
 
@@ -55,7 +115,7 @@ impl<T: BackendFloat> ColumnSink for DisjointStridedSink<T> {
         for _ in 0..nlevo {
             // SAFETY: Same disjoint `(outer, inner)` ownership invariant.
             unsafe {
-                *self.ptr.0.add(idx) = fill;
+                (*self.ptr.0.add(idx)).put_val(fill);
             }
             idx += self.stride;
         }
@@ -90,6 +150,7 @@ impl<'a> ColumnSink for ReduceSink<'a> {
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn geopotential_column_core<S: ColumnSource, D: ColumnSink>(
     t_col: &S,
     q_col: &S,
@@ -105,12 +166,13 @@ fn geopotential_column_core<S: ColumnSource, D: ColumnSink>(
     let mut p_lower = scaled_a[nlev] + hybi[nlev] * psfc;
     let mut phi_half = phis;
 
+    let ln2 = fast_ln_f64_hp(2.0);
     for k in (0..nlev).rev() {
         let p_upper = scaled_a[k] + hybi[k] * psfc;
         let (dlog_p, alpha_full) = if k == 0 && p_upper <= 0.0 {
-            ((p_lower / 0.1).ln(), 2.0_f64.ln())
+            (fast_ln_f64_hp(p_lower / 0.1), ln2)
         } else {
-            let dlp = (p_lower / p_upper).ln();
+            let dlp = fast_ln_f64_hp(p_lower / p_upper);
             let af = 1.0 - (p_upper / (p_lower - p_upper)) * dlp;
             (dlp, af)
         };
@@ -147,12 +209,13 @@ fn hydrostatic_column_core<S: ColumnSource, D: ColumnSink>(
     let mut p_lower = scaled_a[nlev] + hybi[nlev] * psfc;
     let mut phi_half = phis;
 
+    let ln2 = fast_ln_f64_hp(2.0);
     for k in (0..nlev).rev() {
         let p_upper = scaled_a[k] + hybi[k] * psfc;
         let (dlog_p, alpha_full) = if k == 0 && p_upper <= 0.0 {
-            ((p_lower / 0.1).ln(), 2.0_f64.ln())
+            (fast_ln_f64_hp(p_lower / 0.1), ln2)
         } else {
-            let dlp = (p_lower / p_upper).ln();
+            let dlp = fast_ln_f64_hp(p_lower / p_upper);
             let af = 1.0 - (p_upper / (p_lower - p_upper)) * dlp;
             (dlp, af)
         };
@@ -170,21 +233,15 @@ fn hydrostatic_column_core<S: ColumnSource, D: ColumnSink>(
     }
 }
 
-/// Compute hybrid-layer pressure thickness in C-order `(nouter, nlevo, ninner)` where
-/// `nlevo = hyai.len() - 1` and `ps` has length `nouter * ninner`.
-///
-/// Works for any `lev_axis` without transposing:
-/// - `lev_axis = 0`: `nouter = 1, ninner = ps.len()`
-/// - `lev_axis = -1`: `nouter = ps.len(), ninner = 1`
 #[allow(clippy::too_many_arguments)]
-pub fn delta_pressure_hybrid_nd<TP: BackendFloat, TOut: BackendFloat>(
+fn delta_pressure_hybrid_nd_impl<TP: BackendFloat, TOut: BackendFloat, S: OutSlot<TOut>>(
     ps: &[TP],
     hyai: &[f64],
     hybi: &[f64],
     p0: f64,
     nouter: usize,
     ninner: usize,
-    out: &mut [TOut],
+    out: &mut [S],
 ) -> Result<(), String> {
     if hyai.len() != hybi.len() {
         return Err("hyai and hybi must have the same length".to_string());
@@ -216,26 +273,24 @@ pub fn delta_pressure_hybrid_nd<TP: BackendFloat, TOut: BackendFloat>(
     let total_work = nlevo * cols;
 
     if ninner == 1 {
-        // Sequential unit-stride columns (`lev_axis = -1`): each column is contiguous `nlevo`.
         if nouter >= 2 && total_work >= PAR_WORK_THRESHOLD {
             out.par_chunks_mut(nlevo)
                 .zip(ps.par_iter())
                 .for_each(|(col_out, &ps_val)| {
                     let ps_f = ps_val.to_f64();
                     for k in 0..nlevo {
-                        col_out[k] = TOut::from_f64((p0_delta_a[k] + delta_b[k] * ps_f).abs());
+                        col_out[k].put_f64((p0_delta_a[k] + delta_b[k] * ps_f).abs());
                     }
                 });
         } else {
             for (col_out, &ps_val) in out.chunks_mut(nlevo).zip(ps.iter()) {
                 let ps_f = ps_val.to_f64();
                 for k in 0..nlevo {
-                    col_out[k] = TOut::from_f64((p0_delta_a[k] + delta_b[k] * ps_f).abs());
+                    col_out[k].put_f64((p0_delta_a[k] + delta_b[k] * ps_f).abs());
                 }
             }
         }
     } else if nouter == 1 {
-        // `lev_axis = 0`: each level `k` is a contiguous slice of length `ninner`.
         if nlevo >= 2 && total_work >= PAR_WORK_THRESHOLD {
             out.par_chunks_mut(ninner)
                 .enumerate()
@@ -243,7 +298,7 @@ pub fn delta_pressure_hybrid_nd<TP: BackendFloat, TOut: BackendFloat>(
                     let da = p0_delta_a[k];
                     let db = delta_b[k];
                     for (dst, &ps_val) in row_out.iter_mut().zip(ps.iter()) {
-                        *dst = TOut::from_f64((da + db * ps_val.to_f64()).abs());
+                        dst.put_f64((da + db * ps_val.to_f64()).abs());
                     }
                 });
         } else {
@@ -251,20 +306,19 @@ pub fn delta_pressure_hybrid_nd<TP: BackendFloat, TOut: BackendFloat>(
                 let da = p0_delta_a[k];
                 let db = delta_b[k];
                 for (dst, &ps_val) in row_out.iter_mut().zip(ps.iter()) {
-                    *dst = TOut::from_f64((da + db * ps_val.to_f64()).abs());
+                    dst.put_f64((da + db * ps_val.to_f64()).abs());
                 }
             }
         }
     } else {
-        // General middle `lev_axis`: `(nouter, nlevo, ninner)`.
         let out_plane = nlevo * ninner;
-        let run_outer = |(plane_out, plane_ps): (&mut [TOut], &[TP])| {
+        let run_outer = |(plane_out, plane_ps): (&mut [S], &[TP])| {
             for k in 0..nlevo {
                 let da = p0_delta_a[k];
                 let db = delta_b[k];
                 let row = &mut plane_out[k * ninner..(k + 1) * ninner];
                 for (dst, &ps_val) in row.iter_mut().zip(plane_ps.iter()) {
-                    *dst = TOut::from_f64((da + db * ps_val.to_f64()).abs());
+                    dst.put_f64((da + db * ps_val.to_f64()).abs());
                 }
             }
         };
@@ -282,10 +336,39 @@ pub fn delta_pressure_hybrid_nd<TP: BackendFloat, TOut: BackendFloat>(
     Ok(())
 }
 
-/// Compute geopotential height (or geopotential when `return_geopotential = true`) on hybrid
-/// model levels for arbitrary `(nouter, nlev, ninner)` C-order arrays without transposing.
+/// Compute hybrid-layer pressure thickness in C-order `(nouter, nlevo, ninner)` where
+/// `nlevo = hyai.len() - 1` and `ps` has length `nouter * ninner`.
 #[allow(clippy::too_many_arguments)]
-pub fn geopotential_height_hybrid_nd<TIn: BackendFloat, TOut: BackendFloat>(
+pub fn delta_pressure_hybrid_nd<TP: BackendFloat, TOut: BackendFloat>(
+    ps: &[TP],
+    hyai: &[f64],
+    hybi: &[f64],
+    p0: f64,
+    nouter: usize,
+    ninner: usize,
+    out: &mut [TOut],
+) -> Result<(), String> {
+    delta_pressure_hybrid_nd_impl(ps, hyai, hybi, p0, nouter, ninner, out)
+}
+
+/// Compute hybrid-layer pressure thickness directly into uninitialized C-order memory.
+#[allow(clippy::too_many_arguments)]
+pub fn delta_pressure_hybrid_nd_uninit<TP: BackendFloat, TOut: BackendFloat>(
+    ps: &[TP],
+    hyai: &[f64],
+    hybi: &[f64],
+    p0: f64,
+    nouter: usize,
+    ninner: usize,
+    out: &mut [MaybeUninit<TOut>],
+) -> Result<(), String> {
+    delta_pressure_hybrid_nd_impl::<TP, TOut, MaybeUninit<TOut>>(
+        ps, hyai, hybi, p0, nouter, ninner, out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn geopotential_height_hybrid_nd_impl<TIn: BackendFloat, TOut: BackendFloat, S: OutSlot<TOut>>(
     t: &[TIn],
     q: &[TIn],
     ps: FloatSlice<'_>,
@@ -298,7 +381,7 @@ pub fn geopotential_height_hybrid_nd<TIn: BackendFloat, TOut: BackendFloat>(
     ninner: usize,
     return_geopotential: bool,
     gravity: f64,
-    out: &mut [TOut],
+    out: &mut [S],
 ) -> Result<(), String> {
     if nlev == 0 {
         return Err("geopotential_height_hybrid_nd requires nlev >= 1".to_string());
@@ -331,11 +414,15 @@ pub fn geopotential_height_hybrid_nd<TIn: BackendFloat, TOut: BackendFloat>(
                 .zip(q.par_chunks(nlev))
                 .zip(out.par_chunks_mut(nlev))
                 .enumerate()
-                .for_each(|(col, ((t_col, q_col), mut out_col))| {
+                .for_each(|(col, ((t_col, q_col), out_col))| {
+                    let mut sink = OutSlotSliceSink::<TOut, S> {
+                        slice: out_col,
+                        _marker: std::marker::PhantomData,
+                    };
                     geopotential_column_core(
                         &t_col,
                         &q_col,
-                        &mut out_col,
+                        &mut sink,
                         ps.get_f64(col),
                         phis.get_f64(col),
                         &scaled_a,
@@ -348,11 +435,14 @@ pub fn geopotential_height_hybrid_nd<TIn: BackendFloat, TOut: BackendFloat>(
             for col in 0..nouter {
                 let t_col = &t[col * nlev..(col + 1) * nlev];
                 let q_col = &q[col * nlev..(col + 1) * nlev];
-                let mut out_col = &mut out[col * nlev..(col + 1) * nlev];
+                let mut sink = OutSlotSliceSink::<TOut, S> {
+                    slice: &mut out[col * nlev..(col + 1) * nlev],
+                    _marker: std::marker::PhantomData,
+                };
                 geopotential_column_core(
                     &t_col,
                     &q_col,
-                    &mut out_col,
+                    &mut sink,
                     ps.get_f64(col),
                     phis.get_f64(col),
                     &scaled_a,
@@ -364,9 +454,10 @@ pub fn geopotential_height_hybrid_nd<TIn: BackendFloat, TOut: BackendFloat>(
         }
     } else {
         let plane = nlev * ninner;
+        #[allow(clippy::type_complexity)]
         let run_outer = |(outer, ((t_plane, q_plane), out_plane)): (
             usize,
-            ((&[TIn], &[TIn]), &mut [TOut]),
+            ((&[TIn], &[TIn]), &mut [S]),
         )| {
             let col_base = outer * ninner;
             for inner in 0..ninner {
@@ -383,10 +474,11 @@ pub fn geopotential_height_hybrid_nd<TIn: BackendFloat, TOut: BackendFloat>(
                     stride: ninner,
                     len: nlev,
                 };
-                let mut out_col = StridedSink {
+                let mut out_col = OutSlotStridedSink::<TOut, S> {
                     slice: out_plane,
                     base: inner,
                     stride: ninner,
+                    _marker: std::marker::PhantomData,
                 };
                 geopotential_column_core(
                     &t_col,
@@ -435,10 +527,11 @@ pub fn geopotential_height_hybrid_nd<TIn: BackendFloat, TOut: BackendFloat>(
                         stride: ninner,
                         len: nlev,
                     };
-                    let mut out_col = DisjointStridedSink {
+                    let mut out_col = DisjointStridedSink::<TOut, S> {
                         ptr: out_ptr,
                         base: plane_off + inner,
                         stride: ninner,
+                        _marker: std::marker::PhantomData,
                     };
                     geopotential_column_core(
                         &t_col,
@@ -468,10 +561,10 @@ pub fn geopotential_height_hybrid_nd<TIn: BackendFloat, TOut: BackendFloat>(
     Ok(())
 }
 
-/// Fused single-pass hydrostatic kernel returning both layer thickness (`delta_p_out`)
-/// and geopotential height / geopotential (`z_or_phi_out`) for `(nouter, nlev, ninner)`.
+/// Compute geopotential height (or geopotential when `return_geopotential = true`) on hybrid
+/// model levels for arbitrary `(nouter, nlev, ninner)` C-order arrays without transposing.
 #[allow(clippy::too_many_arguments)]
-pub fn hybrid_hydrostatic_nd<TIn: BackendFloat, TOut: BackendFloat>(
+pub fn geopotential_height_hybrid_nd<TIn: BackendFloat, TOut: BackendFloat>(
     t: &[TIn],
     q: &[TIn],
     ps: FloatSlice<'_>,
@@ -484,8 +577,75 @@ pub fn hybrid_hydrostatic_nd<TIn: BackendFloat, TOut: BackendFloat>(
     ninner: usize,
     return_geopotential: bool,
     gravity: f64,
-    delta_p_out: &mut [TOut],
-    z_or_phi_out: &mut [TOut],
+    out: &mut [TOut],
+) -> Result<(), String> {
+    geopotential_height_hybrid_nd_impl(
+        t,
+        q,
+        ps,
+        phis,
+        hyai,
+        hybi,
+        p0,
+        nouter,
+        nlev,
+        ninner,
+        return_geopotential,
+        gravity,
+        out,
+    )
+}
+
+/// Compute geopotential height (or geopotential) directly into uninitialized C-order memory.
+#[allow(clippy::too_many_arguments)]
+pub fn geopotential_height_hybrid_nd_uninit<TIn: BackendFloat, TOut: BackendFloat>(
+    t: &[TIn],
+    q: &[TIn],
+    ps: FloatSlice<'_>,
+    phis: FloatSlice<'_>,
+    hyai: &[f64],
+    hybi: &[f64],
+    p0: f64,
+    nouter: usize,
+    nlev: usize,
+    ninner: usize,
+    return_geopotential: bool,
+    gravity: f64,
+    out: &mut [MaybeUninit<TOut>],
+) -> Result<(), String> {
+    geopotential_height_hybrid_nd_impl::<TIn, TOut, MaybeUninit<TOut>>(
+        t,
+        q,
+        ps,
+        phis,
+        hyai,
+        hybi,
+        p0,
+        nouter,
+        nlev,
+        ninner,
+        return_geopotential,
+        gravity,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hybrid_hydrostatic_nd_impl<TIn: BackendFloat, TOut: BackendFloat, S: OutSlot<TOut>>(
+    t: &[TIn],
+    q: &[TIn],
+    ps: FloatSlice<'_>,
+    phis: FloatSlice<'_>,
+    hyai: &[f64],
+    hybi: &[f64],
+    p0: f64,
+    nouter: usize,
+    nlev: usize,
+    ninner: usize,
+    return_geopotential: bool,
+    gravity: f64,
+    delta_p_out: &mut [S],
+    z_or_phi_out: &mut [S],
 ) -> Result<(), String> {
     if nlev == 0 {
         return Err("hybrid_hydrostatic_nd requires nlev >= 1".to_string());
@@ -522,12 +682,20 @@ pub fn hybrid_hydrostatic_nd<TIn: BackendFloat, TOut: BackendFloat>(
                 .zip(delta_p_out.par_chunks_mut(nlev))
                 .zip(z_or_phi_out.par_chunks_mut(nlev))
                 .enumerate()
-                .for_each(|(col, (((t_col, q_col), mut dp_col), mut z_col))| {
+                .for_each(|(col, (((t_col, q_col), dp_col), z_col))| {
+                    let mut dp_sink = OutSlotSliceSink::<TOut, S> {
+                        slice: dp_col,
+                        _marker: std::marker::PhantomData,
+                    };
+                    let mut z_sink = OutSlotSliceSink::<TOut, S> {
+                        slice: z_col,
+                        _marker: std::marker::PhantomData,
+                    };
                     hydrostatic_column_core(
                         &t_col,
                         &q_col,
-                        &mut dp_col,
-                        &mut z_col,
+                        &mut dp_sink,
+                        &mut z_sink,
                         ps.get_f64(col),
                         phis.get_f64(col),
                         &scaled_a,
@@ -542,13 +710,19 @@ pub fn hybrid_hydrostatic_nd<TIn: BackendFloat, TOut: BackendFloat>(
             for col in 0..nouter {
                 let t_col = &t[col * nlev..(col + 1) * nlev];
                 let q_col = &q[col * nlev..(col + 1) * nlev];
-                let mut dp_col = &mut delta_p_out[col * nlev..(col + 1) * nlev];
-                let mut z_col = &mut z_or_phi_out[col * nlev..(col + 1) * nlev];
+                let mut dp_sink = OutSlotSliceSink::<TOut, S> {
+                    slice: &mut delta_p_out[col * nlev..(col + 1) * nlev],
+                    _marker: std::marker::PhantomData,
+                };
+                let mut z_sink = OutSlotSliceSink::<TOut, S> {
+                    slice: &mut z_or_phi_out[col * nlev..(col + 1) * nlev],
+                    _marker: std::marker::PhantomData,
+                };
                 hydrostatic_column_core(
                     &t_col,
                     &q_col,
-                    &mut dp_col,
-                    &mut z_col,
+                    &mut dp_sink,
+                    &mut z_sink,
                     ps.get_f64(col),
                     phis.get_f64(col),
                     &scaled_a,
@@ -562,9 +736,10 @@ pub fn hybrid_hydrostatic_nd<TIn: BackendFloat, TOut: BackendFloat>(
         }
     } else {
         let plane = nlev * ninner;
+        #[allow(clippy::type_complexity)]
         let run_outer = |(outer, (((t_plane, q_plane), dp_plane), z_plane)): (
             usize,
-            (((&[TIn], &[TIn]), &mut [TOut]), &mut [TOut]),
+            (((&[TIn], &[TIn]), &mut [S]), &mut [S]),
         )| {
             let col_base = outer * ninner;
             for inner in 0..ninner {
@@ -581,15 +756,17 @@ pub fn hybrid_hydrostatic_nd<TIn: BackendFloat, TOut: BackendFloat>(
                     stride: ninner,
                     len: nlev,
                 };
-                let mut dp_col = StridedSink {
+                let mut dp_col = OutSlotStridedSink::<TOut, S> {
                     slice: dp_plane,
                     base: inner,
                     stride: ninner,
+                    _marker: std::marker::PhantomData,
                 };
-                let mut z_col = StridedSink {
+                let mut z_col = OutSlotStridedSink::<TOut, S> {
                     slice: z_plane,
                     base: inner,
                     stride: ninner,
+                    _marker: std::marker::PhantomData,
                 };
                 hydrostatic_column_core(
                     &t_col,
@@ -643,15 +820,17 @@ pub fn hybrid_hydrostatic_nd<TIn: BackendFloat, TOut: BackendFloat>(
                         stride: ninner,
                         len: nlev,
                     };
-                    let mut dp_col = DisjointStridedSink {
+                    let mut dp_col = DisjointStridedSink::<TOut, S> {
                         ptr: dp_ptr,
                         base: plane_off + inner,
                         stride: ninner,
+                        _marker: std::marker::PhantomData,
                     };
-                    let mut z_col = DisjointStridedSink {
+                    let mut z_col = DisjointStridedSink::<TOut, S> {
                         ptr: z_ptr,
                         base: plane_off + inner,
                         stride: ninner,
+                        _marker: std::marker::PhantomData,
                     };
                     hydrostatic_column_core(
                         &t_col,
@@ -685,8 +864,696 @@ pub fn hybrid_hydrostatic_nd<TIn: BackendFloat, TOut: BackendFloat>(
     Ok(())
 }
 
+/// Fused single-pass hydrostatic kernel returning both layer thickness (`delta_p_out`)
+/// and geopotential height / geopotential (`z_or_phi_out`) for `(nouter, nlev, ninner)`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn interp_hybrid_to_pressure_core<TIn: BackendFloat, TOut: BackendFloat>(
+pub fn hybrid_hydrostatic_nd<TIn: BackendFloat, TOut: BackendFloat>(
+    t: &[TIn],
+    q: &[TIn],
+    ps: FloatSlice<'_>,
+    phis: FloatSlice<'_>,
+    hyai: &[f64],
+    hybi: &[f64],
+    p0: f64,
+    nouter: usize,
+    nlev: usize,
+    ninner: usize,
+    return_geopotential: bool,
+    gravity: f64,
+    delta_p_out: &mut [TOut],
+    z_or_phi_out: &mut [TOut],
+) -> Result<(), String> {
+    hybrid_hydrostatic_nd_impl(
+        t,
+        q,
+        ps,
+        phis,
+        hyai,
+        hybi,
+        p0,
+        nouter,
+        nlev,
+        ninner,
+        return_geopotential,
+        gravity,
+        delta_p_out,
+        z_or_phi_out,
+    )
+}
+
+/// Fused single-pass hydrostatic kernel writing directly into uninitialized C-order memory.
+#[allow(clippy::too_many_arguments)]
+pub fn hybrid_hydrostatic_nd_uninit<TIn: BackendFloat, TOut: BackendFloat>(
+    t: &[TIn],
+    q: &[TIn],
+    ps: FloatSlice<'_>,
+    phis: FloatSlice<'_>,
+    hyai: &[f64],
+    hybi: &[f64],
+    p0: f64,
+    nouter: usize,
+    nlev: usize,
+    ninner: usize,
+    return_geopotential: bool,
+    gravity: f64,
+    delta_p_out: &mut [MaybeUninit<TOut>],
+    z_or_phi_out: &mut [MaybeUninit<TOut>],
+) -> Result<(), String> {
+    hybrid_hydrostatic_nd_impl::<TIn, TOut, MaybeUninit<TOut>>(
+        t,
+        q,
+        ps,
+        phis,
+        hyai,
+        hybi,
+        p0,
+        nouter,
+        nlev,
+        ninner,
+        return_geopotential,
+        gravity,
+        delta_p_out,
+        z_or_phi_out,
+    )
+}
+
+const STACK_NLEVI_CAP: usize = 256;
+const STRIP_W: usize = 32;
+
+struct StripScratch {
+    plevi: Vec<f64>,
+    plevi_ln: Vec<f64>,
+    plevi_ll: Vec<f64>,
+    data_tile: Vec<f64>,
+    out_tile: Vec<f64>,
+    col: ColScratch,
+}
+
+impl StripScratch {
+    fn new(nlevi: usize, nlevo: usize, intyp: i32, precompute_ln: bool) -> Self {
+        let cap = nlevi * STRIP_W;
+        Self {
+            plevi: vec![0.0; cap],
+            plevi_ln: if intyp == 2 && precompute_ln {
+                vec![0.0; cap]
+            } else {
+                Vec::new()
+            },
+            plevi_ll: if intyp == 3 {
+                vec![0.0; cap]
+            } else {
+                Vec::new()
+            },
+            data_tile: vec![0.0; cap],
+            out_tile: vec![0.0; nlevo * STRIP_W],
+            col: ColScratch::new(nlevi, intyp, precompute_ln),
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn eval_strip_uniform_kp(
+    intyp: i32,
+    kp: usize,
+    w: usize,
+    p_out: f64,
+    p_out_ln: f64,
+    p_out_ll: f64,
+    data_tile: &[f64],
+    plevi: &[f64],
+    plevi_ln: &[f64],
+    plevi_ll: &[f64],
+    out_row: &mut [f64],
+) {
+    let d0 = &data_tile[kp * w..kp * w + w];
+    let d1 = &data_tile[(kp + 1) * w..(kp + 1) * w + w];
+    match intyp {
+        1 => {
+            let p0 = &plevi[kp * w..kp * w + w];
+            let p1 = &plevi[(kp + 1) * w..(kp + 1) * w + w];
+            for lane in 0..w {
+                out_row[lane] =
+                    d0[lane] + (d1[lane] - d0[lane]) * (p_out - p0[lane]) / (p1[lane] - p0[lane]);
+            }
+        }
+        2 => {
+            if !plevi_ln.is_empty() {
+                let l0 = &plevi_ln[kp * w..kp * w + w];
+                let l1 = &plevi_ln[(kp + 1) * w..(kp + 1) * w + w];
+                for lane in 0..w {
+                    out_row[lane] = d0[lane]
+                        + (d1[lane] - d0[lane]) * (p_out_ln - l0[lane]) / (l1[lane] - l0[lane]);
+                }
+            } else {
+                let p0 = &plevi[kp * w..kp * w + w];
+                let p1 = &plevi[(kp + 1) * w..(kp + 1) * w + w];
+                for lane in 0..w {
+                    out_row[lane] = interpolate_log(d0[lane], d1[lane], p_out, p0[lane], p1[lane]);
+                }
+            }
+        }
+        3 => {
+            let ll0 = &plevi_ll[kp * w..kp * w + w];
+            let ll1 = &plevi_ll[(kp + 1) * w..(kp + 1) * w + w];
+            for lane in 0..w {
+                out_row[lane] = interpolate_loglog_precomputed(
+                    d0[lane],
+                    d1[lane],
+                    p_out_ll,
+                    ll0[lane],
+                    ll1[lane] - ll0[lane],
+                );
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[inline(always)]
+fn locate_bracket_strided(
+    p_out: f64,
+    plevi: &[f64],
+    lane: usize,
+    stride: usize,
+    nlevi: usize,
+    is_asc: bool,
+) -> usize {
+    let max_kp = nlevi - 2;
+    let mut lo = 0usize;
+    let mut hi = max_kp;
+    if is_asc {
+        if p_out <= plevi[lane] {
+            return 0;
+        }
+        if p_out >= plevi[max_kp * stride + lane] {
+            return max_kp;
+        }
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if p_out <= plevi[(mid + 1) * stride + lane] {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    } else {
+        if p_out >= plevi[lane] {
+            return 0;
+        }
+        if p_out <= plevi[max_kp * stride + lane] {
+            return max_kp;
+        }
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if p_out >= plevi[(mid + 1) * stride + lane] {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_c_strip<TIn: BackendFloat, TOut: BackendFloat, S: OutSlot<TOut>>(
+    data: &[TIn],
+    ps: FloatSlice<'_>,
+    prep: &PreparedHybridLevels,
+    hybm: &[f64],
+    intyp: i32,
+    kxtrp: bool,
+    missing_rule: MissingRule,
+    ecmwf: bool,
+    tbot: Option<FloatSlice<'_>>,
+    phis: Option<FloatSlice<'_>>,
+    varflg: i32,
+    outer: usize,
+    j0: usize,
+    w: usize,
+    nlevi: usize,
+    ninner: usize,
+    out_ptr: DisjointMutPtr<S>,
+    scratch: &mut StripScratch,
+) {
+    let nlevo = prep.plevo_mb.len();
+    let in_plane = nlevi * ninner;
+    let out_plane = nlevo * ninner;
+    let col_base = outer * ninner + j0;
+    let in_base = outer * in_plane + j0;
+    let out_base = outer * out_plane + j0;
+
+    let mut missing_any = false;
+    let mut ps_mb = [0.0_f64; STRIP_W];
+    for (lane, slot) in ps_mb.iter_mut().enumerate().take(w) {
+        let pv = ps.get_f64(col_base + lane);
+        if missing_rule.ps_is_missing(pv) {
+            missing_any = true;
+        }
+        *slot = pv * 0.01;
+    }
+
+    if !missing_any {
+        let plevi = &mut scratch.plevi[..nlevi * w];
+        let data_tile = &mut scratch.data_tile[..nlevi * w];
+        for k in 0..nlevi {
+            let src_row = &data[in_base + k * ninner..in_base + k * ninner + w];
+            let dst_row = &mut data_tile[k * w..k * w + w];
+            for lane in 0..w {
+                dst_row[lane] = src_row[lane].to_f64();
+            }
+            let sa = prep.scaled_a_mb[k];
+            let hb = hybm[k];
+            let p_row = &mut plevi[k * w..k * w + w];
+            for lane in 0..w {
+                p_row[lane] = sa + hb * ps_mb[lane];
+            }
+        }
+
+        let top_off = 0usize;
+        let bot_off = (nlevi - 1) * w;
+        let all_asc = (0..w).all(|l| plevi[top_off + l] <= plevi[bot_off + l]);
+        let all_desc = !all_asc && (0..w).all(|l| plevi[top_off + l] >= plevi[bot_off + l]);
+
+        if all_asc || all_desc {
+            let is_asc = all_asc;
+            let bottom_idx = if is_asc { nlevi - 1 } else { 0 };
+            let bottom_pair_idx = if is_asc { nlevi - 2 } else { 0 };
+            let max_kp = nlevi - 2;
+
+            let plevi_ln = if intyp == 2 && !scratch.plevi_ln.is_empty() {
+                let ln_slice = &mut scratch.plevi_ln[..nlevi * w];
+                let top = prep.pure_top_count.min(nlevi);
+                for (k, &ln_val) in prep.pure_pressure_ln[..top].iter().enumerate() {
+                    ln_slice[k * w..(k + 1) * w].fill(ln_val);
+                }
+                let start = top * w;
+                if start < nlevi * w {
+                    precompute_ln_slice(&plevi[start..nlevi * w], &mut ln_slice[start..nlevi * w]);
+                }
+                ln_slice as &[f64]
+            } else {
+                &[]
+            };
+            let plevi_ll = if intyp == 3 {
+                let ll_slice = &mut scratch.plevi_ll[..nlevi * w];
+                for (dst, &p) in ll_slice.iter_mut().zip(plevi.iter()) {
+                    *dst = double_log_pressure(p);
+                }
+                ll_slice as &[f64]
+            } else {
+                &[]
+            };
+
+            let bot_row = &plevi[bottom_idx * w..bottom_idx * w + w];
+            let mut bot_min = f64::INFINITY;
+            let mut bot_max = f64::NEG_INFINITY;
+            for &b in bot_row {
+                if b < bot_min {
+                    bot_min = b;
+                }
+                if b > bot_max {
+                    bot_max = b;
+                }
+            }
+
+            let missing_val = missing_rule.missing_value();
+            let out_tile = &mut scratch.out_tile[..nlevo * w];
+            let init_kp = match (is_asc, prep.order) {
+                (true, OutputOrder::Descending) | (false, OutputOrder::Ascending) => max_kp,
+                _ => 0,
+            };
+            let mut kp_lanes = [init_kp; STRIP_W];
+
+            for k_out in 0..nlevo {
+                let p_out = prep.plevo_mb[k_out];
+                let p_out_ln = if intyp == 2 { prep.plevo_ln[k_out] } else { 0.0 };
+                let p_out_ll = if intyp == 3 { prep.plevo_ll[k_out] } else { 0.0 };
+                let out_row = &mut out_tile[k_out * w..k_out * w + w];
+
+                if p_out > bot_max {
+                    if !kxtrp {
+                        out_row.fill(missing_val);
+                    } else if ecmwf {
+                        let bot_vals = &data_tile[bottom_idx * w..bottom_idx * w + w];
+                        match varflg {
+                            1 => {
+                                let ph = phis.expect("validated");
+                                for lane in 0..w {
+                                    out_row[lane] = extrapolate_temperature(
+                                        bot_vals[lane],
+                                        bot_row[lane],
+                                        p_out,
+                                        ps_mb[lane],
+                                        ph.get_f64(col_base + lane),
+                                    );
+                                }
+                            }
+                            -1 => {
+                                let tb = tbot.expect("validated");
+                                let ph = phis.expect("validated");
+                                for lane in 0..w {
+                                    out_row[lane] = extrapolate_geopotential(
+                                        tb.get_f64(col_base + lane),
+                                        bot_row[lane],
+                                        p_out,
+                                        ps_mb[lane],
+                                        ph.get_f64(col_base + lane),
+                                    );
+                                }
+                            }
+                            _ => out_row.copy_from_slice(bot_vals),
+                        }
+                    } else {
+                        eval_strip_uniform_kp(
+                            intyp,
+                            bottom_pair_idx,
+                            w,
+                            p_out,
+                            p_out_ln,
+                            p_out_ll,
+                            data_tile,
+                            plevi,
+                            plevi_ln,
+                            plevi_ll,
+                            out_row,
+                        );
+                    }
+                    continue;
+                }
+
+                if p_out <= bot_min {
+                    match (is_asc, prep.order) {
+                        (true, OutputOrder::Descending) => {
+                            for lane in 0..w {
+                                let mut kp = kp_lanes[lane];
+                                while kp > 0 && p_out <= plevi[kp * w + lane] {
+                                    kp -= 1;
+                                }
+                                kp_lanes[lane] = kp;
+                            }
+                        }
+                        (true, OutputOrder::Ascending) => {
+                            for lane in 0..w {
+                                let mut kp = kp_lanes[lane];
+                                while kp < max_kp && p_out > plevi[(kp + 1) * w + lane] {
+                                    kp += 1;
+                                }
+                                kp_lanes[lane] = kp;
+                            }
+                        }
+                        (false, OutputOrder::Descending) => {
+                            for lane in 0..w {
+                                let mut kp = kp_lanes[lane];
+                                while kp < max_kp && p_out < plevi[(kp + 1) * w + lane] {
+                                    kp += 1;
+                                }
+                                kp_lanes[lane] = kp;
+                            }
+                        }
+                        (false, OutputOrder::Ascending) => {
+                            for lane in 0..w {
+                                let mut kp = kp_lanes[lane];
+                                while kp > 0 && p_out >= plevi[kp * w + lane] {
+                                    kp -= 1;
+                                }
+                                kp_lanes[lane] = kp;
+                            }
+                        }
+                        (_, OutputOrder::Unordered) => {
+                            for (lane, kp_slot) in kp_lanes.iter_mut().enumerate().take(w) {
+                                *kp_slot =
+                                    locate_bracket_strided(p_out, plevi, lane, w, nlevi, is_asc);
+                            }
+                        }
+                    }
+
+                    let kp0 = kp_lanes[0];
+                    if kp_lanes[..w].iter().all(|&kp| kp == kp0) {
+                        eval_strip_uniform_kp(
+                            intyp,
+                            kp0,
+                            w,
+                            p_out,
+                            p_out_ln,
+                            p_out_ll,
+                            data_tile,
+                            plevi,
+                            plevi_ln,
+                            plevi_ll,
+                            out_row,
+                        );
+                    } else {
+                        match intyp {
+                            1 => {
+                                for lane in 0..w {
+                                    let kp = kp_lanes[lane];
+                                    let d_lo = data_tile[kp * w + lane];
+                                    let d_hi = data_tile[(kp + 1) * w + lane];
+                                    let p_lo = plevi[kp * w + lane];
+                                    let p_hi = plevi[(kp + 1) * w + lane];
+                                    out_row[lane] =
+                                        (d_hi - d_lo).mul_add((p_out - p_lo) / (p_hi - p_lo), d_lo);
+                                }
+                            }
+                            2 if !plevi_ln.is_empty() => {
+                                for lane in 0..w {
+                                    let kp = kp_lanes[lane];
+                                    let d_lo = data_tile[kp * w + lane];
+                                    let d_hi = data_tile[(kp + 1) * w + lane];
+                                    let l0 = plevi_ln[kp * w + lane];
+                                    let l1 = plevi_ln[(kp + 1) * w + lane];
+                                    out_row[lane] =
+                                        (d_hi - d_lo).mul_add((p_out_ln - l0) / (l1 - l0), d_lo);
+                                }
+                            }
+                            2 => {
+                                for lane in 0..w {
+                                    let kp = kp_lanes[lane];
+                                    let d_lo = data_tile[kp * w + lane];
+                                    let d_hi = data_tile[(kp + 1) * w + lane];
+                                    out_row[lane] = interpolate_log(
+                                        d_lo,
+                                        d_hi,
+                                        p_out,
+                                        plevi[kp * w + lane],
+                                        plevi[(kp + 1) * w + lane],
+                                    );
+                                }
+                            }
+                            3 => {
+                                for lane in 0..w {
+                                    let kp = kp_lanes[lane];
+                                    let d_lo = data_tile[kp * w + lane];
+                                    let d_hi = data_tile[(kp + 1) * w + lane];
+                                    let ll0 = plevi_ll[kp * w + lane];
+                                    out_row[lane] = interpolate_loglog_precomputed(
+                                        d_lo,
+                                        d_hi,
+                                        p_out_ll,
+                                        ll0,
+                                        plevi_ll[(kp + 1) * w + lane] - ll0,
+                                    );
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    continue;
+                }
+
+                // Mixed surface crossing (`bot_min < p_out <= bot_max`).
+                for lane in 0..w {
+                    if p_out > bot_row[lane] {
+                        if !kxtrp {
+                            out_row[lane] = missing_val;
+                        } else if ecmwf {
+                            out_row[lane] = match varflg {
+                                1 => extrapolate_temperature(
+                                    data_tile[bottom_idx * w + lane],
+                                    bot_row[lane],
+                                    p_out,
+                                    ps_mb[lane],
+                                    phis.expect("validated").get_f64(col_base + lane),
+                                ),
+                                -1 => extrapolate_geopotential(
+                                    tbot.expect("validated").get_f64(col_base + lane),
+                                    bot_row[lane],
+                                    p_out,
+                                    ps_mb[lane],
+                                    phis.expect("validated").get_f64(col_base + lane),
+                                ),
+                                _ => data_tile[bottom_idx * w + lane],
+                            };
+                        } else {
+                            let kp = bottom_pair_idx;
+                            let d_lo = data_tile[kp * w + lane];
+                            let d_hi = data_tile[(kp + 1) * w + lane];
+                            out_row[lane] = match intyp {
+                                1 => interpolate_linear(
+                                    d_lo,
+                                    d_hi,
+                                    p_out,
+                                    plevi[kp * w + lane],
+                                    plevi[(kp + 1) * w + lane],
+                                ),
+                                2 => {
+                                    if !plevi_ln.is_empty() {
+                                        let l0 = plevi_ln[kp * w + lane];
+                                        let l1 = plevi_ln[(kp + 1) * w + lane];
+                                        d_lo + (d_hi - d_lo) * (p_out_ln - l0) / (l1 - l0)
+                                    } else {
+                                        interpolate_log(
+                                            d_lo,
+                                            d_hi,
+                                            p_out,
+                                            plevi[kp * w + lane],
+                                            plevi[(kp + 1) * w + lane],
+                                        )
+                                    }
+                                }
+                                3 => interpolate_loglog_precomputed(
+                                    d_lo,
+                                    d_hi,
+                                    p_out_ll,
+                                    plevi_ll[kp * w + lane],
+                                    plevi_ll[(kp + 1) * w + lane] - plevi_ll[kp * w + lane],
+                                ),
+                                _ => unreachable!(),
+                            };
+                        }
+                    } else {
+                        let mut kp = kp_lanes[lane];
+                        match (is_asc, prep.order) {
+                            (true, OutputOrder::Descending) => {
+                                while kp > 0 && p_out <= plevi[kp * w + lane] {
+                                    kp -= 1;
+                                }
+                            }
+                            (true, OutputOrder::Ascending) => {
+                                while kp < max_kp && p_out > plevi[(kp + 1) * w + lane] {
+                                    kp += 1;
+                                }
+                            }
+                            (false, OutputOrder::Descending) => {
+                                while kp < max_kp && p_out < plevi[(kp + 1) * w + lane] {
+                                    kp += 1;
+                                }
+                            }
+                            (false, OutputOrder::Ascending) => {
+                                while kp > 0 && p_out >= plevi[kp * w + lane] {
+                                    kp -= 1;
+                                }
+                            }
+                            (_, OutputOrder::Unordered) => {
+                                kp = locate_bracket_strided(p_out, plevi, lane, w, nlevi, is_asc);
+                            }
+                        }
+                        kp_lanes[lane] = kp;
+                        let d_lo = data_tile[kp * w + lane];
+                        let d_hi = data_tile[(kp + 1) * w + lane];
+                        out_row[lane] = match intyp {
+                            1 => interpolate_linear(
+                                d_lo,
+                                d_hi,
+                                p_out,
+                                plevi[kp * w + lane],
+                                plevi[(kp + 1) * w + lane],
+                            ),
+                            2 => {
+                                if !plevi_ln.is_empty() {
+                                    let l0 = plevi_ln[kp * w + lane];
+                                    let l1 = plevi_ln[(kp + 1) * w + lane];
+                                    d_lo + (d_hi - d_lo) * (p_out_ln - l0) / (l1 - l0)
+                                } else {
+                                    interpolate_log(
+                                        d_lo,
+                                        d_hi,
+                                        p_out,
+                                        plevi[kp * w + lane],
+                                        plevi[(kp + 1) * w + lane],
+                                    )
+                                }
+                            }
+                            3 => interpolate_loglog_precomputed(
+                                d_lo,
+                                d_hi,
+                                p_out_ll,
+                                plevi_ll[kp * w + lane],
+                                plevi_ll[(kp + 1) * w + lane] - plevi_ll[kp * w + lane],
+                            ),
+                            _ => unreachable!(),
+                        };
+                    }
+                }
+            }
+
+            for (k_out, src_row) in out_tile.chunks_exact(w).enumerate().take(nlevo) {
+                let dst_off = out_base + k_out * ninner;
+                for (lane, &val) in src_row.iter().enumerate() {
+                    // SAFETY: `(outer, j0..j0+w)` is disjoint across all tasks, and `k_out < nlevo`.
+                    unsafe {
+                        (*out_ptr.0.add(dst_off + lane)).put_f64(val);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    // Fallback: ecmwf, missing ps, or mixed level monotonicity.
+    let plane_in = &data[outer * in_plane..(outer + 1) * in_plane];
+    for lane in 0..w {
+        let inner = j0 + lane;
+        let col_idx = col_base + lane;
+        let src = StridedCol {
+            slice: plane_in,
+            base: inner,
+            stride: ninner,
+            len: nlevi,
+        };
+        let mut sink = DisjointStridedSink::<TOut, S> {
+            ptr: out_ptr,
+            base: outer * out_plane + inner,
+            stride: ninner,
+            _marker: std::marker::PhantomData,
+        };
+        let ep = if !ecmwf {
+            None
+        } else if kxtrp && varflg != 0 {
+            Some(EcmwfParams {
+                varflg,
+                tbot: tbot.expect("validated").get_f64(col_idx),
+                phis: phis.expect("validated").get_f64(col_idx),
+            })
+        } else {
+            Some(EcmwfParams {
+                varflg,
+                tbot: 0.0,
+                phis: 0.0,
+            })
+        };
+        interp_hybrid_column_with_bufs(
+            &src,
+            &mut sink,
+            prep,
+            hybm,
+            intyp,
+            ps.get_f64(col_idx),
+            missing_rule,
+            kxtrp,
+            ep,
+            &mut scratch.col.plevi[..nlevi],
+            &mut scratch.col.plevi_ln,
+            &mut scratch.col.plevi_ll,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn interp_hybrid_to_pressure_core<TIn: BackendFloat, TOut: BackendFloat, S: OutSlot<TOut>>(
     data: &[TIn],
     ps: FloatSlice<'_>,
     hyam: &[f64],
@@ -703,7 +1570,7 @@ pub(super) fn interp_hybrid_to_pressure_core<TIn: BackendFloat, TOut: BackendFlo
     nouter: usize,
     nlevi: usize,
     ninner: usize,
-    out: &mut [TOut],
+    out: &mut [S],
 ) -> Result<(), String> {
     let nlevo = new_levels.len();
     let cols = nouter * ninner;
@@ -731,13 +1598,16 @@ pub(super) fn interp_hybrid_to_pressure_core<TIn: BackendFloat, TOut: BackendFlo
         return Ok(());
     }
     if nlevi < 2 || !(1..=3).contains(&intyp) {
-        out.fill(TOut::from_f64(missing_rule.missing_value()));
+        let fill = TOut::from_f64(missing_rule.missing_value());
+        for slot in out.iter_mut() {
+            slot.put_val(fill);
+        }
         return Ok(());
     }
 
-    let (scaled_a_mb, plevo_mb, plevo_ll) =
-        prepare_hybrid_pressure_vectors(hyam, hybm, p0, new_levels, intyp)?;
+    let prep = prepare_hybrid_pressure_vectors(hyam, hybm, p0, new_levels, intyp)?;
     let total_work = cols * nlevo.max(nlevi);
+    let precompute_ln = intyp == 2 && nlevi <= 2 * nlevo + 8;
     let ecmwf_col = |col_idx: usize| -> Option<EcmwfParams> {
         if !ecmwf {
             None
@@ -757,96 +1627,163 @@ pub(super) fn interp_hybrid_to_pressure_core<TIn: BackendFloat, TOut: BackendFlo
     };
 
     if ninner == 1 {
+        let run_block = |col_start: usize, block_in: &[TIn], block_out: &mut [S], scratch: &mut ColScratch| {
+            if nlevi <= STACK_NLEVI_CAP {
+                let mut plevi_stack = [0.0_f64; STACK_NLEVI_CAP];
+                let mut plevi_ln_stack = [0.0_f64; STACK_NLEVI_CAP];
+                let mut plevi_ll_stack = [0.0_f64; STACK_NLEVI_CAP];
+                let plevi_ln_slice: &mut [f64] = if precompute_ln {
+                    &mut plevi_ln_stack[..nlevi]
+                } else {
+                    &mut []
+                };
+                let plevi_ll_slice: &mut [f64] = if intyp == 3 {
+                    &mut plevi_ll_stack[..nlevi]
+                } else {
+                    &mut []
+                };
+                for (i, (col_in, col_out)) in block_in
+                    .chunks_exact(nlevi)
+                    .zip(block_out.chunks_exact_mut(nlevo))
+                    .enumerate()
+                {
+                    let col = col_start + i;
+                    let src = col_in;
+                    let mut sink = OutSlotSliceSink::<TOut, S> {
+                        slice: col_out,
+                        _marker: std::marker::PhantomData,
+                    };
+                    interp_hybrid_column_with_bufs(
+                        &src,
+                        &mut sink,
+                        &prep,
+                        hybm,
+                        intyp,
+                        ps.get_f64(col),
+                        missing_rule,
+                        kxtrp,
+                        ecmwf_col(col),
+                        &mut plevi_stack[..nlevi],
+                        plevi_ln_slice,
+                        plevi_ll_slice,
+                    );
+                }
+            } else {
+                for (i, (col_in, col_out)) in block_in
+                    .chunks_exact(nlevi)
+                    .zip(block_out.chunks_exact_mut(nlevo))
+                    .enumerate()
+                {
+                    let col = col_start + i;
+                    let src = col_in;
+                    let mut sink = OutSlotSliceSink::<TOut, S> {
+                        slice: col_out,
+                        _marker: std::marker::PhantomData,
+                    };
+                    interp_hybrid_column_with_bufs(
+                        &src,
+                        &mut sink,
+                        &prep,
+                        hybm,
+                        intyp,
+                        ps.get_f64(col),
+                        missing_rule,
+                        kxtrp,
+                        ecmwf_col(col),
+                        &mut scratch.plevi[..nlevi],
+                        &mut scratch.plevi_ln,
+                        &mut scratch.plevi_ll,
+                    );
+                }
+            }
+        };
+
         if nouter >= 2 && total_work >= PAR_WORK_THRESHOLD {
-            data.par_chunks(nlevi)
-                .zip(out.par_chunks_mut(nlevo))
+            let cols_per_block = (8_192 / nlevi.max(1)).clamp(32, 256);
+            data.par_chunks(cols_per_block * nlevi)
+                .zip(out.par_chunks_mut(cols_per_block * nlevo))
                 .enumerate()
                 .for_each_init(
-                    || ColScratch::new(nlevi, intyp == 3),
-                    |scratch, (col, (col_in, mut col_out))| {
-                        let src = col_in;
-                        interp_hybrid_column(
-                            &src,
-                            &mut col_out,
-                            &scaled_a_mb,
-                            hybm,
-                            &plevo_mb,
-                            &plevo_ll,
-                            intyp,
-                            ps.get_f64(col),
-                            missing_rule,
-                            kxtrp,
-                            ecmwf_col(col),
-                            scratch,
-                        );
+                    || {
+                        if nlevi > STACK_NLEVI_CAP {
+                            ColScratch::new(nlevi, intyp, precompute_ln)
+                        } else {
+                            ColScratch::new(0, 1, false)
+                        }
+                    },
+                    |scratch, (block_idx, (block_in, block_out))| {
+                        run_block(block_idx * cols_per_block, block_in, block_out, scratch);
                     },
                 );
         } else {
-            let mut scratch = ColScratch::new(nlevi, intyp == 3);
-            for col in 0..nouter {
-                let src = &data[col * nlevi..(col + 1) * nlevi];
-                let mut col_out = &mut out[col * nlevo..(col + 1) * nlevo];
-                interp_hybrid_column(
-                    &src,
-                    &mut col_out,
-                    &scaled_a_mb,
-                    hybm,
-                    &plevo_mb,
-                    &plevo_ll,
-                    intyp,
-                    ps.get_f64(col),
-                    missing_rule,
-                    kxtrp,
-                    ecmwf_col(col),
-                    &mut scratch,
-                );
-            }
+            let mut scratch = if nlevi > STACK_NLEVI_CAP {
+                ColScratch::new(nlevi, intyp, precompute_ln)
+            } else {
+                ColScratch::new(0, 1, false)
+            };
+            run_block(0, data, out, &mut scratch);
         }
     } else {
-        let in_plane = nlevi * ninner;
-        let out_plane = nlevo * ninner;
-        let run_outer =
-            |scratch: &mut ColScratch, (outer, (plane_in, plane_out)): (usize, (&[TIn], &mut [TOut]))| {
-                let col_base = outer * ninner;
-                for inner in 0..ninner {
-                    let col_idx = col_base + inner;
-                    let src = StridedCol {
-                        slice: plane_in,
-                        base: inner,
-                        stride: ninner,
-                        len: nlevi,
-                    };
-                    let mut sink = StridedSink {
-                        slice: plane_out,
-                        base: inner,
-                        stride: ninner,
-                    };
-                    interp_hybrid_column(
-                        &src,
-                        &mut sink,
-                        &scaled_a_mb,
+        let n_tiles = ninner.div_ceil(STRIP_W);
+        let total_tasks = nouter * n_tiles;
+        let out_ptr = DisjointMutPtr(out.as_mut_ptr());
+        if total_tasks >= 2 && total_work >= PAR_WORK_THRESHOLD {
+            (0..total_tasks).into_par_iter().for_each_init(
+                || StripScratch::new(nlevi, nlevo, intyp, precompute_ln),
+                |scratch, task_id| {
+                    let outer = task_id / n_tiles;
+                    let tile = task_id % n_tiles;
+                    let j0 = tile * STRIP_W;
+                    let w = (ninner - j0).min(STRIP_W);
+                    run_c_strip(
+                        data,
+                        ps,
+                        &prep,
                         hybm,
-                        &plevo_mb,
-                        &plevo_ll,
                         intyp,
-                        ps.get_f64(col_idx),
-                        missing_rule,
                         kxtrp,
-                        ecmwf_col(col_idx),
+                        missing_rule,
+                        ecmwf,
+                        tbot,
+                        phis,
+                        varflg,
+                        outer,
+                        j0,
+                        w,
+                        nlevi,
+                        ninner,
+                        out_ptr,
                         scratch,
                     );
-                }
-            };
-
-        if nouter >= 2 && total_work >= PAR_WORK_THRESHOLD {
-            data.par_chunks(in_plane)
-                .zip(out.par_chunks_mut(out_plane))
-                .enumerate()
-                .for_each_init(|| ColScratch::new(nlevi, intyp == 3), run_outer);
+                },
+            );
         } else {
-            let mut scratch = ColScratch::new(nlevi, intyp == 3);
-            for item in data.chunks(in_plane).zip(out.chunks_mut(out_plane)).enumerate() {
-                run_outer(&mut scratch, item);
+            let mut scratch = StripScratch::new(nlevi, nlevo, intyp, precompute_ln);
+            for task_id in 0..total_tasks {
+                let outer = task_id / n_tiles;
+                let tile = task_id % n_tiles;
+                let j0 = tile * STRIP_W;
+                let w = (ninner - j0).min(STRIP_W);
+                run_c_strip(
+                    data,
+                    ps,
+                    &prep,
+                    hybm,
+                    intyp,
+                    kxtrp,
+                    missing_rule,
+                    ecmwf,
+                    tbot,
+                    phis,
+                    varflg,
+                    outer,
+                    j0,
+                    w,
+                    nlevi,
+                    ninner,
+                    out_ptr,
+                    &mut scratch,
+                );
             }
         }
     }
@@ -897,6 +1834,48 @@ pub fn interp_hybrid_to_pressure_nd<TIn: BackendFloat, TOut: BackendFloat>(
     )
 }
 
+/// Interpolate hybrid levels to pressure levels directly into uninitialized C-order memory.
+#[allow(clippy::too_many_arguments)]
+pub fn interp_hybrid_to_pressure_nd_uninit<TIn: BackendFloat, TOut: BackendFloat>(
+    data: &[TIn],
+    ps: FloatSlice<'_>,
+    hyam: &[f64],
+    hybm: &[f64],
+    new_levels: &[f64],
+    p0: f64,
+    intyp: i32,
+    kxtrp: bool,
+    spvl: Option<f64>,
+    ecmwf: bool,
+    tbot: Option<FloatSlice<'_>>,
+    phis: Option<FloatSlice<'_>>,
+    varflg: i32,
+    nouter: usize,
+    nlevi: usize,
+    ninner: usize,
+    out: &mut [MaybeUninit<TOut>],
+) -> Result<(), String> {
+    interp_hybrid_to_pressure_core::<TIn, TOut, MaybeUninit<TOut>>(
+        data,
+        ps,
+        hyam,
+        hybm,
+        new_levels,
+        p0,
+        intyp,
+        kxtrp,
+        MissingRule::OptionalSpvl(spvl),
+        ecmwf,
+        tbot,
+        phis,
+        varflg,
+        nouter,
+        nlevi,
+        ninner,
+        out,
+    )
+}
+
 fn c_strides(shape: &[usize]) -> Vec<usize> {
     let ndim = shape.len();
     let mut strides = vec![1usize; ndim];
@@ -906,16 +1885,8 @@ fn c_strides(shape: &[usize]) -> Vec<usize> {
     strides
 }
 
-/// Streaming hybrid-to-pressure interpolation fused with NaN-aware `sum` or `mean` along
-/// `reduce_axis`, without materializing the full intermediate pressure-level array.
-///
-/// `shape` is the input `data` shape; `lev_axis` and `reduce_axis` must be distinct normalized
-/// axes in `0..shape.len()`. `ps` must be C-contiguous matching `shape` with `lev_axis` removed.
-/// `out` must have length matching `shape` with `lev_axis` replaced by `new_levels.len()` and
-/// `reduce_axis` removed. When all reduced samples at a target pressure level are missing (`count == 0`),
-/// the output value is `NaN` (or `spvl` if specified).
 #[allow(clippy::too_many_arguments)]
-pub fn interp_hybrid_to_pressure_reduce_nd<TIn: BackendFloat>(
+fn interp_hybrid_to_pressure_reduce_nd_impl<TIn: BackendFloat, S: OutSlot<TIn>>(
     data: &[TIn],
     ps: FloatSlice<'_>,
     hyam: &[f64],
@@ -929,7 +1900,7 @@ pub fn interp_hybrid_to_pressure_reduce_nd<TIn: BackendFloat>(
     intyp: i32,
     kxtrp: bool,
     spvl: Option<f64>,
-    out: &mut [TIn],
+    out: &mut [S],
 ) -> Result<(), String> {
     let ndim = shape.len();
     if ndim < 2 {
@@ -991,12 +1962,14 @@ pub fn interp_hybrid_to_pressure_reduce_nd<TIn: BackendFloat>(
     let rule = MissingRule::OptionalSpvl(spvl);
     let missing_fill = TIn::from_f64(rule.missing_value());
     if nred == 0 || nlevi < 2 || !(1..=3).contains(&intyp) {
-        out.fill(missing_fill);
+        for slot in out.iter_mut() {
+            slot.put_val(missing_fill);
+        }
         return Ok(());
     }
 
-    let (scaled_a_mb, plevo_mb, plevo_ll) =
-        prepare_hybrid_pressure_vectors(hyam, hybm, p0, new_levels, intyp)?;
+    let prep = prepare_hybrid_pressure_vectors(hyam, hybm, p0, new_levels, intyp)?;
+    let precompute_ln = intyp == 2 && nlevi <= 2 * nlevo + 8;
 
     let data_strides = c_strides(shape);
     let ps_strides = c_strides(&ps_shape);
@@ -1030,7 +2003,7 @@ pub fn interp_hybrid_to_pressure_reduce_nd<TIn: BackendFloat>(
     }
 
     let make_scratch = || ReduceScratch {
-        col: ColScratch::new(nlevi, intyp == 3),
+        col: ColScratch::new(nlevi, intyp, precompute_ln),
         sum: vec![0.0; nlevo],
         count: vec![0usize; nlevo],
     };
@@ -1060,19 +2033,19 @@ pub fn interp_hybrid_to_pressure_reduce_nd<TIn: BackendFloat>(
             };
             if lev_stride == 1 {
                 let src = &data[col_data_base..col_data_base + nlevi];
-                interp_hybrid_column(
+                interp_hybrid_column_with_bufs(
                     &src,
                     &mut sink,
-                    &scaled_a_mb,
+                    &prep,
                     hybm,
-                    &plevo_mb,
-                    &plevo_ll,
                     intyp,
                     ps_val,
                     rule,
                     kxtrp,
                     None,
-                    &mut scratch.col,
+                    &mut scratch.col.plevi[..nlevi],
+                    &mut scratch.col.plevi_ln,
+                    &mut scratch.col.plevi_ll,
                 );
             } else {
                 let src = StridedCol {
@@ -1081,19 +2054,19 @@ pub fn interp_hybrid_to_pressure_reduce_nd<TIn: BackendFloat>(
                     stride: lev_stride,
                     len: nlevi,
                 };
-                interp_hybrid_column(
+                interp_hybrid_column_with_bufs(
                     &src,
                     &mut sink,
-                    &scaled_a_mb,
+                    &prep,
                     hybm,
-                    &plevo_mb,
-                    &plevo_ll,
                     intyp,
                     ps_val,
                     rule,
                     kxtrp,
                     None,
-                    &mut scratch.col,
+                    &mut scratch.col.plevi[..nlevi],
+                    &mut scratch.col.plevi_ln,
+                    &mut scratch.col.plevi_ll,
                 );
             }
         }
@@ -1121,22 +2094,6 @@ pub fn interp_hybrid_to_pressure_reduce_nd<TIn: BackendFloat>(
     };
 
     if out_lev_stride == 1 {
-        // Fast zero-scatter path (`lev_axis` is the trailing non-reduced axis, e.g. ERA5 `lev_axis = -1`).
-        if n_other >= 2 && total_work >= PAR_WORK_THRESHOLD {
-            out.par_chunks_mut(nlevo)
-                .enumerate()
-                .for_each_init(make_scratch, |scratch, (other_idx, out_col)| {
-                    compute_other_idx(other_idx, scratch, out_col);
-                });
-        } else {
-            let mut scratch = make_scratch();
-            for (other_idx, out_col) in out.chunks_mut(nlevo).enumerate() {
-                compute_other_idx(other_idx, &mut scratch, out_col);
-            }
-        }
-    } else {
-        // General path when `lev_axis` is not trailing in `out_shape`:
-        // compute reduced columns `(n_other, nlevo)` in parallel and scatter into `out_shape`.
         let mut tmp = vec![missing_fill; out_total];
         if n_other >= 2 && total_work >= PAR_WORK_THRESHOLD {
             tmp.par_chunks_mut(nlevo)
@@ -1150,6 +2107,26 @@ pub fn interp_hybrid_to_pressure_reduce_nd<TIn: BackendFloat>(
                 compute_other_idx(other_idx, &mut scratch, out_col);
             }
         }
+        for (dst, &val) in out.iter_mut().zip(tmp.iter()) {
+            dst.put_val(val);
+        }
+    } else {
+        let mut tmp = vec![missing_fill; out_total];
+        if n_other >= 2 && total_work >= PAR_WORK_THRESHOLD {
+            tmp.par_chunks_mut(nlevo)
+                .enumerate()
+                .for_each_init(make_scratch, |scratch, (other_idx, out_col)| {
+                    compute_other_idx(other_idx, scratch, out_col);
+                });
+        } else {
+            let mut scratch = make_scratch();
+            for (other_idx, out_col) in tmp.chunks_mut(nlevo).enumerate() {
+                compute_other_idx(other_idx, &mut scratch, out_col);
+            }
+        }
+        for slot in out.iter_mut() {
+            slot.put_val(missing_fill);
+        }
         for other_idx in 0..n_other {
             let mut rem = other_idx;
             let mut base_out = 0usize;
@@ -1161,10 +2138,83 @@ pub fn interp_hybrid_to_pressure_reduce_nd<TIn: BackendFloat>(
             }
             let src_col = &tmp[other_idx * nlevo..(other_idx + 1) * nlevo];
             for k in 0..nlevo {
-                out[base_out + k * out_lev_stride] = src_col[k];
+                out[base_out + k * out_lev_stride].put_val(src_col[k]);
             }
         }
     }
 
     Ok(())
+}
+
+/// Streaming hybrid-to-pressure interpolation fused with NaN-aware `sum` or `mean` along
+/// `reduce_axis`, without materializing the full intermediate pressure-level array.
+#[allow(clippy::too_many_arguments)]
+pub fn interp_hybrid_to_pressure_reduce_nd<TIn: BackendFloat>(
+    data: &[TIn],
+    ps: FloatSlice<'_>,
+    hyam: &[f64],
+    hybm: &[f64],
+    new_levels: &[f64],
+    p0: f64,
+    shape: &[usize],
+    lev_axis: usize,
+    reduce_axis: usize,
+    reduction: ReductionKind,
+    intyp: i32,
+    kxtrp: bool,
+    spvl: Option<f64>,
+    out: &mut [TIn],
+) -> Result<(), String> {
+    interp_hybrid_to_pressure_reduce_nd_impl(
+        data,
+        ps,
+        hyam,
+        hybm,
+        new_levels,
+        p0,
+        shape,
+        lev_axis,
+        reduce_axis,
+        reduction,
+        intyp,
+        kxtrp,
+        spvl,
+        out,
+    )
+}
+
+/// Streaming hybrid-to-pressure reduction writing directly into uninitialized C-order memory.
+#[allow(clippy::too_many_arguments)]
+pub fn interp_hybrid_to_pressure_reduce_nd_uninit<TIn: BackendFloat>(
+    data: &[TIn],
+    ps: FloatSlice<'_>,
+    hyam: &[f64],
+    hybm: &[f64],
+    new_levels: &[f64],
+    p0: f64,
+    shape: &[usize],
+    lev_axis: usize,
+    reduce_axis: usize,
+    reduction: ReductionKind,
+    intyp: i32,
+    kxtrp: bool,
+    spvl: Option<f64>,
+    out: &mut [MaybeUninit<TIn>],
+) -> Result<(), String> {
+    interp_hybrid_to_pressure_reduce_nd_impl::<TIn, MaybeUninit<TIn>>(
+        data,
+        ps,
+        hyam,
+        hybm,
+        new_levels,
+        p0,
+        shape,
+        lev_axis,
+        reduce_axis,
+        reduction,
+        intyp,
+        kxtrp,
+        spvl,
+        out,
+    )
 }

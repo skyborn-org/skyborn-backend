@@ -19,28 +19,41 @@ use skyborn_interp::int2p::{
 use crate::maybe_detach;
 
 enum F64Seq<'py> {
-    Borrowed(PyReadonlyArray1<'py, f64>),
+    Borrowed(&'py [f64]),
     Owned(Vec<f64>),
 }
 
 impl<'py> F64Seq<'py> {
-    #[inline]
+    #[inline(always)]
     fn as_slice(&self) -> &[f64] {
         match self {
-            Self::Borrowed(a) => a.as_slice().expect("validated contiguous"),
+            Self::Borrowed(sl) => sl,
             Self::Owned(v) => v.as_slice(),
         }
     }
 }
 
+#[inline]
 fn extract_1d_f64<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     ndim_err: &str,
 ) -> PyResult<F64Seq<'py>> {
+    if let Ok(arr64) = obj.cast::<PyArray1<f64>>() {
+        // SAFETY: `dinterp_pressure_1d` holds the GIL on the un-detached fast path and
+        // `as_slice()` validates C-contiguity.
+        if let Ok(sl) = unsafe { arr64.as_slice() } {
+            let sl_static: &'py [f64] = unsafe { std::mem::transmute::<&[f64], &'py [f64]>(sl) };
+            return Ok(F64Seq::Borrowed(sl_static));
+        }
+        return Ok(F64Seq::Owned(
+            unsafe { arr64.as_array() }.iter().copied().collect(),
+        ));
+    }
     if let Ok(arr64) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
-        if arr64.as_slice().is_ok() {
-            return Ok(F64Seq::Borrowed(arr64));
+        if let Ok(sl) = arr64.as_slice() {
+            let sl_static: &'py [f64] = unsafe { std::mem::transmute::<&[f64], &'py [f64]>(sl) };
+            return Ok(F64Seq::Borrowed(sl_static));
         }
         return Ok(F64Seq::Owned(arr64.as_array().iter().copied().collect()));
     }

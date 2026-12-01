@@ -1,6 +1,7 @@
 //! PyO3 bindings for `skyborn-interp::rcm` (`drcm2points`, `drcm2rgrid`, `drgrid2rcm`).
 
 use std::borrow::Cow;
+use std::mem::MaybeUninit;
 
 use numpy::{
     ndarray::{Ix2, Ix3},
@@ -10,8 +11,9 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use skyborn_core::PAR_WORK_THRESHOLD;
 use skyborn_interp::rcm::{
-    drcm2points_into as rs_drcm2points_into, drcm2rgrid_into as rs_drcm2rgrid_into,
-    drgrid2rcm_into as rs_drgrid2rcm_into, RCM_PAR_POINTS_THRESHOLD,
+    drcm2points_into_uninit as rs_drcm2points_into_uninit,
+    drcm2rgrid_into_uninit as rs_drcm2rgrid_into_uninit,
+    drgrid2rcm_into_uninit as rs_drgrid2rcm_into_uninit, RCM_PAR_POINTS_THRESHOLD,
 };
 
 use crate::maybe_detach;
@@ -44,6 +46,28 @@ fn to_fortran_2d<'a>(arr: &'a PyReadonlyArrayDyn<'_, f64>) -> Cow<'a, [f64]> {
         .into_dimensionality::<Ix2>()
         .expect("caller verified ndim == 2");
     let (nx, ny) = (v2.shape()[0], v2.shape()[1]);
+    if let Some(src) = v2.as_slice() {
+        let total = nx * ny;
+        let mut out = vec![0.0_f64; total];
+        const TILE: usize = 16;
+        let mut ix0 = 0usize;
+        while ix0 < nx {
+            let ix1 = (ix0 + TILE).min(nx);
+            let mut iy0 = 0usize;
+            while iy0 < ny {
+                let iy1 = (iy0 + TILE).min(ny);
+                for ix in ix0..ix1 {
+                    let src_row = &src[ix * ny..];
+                    for iy in iy0..iy1 {
+                        out[iy * nx + ix] = src_row[iy];
+                    }
+                }
+                iy0 = iy1;
+            }
+            ix0 = ix1;
+        }
+        return Cow::Owned(out);
+    }
     let mut out = Vec::with_capacity(nx * ny);
     for iy in 0..ny {
         for ix in 0..nx {
@@ -67,26 +91,33 @@ fn to_fortran_fi<'a>(
     }
     let view = arr.as_array();
     if ndim == 2 {
-        let v2 = view
-            .into_dimensionality::<Ix2>()
-            .expect("verified ndim == 2");
-        let mut out = Vec::with_capacity(nxi * nyi);
-        for iy in 0..nyi {
-            for ix in 0..nxi {
-                out.push(v2[[ix, iy]]);
-            }
-        }
-        return Ok(Cow::Owned(out));
+        return Ok(to_fortran_2d(arr));
     }
     if ndim == 3 {
         let v3 = view
             .into_dimensionality::<Ix3>()
             .expect("verified ndim == 3");
-        let mut out = Vec::with_capacity(nxi * nyi * ngrd);
+        let plane = nxi * nyi;
+        let mut out = vec![0.0_f64; plane * ngrd];
+        if let Some(src) = v3.as_slice() {
+            // C-order `(ix, iy, ng)` -> Fortran-order `(ng, iy, ix)`: sequential reads over `src`.
+            for ix in 0..nxi {
+                let ix_src = ix * nyi * ngrd;
+                for iy in 0..nyi {
+                    let src_cell = &src[ix_src + iy * ngrd..ix_src + (iy + 1) * ngrd];
+                    let dst_base = iy * nxi + ix;
+                    for ng in 0..ngrd {
+                        out[ng * plane + dst_base] = src_cell[ng];
+                    }
+                }
+            }
+            return Ok(Cow::Owned(out));
+        }
         for ng in 0..ngrd {
+            let dst_plane = &mut out[ng * plane..(ng + 1) * plane];
             for iy in 0..nyi {
                 for ix in 0..nxi {
-                    out.push(v3[[ix, iy, ng]]);
+                    dst_plane[iy * nxi + ix] = v3[[ix, iy, ng]];
                 }
             }
         }
@@ -177,10 +208,10 @@ fn drcm2points<'py>(
     let fi_f = to_fortran_fi(&fi_arr, nxi, nyi, ngrd)?;
     let yo = to_contiguous_1d(&lat1d_arr);
     let xo = to_contiguous_1d(&lon1d_arr);
-    let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl): (&[f64], &[f64], &[f64], &[f64], &[f64]) =
-        (&yi, &xi, &fi_f, &yo, &xo);
+    let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl) =
+        (&*yi, &*xi, &*fi_f, &*yo, &*xo);
 
-    let out_arr = PyArray2::<f64>::zeros(py, [nxyo, ngrd], true);
+    let out_arr = unsafe { PyArray2::<f64>::new(py, [nxyo, ngrd], true) };
     let detach_work = if nxyo >= RCM_PAR_POINTS_THRESHOLD {
         PAR_WORK_THRESHOLD
     } else {
@@ -189,15 +220,13 @@ fn drcm2points<'py>(
             .saturating_add(nxyo.saturating_mul(ngrd))
     };
     let ier = {
-        let mut rw = out_arr.readwrite();
-        let mut view = rw.as_array_mut();
-        let fo_slice = view
-            .view_mut()
-            .reversed_axes()
-            .into_slice()
-            .expect("fresh F-order PyArray2 is contiguous");
+        // SAFETY: `out_arr` is uniquely owned, F-contiguous with `nxyo * ngrd` elements,
+        // and `rs_drcm2points_into_uninit` writes every element before returning `Ok`.
+        let fo_slice = unsafe {
+            std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, nxyo * ngrd)
+        };
         maybe_detach(py, detach_work, || {
-            rs_drcm2points_into(
+            rs_drcm2points_into_uninit(
                 ngrd, nyi, nxi, yi_sl, xi_sl, fi_sl, nxyo, yo_sl, xo_sl, xmsg, opt, 1, 1,
                 fo_slice,
             )
@@ -278,26 +307,24 @@ fn drcm2rgrid<'py>(
     let fi_f = to_fortran_fi(&fi_arr, nxi, nyi, ngrd)?;
     let yo = to_contiguous_1d(&lat1d_arr);
     let xo = to_contiguous_1d(&lon1d_arr);
-    let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl): (&[f64], &[f64], &[f64], &[f64], &[f64]) =
-        (&yi, &xi, &fi_f, &yo, &xo);
+    let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl) =
+        (&*yi, &*xi, &*fi_f, &*yo, &*xo);
 
-    let out_arr = PyArray3::<f64>::zeros(py, [nxo, nyo, ngrd], true);
     let n_pts = nxo.saturating_mul(nyo);
+    let out_arr = unsafe { PyArray3::<f64>::new(py, [nxo, nyo, ngrd], true) };
     let detach_work = if n_pts >= RCM_PAR_POINTS_THRESHOLD {
         PAR_WORK_THRESHOLD
     } else {
         n_pts.saturating_mul(ngrd)
     };
     let ier = {
-        let mut rw = out_arr.readwrite();
-        let mut view = rw.as_array_mut();
-        let fo_slice = view
-            .view_mut()
-            .reversed_axes()
-            .into_slice()
-            .expect("fresh F-order PyArray3 is contiguous");
+        // SAFETY: `out_arr` is uniquely owned, F-contiguous with `n_pts * ngrd` elements,
+        // and `rs_drcm2rgrid_into_uninit` writes every element before returning `Ok`.
+        let fo_slice = unsafe {
+            std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, n_pts * ngrd)
+        };
         maybe_detach(py, detach_work, || {
-            rs_drcm2rgrid_into(
+            rs_drcm2rgrid_into_uninit(
                 ngrd, nyi, nxi, yi_sl, xi_sl, fi_sl, nyo, yo_sl, nxo, xo_sl, xmsg, ncrit, opt,
                 fo_slice,
             )
@@ -373,26 +400,24 @@ fn drgrid2rcm<'py>(
     let fi_f = to_fortran_fi(&fi_arr, nxi, nyi, ngrd)?;
     let yo = to_fortran_2d(&lat2d_arr);
     let xo = to_fortran_2d(&lon2d_arr);
-    let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl): (&[f64], &[f64], &[f64], &[f64], &[f64]) =
-        (&yi, &xi, &fi_f, &yo, &xo);
+    let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl) =
+        (&*yi, &*xi, &*fi_f, &*yo, &*xo);
 
-    let out_arr = PyArray3::<f64>::zeros(py, [nxo, nyo, ngrd], true);
     let n_pts = nxo.saturating_mul(nyo);
+    let out_arr = unsafe { PyArray3::<f64>::new(py, [nxo, nyo, ngrd], true) };
     let detach_work = if n_pts >= RCM_PAR_POINTS_THRESHOLD {
         PAR_WORK_THRESHOLD
     } else {
         n_pts.saturating_mul(ngrd)
     };
     let ier = {
-        let mut rw = out_arr.readwrite();
-        let mut view = rw.as_array_mut();
-        let fo_slice = view
-            .view_mut()
-            .reversed_axes()
-            .into_slice()
-            .expect("fresh F-order PyArray3 is contiguous");
+        // SAFETY: `out_arr` is uniquely owned, F-contiguous with `n_pts * ngrd` elements,
+        // and `rs_drgrid2rcm_into_uninit` writes every element before returning `Ok`.
+        let fo_slice = unsafe {
+            std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, n_pts * ngrd)
+        };
         maybe_detach(py, detach_work, || {
-            rs_drgrid2rcm_into(
+            rs_drgrid2rcm_into_uninit(
                 ngrd, nyi, nxi, yi_sl, xi_sl, fi_sl, nyo, nxo, yo_sl, xo_sl, xmsg, ncrit, opt,
                 fo_slice,
             )

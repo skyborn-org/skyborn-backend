@@ -19,17 +19,23 @@ mod nodes;
 mod tests;
 
 pub use nd::{
-    delta_pressure_hybrid_nd, geopotential_height_hybrid_nd, hybrid_hydrostatic_nd,
-    interp_hybrid_to_pressure_nd, interp_hybrid_to_pressure_reduce_nd,
+    delta_pressure_hybrid_nd, delta_pressure_hybrid_nd_uninit, geopotential_height_hybrid_nd,
+    geopotential_height_hybrid_nd_uninit, hybrid_hydrostatic_nd, hybrid_hydrostatic_nd_uninit,
+    interp_hybrid_to_pressure_nd, interp_hybrid_to_pressure_nd_uninit,
+    interp_hybrid_to_pressure_reduce_nd, interp_hybrid_to_pressure_reduce_nd_uninit,
 };
 pub use nodes::{
     delta_pressure_hybrid_pa, delta_pressure_hybrid_pa_uninit,
     geopotential_height_hybrid_corder_pa, pressure_at_hybrid_levels_pa,
     pressure_at_hybrid_levels_pa_uninit, sigma2hybrid_nodes, sigma2hybrid_nodes_corder,
-    vinth2p_ecmwf_nodes_corder_pa, vinth2p_ecmwf_nodes_pa, vinth2p_nodes_corder_pa,
-    vinth2p_nodes_pa,
+    sigma2hybrid_nodes_uninit, vinth2p_ecmwf_nodes_corder_pa, vinth2p_ecmwf_nodes_pa,
+    vinth2p_ecmwf_nodes_pa_uninit, vinth2p_nodes_corder_pa, vinth2p_nodes_pa,
+    vinth2p_nodes_pa_c_in_uninit, vinth2p_nodes_pa_uninit,
 };
 
+use std::mem::MaybeUninit;
+
+use skyborn_core::fast_math::{fast_ln_f64_hp, fast_ln_f64_hp_slice};
 use skyborn_core::BackendFloat;
 
 // Legacy vinth2p extrapolation constants (matching vinth2p_kernels.f90).
@@ -105,7 +111,7 @@ impl ReductionKind {
 
 #[inline(always)]
 fn double_log_pressure(pressure_mb: f64) -> f64 {
-    (pressure_mb + 2.72).ln().ln()
+    fast_ln_f64_hp(fast_ln_f64_hp(pressure_mb + 2.72))
 }
 
 #[inline(always)]
@@ -183,7 +189,7 @@ fn interpolate_linear(lower: f64, upper: f64, p_out: f64, p_lower: f64, p_upper:
 
 #[inline(always)]
 fn interpolate_log(lower: f64, upper: f64, p_out: f64, p_lower: f64, p_upper: f64) -> f64 {
-    lower + (upper - lower) * (p_out / p_lower).ln() / (p_upper / p_lower).ln()
+    lower + (upper - lower) * fast_ln_f64_hp(p_out / p_lower) / fast_ln_f64_hp(p_upper / p_lower)
 }
 
 #[inline(always)]
@@ -209,7 +215,7 @@ fn extrapolate_temperature(
     let hgt = phi_sfc * GINV_VINTH;
 
     let alnp = if hgt < 2000.0 {
-        ALPHA_VINTH * (plev_out / psfc_mb).ln()
+        ALPHA_VINTH * fast_ln_f64_hp(plev_out / psfc_mb)
     } else {
         let t0 = tstar + 0.0065 * hgt;
         let tplat = t0.min(298.0);
@@ -221,7 +227,7 @@ fn extrapolate_temperature(
         if tprime0 < tstar {
             0.0
         } else {
-            RD_VINTH * (tprime0 - tstar) / phi_sfc * (plev_out / psfc_mb).ln()
+            RD_VINTH * (tprime0 - tstar) / phi_sfc * fast_ln_f64_hp(plev_out / psfc_mb)
         }
     };
 
@@ -253,7 +259,7 @@ fn extrapolate_geopotential(
         tstar = 0.5 * (tstar + 255.0);
     }
 
-    let ln_ratio = (plev_out / psfc_mb).ln();
+    let ln_ratio = fast_ln_f64_hp(plev_out / psfc_mb);
     let alnp = alph * ln_ratio;
     hgt - RD_VINTH * tstar * GINV_VINTH * ln_ratio * (1.0 + 0.5 * alnp + (1.0 / 6.0) * alnp * alnp)
 }
@@ -318,49 +324,135 @@ impl<T: BackendFloat> ColumnSink for &mut [T] {
     }
 }
 
-struct StridedSink<'a, T> {
-    slice: &'a mut [T],
-    base: usize,
-    stride: usize,
+// StridedSink removed (unused after C-order tiled strip optimization).
+
+pub(super) trait F64OutSlot: Send {
+    fn put(&mut self, val: f64);
 }
 
-impl<'a, T: BackendFloat> ColumnSink for StridedSink<'a, T> {
+impl F64OutSlot for f64 {
     #[inline(always)]
-    fn set_f64(&mut self, k: usize, val: f64) {
-        self.slice[self.base + k * self.stride] = T::from_f64(val);
+    fn put(&mut self, val: f64) {
+        *self = val;
+    }
+}
+
+impl F64OutSlot for MaybeUninit<f64> {
+    #[inline(always)]
+    fn put(&mut self, val: f64) {
+        self.write(val);
+    }
+}
+
+pub(super) trait OutSlot<T: BackendFloat>: Send + Sync {
+    fn put_f64(&mut self, val: f64);
+    fn put_val(&mut self, val: T);
+}
+
+impl<T: BackendFloat> OutSlot<T> for T {
+    #[inline(always)]
+    fn put_f64(&mut self, val: f64) {
+        *self = T::from_f64(val);
     }
 
     #[inline(always)]
-    fn set_missing(&mut self, k: usize, missing_val: f64) {
-        self.slice[self.base + k * self.stride] = T::from_f64(missing_val);
+    fn put_val(&mut self, val: T) {
+        *self = val;
+    }
+}
+
+impl<T: BackendFloat> OutSlot<T> for MaybeUninit<T> {
+    #[inline(always)]
+    fn put_f64(&mut self, val: f64) {
+        self.write(T::from_f64(val));
     }
 
     #[inline(always)]
-    fn fill_missing(&mut self, nlevo: usize, missing_val: f64) {
-        let fill = T::from_f64(missing_val);
-        let mut idx = self.base;
-        for _ in 0..nlevo {
-            self.slice[idx] = fill;
-            idx += self.stride;
-        }
+    fn put_val(&mut self, val: T) {
+        self.write(val);
     }
 }
 
 struct ColScratch {
     plevi: Vec<f64>,
+    plevi_ln: Vec<f64>,
     plevi_ll: Vec<f64>,
 }
 
 impl ColScratch {
-    fn new(nlevi: usize, need_loglog: bool) -> Self {
+    fn new(nlevi: usize, intyp: i32, precompute_ln: bool) -> Self {
         Self {
             plevi: vec![0.0; nlevi],
-            plevi_ll: if need_loglog {
+            plevi_ln: if intyp == 2 && precompute_ln {
+                vec![0.0; nlevi]
+            } else {
+                Vec::new()
+            },
+            plevi_ll: if intyp == 3 {
                 vec![0.0; nlevi]
             } else {
                 Vec::new()
             },
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutputOrder {
+    Ascending,
+    Descending,
+    Unordered,
+}
+
+pub(super) struct PreparedHybridLevels {
+    pub scaled_a_mb: Vec<f64>,
+    pub pure_pressure_ln: Vec<f64>,
+    pub pure_top_count: usize,
+    pub plevo_mb: Vec<f64>,
+    pub plevo_ln: Vec<f64>,
+    pub plevo_ll: Vec<f64>,
+    pub order: OutputOrder,
+}
+
+#[inline(always)]
+fn precompute_ln_slice(src: &[f64], dst: &mut [f64]) {
+    fast_ln_f64_hp_slice(src, dst);
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn eval_bracket_value(
+    intyp: i32,
+    d_lo: f64,
+    d_hi: f64,
+    p_out: f64,
+    p_lo: f64,
+    p_hi: f64,
+    p_out_ln: f64,
+    plevi_ln: &[f64],
+    plevo_ll_k: f64,
+    plevi_ll: &[f64],
+    kp: usize,
+) -> f64 {
+    match intyp {
+        1 => interpolate_linear(d_lo, d_hi, p_out, p_lo, p_hi),
+        2 => {
+            if !plevi_ln.is_empty() {
+                let ln_lo = plevi_ln[kp];
+                let ln_hi = plevi_ln[kp + 1];
+                d_lo + (d_hi - d_lo) * (p_out_ln - ln_lo) / (ln_hi - ln_lo)
+            } else {
+                interpolate_log(d_lo, d_hi, p_out, p_lo, p_hi)
+            }
+        }
+        3 => interpolate_loglog_precomputed(
+            d_lo,
+            d_hi,
+            plevo_ll_k,
+            plevi_ll[kp],
+            plevi_ll[kp + 1] - plevi_ll[kp],
+        ),
+        _ => unreachable!(),
     }
 }
 
@@ -399,22 +491,23 @@ struct EcmwfParams {
     phis: f64,
 }
 
+#[inline]
 #[allow(clippy::too_many_arguments)]
-fn interp_hybrid_column<S: ColumnSource, D: ColumnSink>(
+fn interp_hybrid_column_with_bufs<S: ColumnSource, D: ColumnSink>(
     src: &S,
     sink: &mut D,
-    scaled_a_mb: &[f64],
+    prep: &PreparedHybridLevels,
     hbcofb: &[f64],
-    plevo_mb: &[f64],
-    plevo_ll: &[f64],
     intyp: i32,
     psfc: f64,
     missing_rule: MissingRule,
     kxtrp: bool,
     ecmwf: Option<EcmwfParams>,
-    scratch: &mut ColScratch,
+    plevi: &mut [f64],
+    plevi_ln: &mut [f64],
+    plevi_ll: &mut [f64],
 ) {
-    let nlevo = plevo_mb.len();
+    let nlevo = prep.plevo_mb.len();
     if nlevo == 0 {
         return;
     }
@@ -426,7 +519,7 @@ fn interp_hybrid_column<S: ColumnSource, D: ColumnSink>(
     }
 
     let psfc_mb = psfc * 0.01;
-    let plevi = &mut scratch.plevi[..nlevi];
+    let scaled_a_mb = &prep.scaled_a_mb;
     for k in 0..nlevi {
         plevi[k] = scaled_a_mb[k] + hbcofb[k] * psfc_mb;
     }
@@ -436,11 +529,125 @@ fn interp_hybrid_column<S: ColumnSource, D: ColumnSink>(
     let bottom_pair_idx = lowest_bracketing_level_index(plevi, is_ascending);
     let bottom_pressure = plevi[bottom_idx];
 
-    if intyp == 3 {
-        let plevi_ll = &mut scratch.plevi_ll[..nlevi];
+    if intyp == 2 && !plevi_ln.is_empty() {
+        let top = prep.pure_top_count.min(nlevi);
+        plevi_ln[..top].copy_from_slice(&prep.pure_pressure_ln[..top]);
+        if top < nlevi {
+            precompute_ln_slice(&plevi[top..nlevi], &mut plevi_ln[top..nlevi]);
+        }
+    } else if intyp == 3 {
         for k in 0..nlevi {
             plevi_ll[k] = double_log_pressure(plevi[k]);
         }
+    }
+
+    let max_kp = nlevi - 2;
+    let mut kp_hint = match (is_ascending, prep.order) {
+        (true, OutputOrder::Descending) | (false, OutputOrder::Ascending) => max_kp,
+        _ => 0,
+    };
+
+    let plevo_mb = &prep.plevo_mb;
+    let plevo_ln = &prep.plevo_ln;
+    let plevo_ll = &prep.plevo_ll;
+
+    if ecmwf.is_none() && prep.order != OutputOrder::Unordered && intyp == 1 {
+        for (k, &p_out) in plevo_mb.iter().enumerate().take(nlevo) {
+            let kp = if p_out > bottom_pressure {
+                if !kxtrp {
+                    sink.set_missing(k, missing_val);
+                    continue;
+                }
+                bottom_pair_idx
+            } else {
+                match (is_ascending, prep.order) {
+                    (true, OutputOrder::Descending) => {
+                        while kp_hint > 0 && p_out <= plevi[kp_hint] {
+                            kp_hint -= 1;
+                        }
+                        kp_hint
+                    }
+                    (true, OutputOrder::Ascending) => {
+                        while kp_hint < max_kp && p_out > plevi[kp_hint + 1] {
+                            kp_hint += 1;
+                        }
+                        kp_hint
+                    }
+                    (false, OutputOrder::Descending) => {
+                        while kp_hint < max_kp && p_out < plevi[kp_hint + 1] {
+                            kp_hint += 1;
+                        }
+                        kp_hint
+                    }
+                    (false, OutputOrder::Ascending) => {
+                        while kp_hint > 0 && p_out >= plevi[kp_hint] {
+                            kp_hint -= 1;
+                        }
+                        kp_hint
+                    }
+                    (_, OutputOrder::Unordered) => unreachable!(),
+                }
+            };
+            let d_lo = src.get_f64(kp);
+            let d_hi = src.get_f64(kp + 1);
+            let p_lo = plevi[kp];
+            let p_hi = plevi[kp + 1];
+            sink.set_f64(
+                k,
+                (d_hi - d_lo).mul_add((p_out - p_lo) / (p_hi - p_lo), d_lo),
+            );
+        }
+        return;
+    }
+
+    if ecmwf.is_none() && prep.order != OutputOrder::Unordered && intyp == 2 && !plevi_ln.is_empty() {
+        for k in 0..nlevo {
+            let p_out = plevo_mb[k];
+            let kp = if p_out > bottom_pressure {
+                if !kxtrp {
+                    sink.set_missing(k, missing_val);
+                    continue;
+                }
+                bottom_pair_idx
+            } else {
+                match (is_ascending, prep.order) {
+                    (true, OutputOrder::Descending) => {
+                        while kp_hint > 0 && p_out <= plevi[kp_hint] {
+                            kp_hint -= 1;
+                        }
+                        kp_hint
+                    }
+                    (true, OutputOrder::Ascending) => {
+                        while kp_hint < max_kp && p_out > plevi[kp_hint + 1] {
+                            kp_hint += 1;
+                        }
+                        kp_hint
+                    }
+                    (false, OutputOrder::Descending) => {
+                        while kp_hint < max_kp && p_out < plevi[kp_hint + 1] {
+                            kp_hint += 1;
+                        }
+                        kp_hint
+                    }
+                    (false, OutputOrder::Ascending) => {
+                        while kp_hint > 0 && p_out >= plevi[kp_hint] {
+                            kp_hint -= 1;
+                        }
+                        kp_hint
+                    }
+                    (_, OutputOrder::Unordered) => unreachable!(),
+                }
+            };
+            let d_lo = src.get_f64(kp);
+            let d_hi = src.get_f64(kp + 1);
+            let ln_lo = plevi_ln[kp];
+            let ln_hi = plevi_ln[kp + 1];
+            sink.set_f64(
+                k,
+                (d_hi - d_lo).mul_add((plevo_ln[k] - ln_lo) / (ln_hi - ln_lo), d_lo),
+            );
+        }
+        return;
     }
 
     for k in 0..nlevo {
@@ -474,44 +681,74 @@ fn interp_hybrid_column<S: ColumnSource, D: ColumnSink>(
             let kp = bottom_pair_idx;
             let d_lo = src.get_f64(kp);
             let d_hi = src.get_f64(kp + 1);
-            let val = match intyp {
-                1 => interpolate_linear(d_lo, d_hi, p_out, plevi[kp], plevi[kp + 1]),
-                2 => interpolate_log(d_lo, d_hi, p_out, plevi[kp], plevi[kp + 1]),
-                3 => {
-                    let ll = &scratch.plevi_ll;
-                    interpolate_loglog_precomputed(
-                        d_lo,
-                        d_hi,
-                        plevo_ll[k],
-                        ll[kp],
-                        ll[kp + 1] - ll[kp],
-                    )
-                }
-                _ => unreachable!(),
-            };
+            let p_out_ln = if intyp == 2 { plevo_ln[k] } else { 0.0 };
+            let p_out_ll = if intyp == 3 { plevo_ll[k] } else { 0.0 };
+            let val = eval_bracket_value(
+                intyp,
+                d_lo,
+                d_hi,
+                p_out,
+                plevi[kp],
+                plevi[kp + 1],
+                p_out_ln,
+                plevi_ln,
+                p_out_ll,
+                plevi_ll,
+                kp,
+            );
             sink.set_f64(k, val);
         } else {
-            let Some(kp) = locate_bracketing_level_ordered(p_out, plevi, is_ascending) else {
-                sink.set_missing(k, missing_val);
-                continue;
+            let kp = match (is_ascending, prep.order) {
+                (true, OutputOrder::Descending) => {
+                    while kp_hint > 0 && p_out <= plevi[kp_hint] {
+                        kp_hint -= 1;
+                    }
+                    kp_hint
+                }
+                (true, OutputOrder::Ascending) => {
+                    while kp_hint < max_kp && p_out > plevi[kp_hint + 1] {
+                        kp_hint += 1;
+                    }
+                    kp_hint
+                }
+                (false, OutputOrder::Descending) => {
+                    while kp_hint < max_kp && p_out < plevi[kp_hint + 1] {
+                        kp_hint += 1;
+                    }
+                    kp_hint
+                }
+                (false, OutputOrder::Ascending) => {
+                    while kp_hint > 0 && p_out >= plevi[kp_hint] {
+                        kp_hint -= 1;
+                    }
+                    kp_hint
+                }
+                (_, OutputOrder::Unordered) => {
+                    let Some(found) = locate_bracketing_level_ordered(p_out, plevi, is_ascending)
+                    else {
+                        sink.set_missing(k, missing_val);
+                        continue;
+                    };
+                    found
+                }
             };
             let d_lo = src.get_f64(kp);
             let d_hi = src.get_f64(kp + 1);
-            let val = match intyp {
-                1 => interpolate_linear(d_lo, d_hi, p_out, plevi[kp], plevi[kp + 1]),
-                2 => interpolate_log(d_lo, d_hi, p_out, plevi[kp], plevi[kp + 1]),
-                3 => {
-                    let ll = &scratch.plevi_ll;
-                    interpolate_loglog_precomputed(
-                        d_lo,
-                        d_hi,
-                        plevo_ll[k],
-                        ll[kp],
-                        ll[kp + 1] - ll[kp],
-                    )
-                }
-                _ => unreachable!(),
-            };
+            let p_out_ln = if intyp == 2 { plevo_ln[k] } else { 0.0 };
+            let p_out_ll = if intyp == 3 { plevo_ll[k] } else { 0.0 };
+            let val = eval_bracket_value(
+                intyp,
+                d_lo,
+                d_hi,
+                p_out,
+                plevi[kp],
+                plevi[kp + 1],
+                p_out_ln,
+                plevi_ln,
+                p_out_ll,
+                plevi_ll,
+                kp,
+            );
             sink.set_f64(k, val);
         }
     }
@@ -523,17 +760,42 @@ fn prepare_hybrid_pressure_vectors(
     p0: f64,
     plevo: &[f64],
     intyp: i32,
-) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>), String> {
+) -> Result<PreparedHybridLevels, String> {
     if hbcofa.len() != hbcofb.len() {
         return Err("hbcofa and hbcofb must have the same length".to_string());
     }
     let p0_mb = p0 * 0.01;
     let scaled_a_mb: Vec<f64> = hbcofa.iter().map(|&a| a * p0_mb).collect();
+    let pure_top_count = hbcofb.iter().take_while(|&&b| b == 0.0).count();
+    let pure_pressure_ln: Vec<f64> = scaled_a_mb[..pure_top_count]
+        .iter()
+        .map(|&a_mb| if a_mb > 0.0 { fast_ln_f64_hp(a_mb) } else { 0.0 })
+        .collect();
     let plevo_mb: Vec<f64> = plevo.iter().map(|&p| p * 0.01).collect();
+    let order = if plevo_mb.len() <= 1 || plevo_mb.windows(2).all(|w| w[0] <= w[1]) {
+        OutputOrder::Ascending
+    } else if plevo_mb.windows(2).all(|w| w[0] >= w[1]) {
+        OutputOrder::Descending
+    } else {
+        OutputOrder::Unordered
+    };
+    let plevo_ln = if intyp == 2 {
+        plevo_mb.iter().map(|&p| fast_ln_f64_hp(p)).collect()
+    } else {
+        Vec::new()
+    };
     let plevo_ll = if intyp == 3 {
         plevo_mb.iter().map(|&p| double_log_pressure(p)).collect()
     } else {
         Vec::new()
     };
-    Ok((scaled_a_mb, plevo_mb, plevo_ll))
+    Ok(PreparedHybridLevels {
+        scaled_a_mb,
+        pure_pressure_ln,
+        pure_top_count,
+        plevo_mb,
+        plevo_ln,
+        plevo_ll,
+        order,
+    })
 }

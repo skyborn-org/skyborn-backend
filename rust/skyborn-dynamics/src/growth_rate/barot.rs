@@ -37,6 +37,165 @@ pub fn interp_pressure_profile_no_extrap(
     ))
 }
 
+/// Precomputed ascending source-pressure metadata shared across batched profiles.
+pub(super) struct PreparedSourcePressure {
+    pub(super) valid: bool,
+    pub(super) reversed: bool,
+    pub(super) interp_kind: i32,
+    pub(super) p_asc: Vec<f64>,
+    pub(super) ln_p_asc: Vec<f64>,
+    pub(super) inv_delta: Vec<f64>,
+}
+
+impl PreparedSourcePressure {
+    pub(super) fn new(source_pressure: &[f64], interp_kind: i32) -> Self {
+        let nin = source_pressure.len();
+        if nin < 2 {
+            return Self {
+                valid: false,
+                reversed: false,
+                interp_kind,
+                p_asc: Vec::new(),
+                ln_p_asc: Vec::new(),
+                inv_delta: Vec::new(),
+            };
+        }
+        let reversed = source_pressure[0] > source_pressure[nin - 1];
+        let p_asc: Vec<f64> = if reversed {
+            source_pressure.iter().rev().copied().collect()
+        } else {
+            source_pressure.to_vec()
+        };
+        for idx in 0..nin - 1 {
+            if p_asc[idx] >= p_asc[idx + 1] || !p_asc[idx].is_finite() {
+                return Self {
+                    valid: false,
+                    reversed,
+                    interp_kind,
+                    p_asc: Vec::new(),
+                    ln_p_asc: Vec::new(),
+                    inv_delta: Vec::new(),
+                };
+            }
+        }
+        if !p_asc[nin - 1].is_finite() {
+            return Self {
+                valid: false,
+                reversed,
+                interp_kind,
+                p_asc: Vec::new(),
+                ln_p_asc: Vec::new(),
+                inv_delta: Vec::new(),
+            };
+        }
+        if interp_kind == 2 && p_asc.iter().any(|&p| p <= 0.0) {
+            return Self {
+                valid: false,
+                reversed,
+                interp_kind,
+                p_asc: Vec::new(),
+                ln_p_asc: Vec::new(),
+                inv_delta: Vec::new(),
+            };
+        }
+
+        let mut ln_p_asc = Vec::new();
+        let mut inv_delta = Vec::with_capacity(nin - 1);
+        if interp_kind == 1 {
+            for idx in 0..nin - 1 {
+                inv_delta.push(1.0 / (p_asc[idx + 1] - p_asc[idx]));
+            }
+        } else {
+            ln_p_asc.reserve(nin);
+            for &p in &p_asc {
+                ln_p_asc.push(p.ln());
+            }
+            for idx in 0..nin - 1 {
+                inv_delta.push(1.0 / (ln_p_asc[idx + 1] - ln_p_asc[idx]));
+            }
+        }
+
+        Self {
+            valid: true,
+            reversed,
+            interp_kind,
+            p_asc,
+            ln_p_asc,
+            inv_delta,
+        }
+    }
+
+    /// Interpolates both `u_src` and `t_src` onto `target_pressure` in a single bracket walk.
+    /// Returns `0` on success or nonzero on invalid/out-of-range `target_pressure`.
+    #[inline]
+    pub(super) fn interp_pair_no_extrap(
+        &self,
+        u_src: &[f64],
+        t_src: &[f64],
+        target_pressure: &[f64],
+        u_out: &mut [f64],
+        t_out: &mut [f64],
+    ) -> i32 {
+        if !self.valid {
+            return 1;
+        }
+        let nin = self.p_asc.len();
+        let nout = target_pressure.len();
+        if nout > 1 {
+            for idx in 0..nout - 1 {
+                if target_pressure[idx] >= target_pressure[idx + 1] {
+                    return 2;
+                }
+            }
+        }
+        if self.interp_kind == 2 && target_pressure.iter().any(|&p| p <= 0.0) {
+            return 3;
+        }
+
+        let p_min = self.p_asc[0];
+        let p_max = self.p_asc[nin - 1];
+        let mut jdx = 0usize;
+        for idx in 0..nout {
+            let target_level = target_pressure[idx];
+            if target_level < p_min || target_level > p_max {
+                return 4;
+            }
+            while jdx < nin - 2 && target_level > self.p_asc[jdx + 1] {
+                jdx += 1;
+            }
+            let src_lo_idx = if self.reversed { nin - 1 - jdx } else { jdx };
+            let src_hi_idx = if self.reversed {
+                nin - 2 - jdx
+            } else {
+                jdx + 1
+            };
+
+            if target_level == self.p_asc[jdx] {
+                u_out[idx] = u_src[src_lo_idx];
+                t_out[idx] = t_src[src_lo_idx];
+                continue;
+            }
+            if target_level == self.p_asc[jdx + 1] {
+                u_out[idx] = u_src[src_hi_idx];
+                t_out[idx] = t_src[src_hi_idx];
+                continue;
+            }
+
+            let frac = if self.interp_kind == 1 {
+                (target_level - self.p_asc[jdx]) * self.inv_delta[jdx]
+            } else {
+                (target_level.ln() - self.ln_p_asc[jdx]) * self.inv_delta[jdx]
+            };
+            let u_lo = u_src[src_lo_idx];
+            let t_lo = t_src[src_lo_idx];
+            u_out[idx] = u_lo + (u_src[src_hi_idx] - u_lo) * frac;
+            t_out[idx] = t_lo + (t_src[src_hi_idx] - t_lo) * frac;
+        }
+
+        0
+    }
+}
+
 pub(super) fn interp_pressure_profile_no_extrap_with_scratch(
     source_pressure: &[f64],
     source_values: &[f64],

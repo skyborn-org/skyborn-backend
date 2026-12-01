@@ -11,7 +11,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 use rayon::prelude::*;
-use skyborn_core::{BackendFloat, PAR_WORK_THRESHOLD};
+use skyborn_core::BackendFloat;
 use skyborn_dynamics::geostrophic::{
     z2geouv_3d_uninit as rs_z2geouv_3d_uninit, z2geouv_4d_uninit as rs_z2geouv_4d_uninit,
     z2geouv_uninit as rs_z2geouv_uninit, z2guv_uninit as rs_z2guv_uninit,
@@ -19,6 +19,8 @@ use skyborn_dynamics::geostrophic::{
 };
 
 use crate::maybe_detach;
+
+const GEOSTROPHIC_PAR_THRESHOLD: usize = 65_536;
 
 enum F64Seq<'py> {
     Borrowed(PyReadonlyArray1<'py, f64>),
@@ -365,6 +367,21 @@ fn run_2d<'py>(
                     return Ok((ug_arr.unbind(), vg_arr.unbind()));
                 }
             }
+            if arr.is_c_contiguous() {
+                if let Some(z_c) = arr.as_slice().ok() {
+                    let flip = match mode {
+                        Mode2D::Auto => nlat >= 2 && !(glat_s[1] > glat_s[0]),
+                        Mode2D::Flip => true,
+                        Mode2D::Direct => false,
+                    };
+                    let grid = GeostrophicGrid::new(glon_s, glat_s, parsed.iopt, flip)
+                        .map_err(PyValueError::new_err)?;
+                    maybe_detach(py, len, || {
+                        grid.eval_2d_c_order_uninit(z_c, parsed.zmsg, ug_raw, vg_raw);
+                    });
+                    return Ok((ug_arr.unbind(), vg_arr.unbind()));
+                }
+            }
             let view = arr
                 .as_array()
                 .into_dimensionality::<Ix2>()
@@ -402,8 +419,8 @@ fn eval_3d_strided<T: BackendFloat>(
     maybe_detach(py, total, || {
         if n3rd == 1 {
             grid.eval_strided_uninit(|nl, ml| view[[nl, ml, 0]].to_f64(), zmsg, ug, vg, true);
-        } else if total >= PAR_WORK_THRESHOLD {
-            let slices_per_chunk = (PAR_WORK_THRESHOLD / slice_len.max(1)).max(1);
+        } else if total >= GEOSTROPHIC_PAR_THRESHOLD {
+            let slices_per_chunk = (GEOSTROPHIC_PAR_THRESHOLD / slice_len.max(1)).max(1);
             let chunk_elems = slices_per_chunk * slice_len;
             ug.par_chunks_mut(chunk_elems)
                 .zip(vg.par_chunks_mut(chunk_elems))
@@ -469,8 +486,8 @@ fn eval_4d_strided<T: BackendFloat>(
     maybe_detach(py, total, || {
         if n_slices == 1 {
             grid.eval_strided_uninit(|nl, ml| view[[nl, ml, 0, 0]].to_f64(), zmsg, ug, vg, true);
-        } else if total >= PAR_WORK_THRESHOLD {
-            let slices_per_chunk = (PAR_WORK_THRESHOLD / slice_len.max(1)).max(1);
+        } else if total >= GEOSTROPHIC_PAR_THRESHOLD {
+            let slices_per_chunk = (GEOSTROPHIC_PAR_THRESHOLD / slice_len.max(1)).max(1);
             let chunk_elems = slices_per_chunk * slice_len;
             ug.par_chunks_mut(chunk_elems)
                 .zip(vg.par_chunks_mut(chunk_elems))
@@ -587,6 +604,17 @@ fn z2geouv_3d<'py>(
                     return Ok((ug_arr.unbind(), vg_arr.unbind()));
                 }
             }
+            if arr.is_c_contiguous() {
+                if let Ok(z_c) = arr.as_slice() {
+                    let flip = nlat >= 2 && !(glat_s[1] > glat_s[0]);
+                    let grid = GeostrophicGrid::new(glon_s, glat_s, parsed.iopt, flip)
+                        .map_err(PyValueError::new_err)?;
+                    maybe_detach(py, len, || {
+                        grid.eval_3d_c_order_uninit(z_c, n3rd, parsed.zmsg, ug_raw, vg_raw);
+                    });
+                    return Ok((ug_arr.unbind(), vg_arr.unbind()));
+                }
+            }
             let view = arr
                 .as_array()
                 .into_dimensionality::<Ix3>()
@@ -665,6 +693,23 @@ fn z2geouv_4d<'py>(
                         )
                     })
                     .map_err(PyValueError::new_err)?;
+                    return Ok((ug_arr.unbind(), vg_arr.unbind()));
+                }
+            }
+            if arr.is_c_contiguous() {
+                if let Ok(z_c) = arr.as_slice() {
+                    let flip = nlat >= 2 && !(glat_s[1] > glat_s[0]);
+                    let grid = GeostrophicGrid::new(glon_s, glat_s, parsed.iopt, flip)
+                        .map_err(PyValueError::new_err)?;
+                    maybe_detach(py, len, || {
+                        grid.eval_3d_c_order_uninit(
+                            z_c,
+                            n3rd * n4th,
+                            parsed.zmsg,
+                            ug_raw,
+                            vg_raw,
+                        );
+                    });
                     return Ok((ug_arr.unbind(), vg_arr.unbind()));
                 }
             }

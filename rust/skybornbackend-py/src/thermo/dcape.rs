@@ -9,7 +9,7 @@ use numpy::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use skyborn_thermo::dcape::{
-    dcape_grid_into_uninit as rs_dcape_grid_into_uninit, dcape_profile as rs_dcape_profile,
+    dcape_grid_with_order as rs_dcape_grid_with_order, dcape_profile as rs_dcape_profile,
     GridInput3D,
 };
 
@@ -81,6 +81,10 @@ enum F64Grid3D<'py> {
         arr: PyReadonlyArrayDyn<'py, f64>,
         shape: [usize; 3],
     },
+    Broadcast1D {
+        buf: Vec<f64>,
+        shape: [usize; 3],
+    },
     OwnedFortran {
         buf: Vec<f64>,
         shape: [usize; 3],
@@ -93,7 +97,21 @@ impl<'py> F64Grid3D<'py> {
         match self {
             Self::BorrowedFortran { shape, .. }
             | Self::BorrowedCOrder { shape, .. }
+            | Self::Broadcast1D { shape, .. }
             | Self::OwnedFortran { shape, .. } => *shape,
+        }
+    }
+
+    #[inline]
+    fn is_c_order(&self) -> bool {
+        matches!(self, Self::BorrowedCOrder { .. })
+    }
+
+    #[inline]
+    fn as_pressure_1d(&self) -> Option<&[f64]> {
+        match self {
+            Self::Broadcast1D { buf, .. } => Some(buf.as_slice()),
+            _ => None,
         }
     }
 
@@ -109,6 +127,7 @@ impl<'py> F64Grid3D<'py> {
             Self::BorrowedCOrder { arr, .. } => {
                 GridInput3D::COrder(arr.as_slice().expect("validated C-contiguous"))
             }
+            Self::Broadcast1D { .. } => GridInput3D::Fortran(&[]),
             Self::OwnedFortran { buf, .. } => GridInput3D::Fortran(buf.as_slice()),
         }
     }
@@ -131,10 +150,28 @@ fn pack_3d_f_order<T: Copy + Into<f64>>(arr: &numpy::ndarray::ArrayViewD<'_, T>)
     out
 }
 
+fn try_extract_broadcast_1d<T: Copy + Into<f64>>(
+    arr: &numpy::ndarray::ArrayViewD<'_, T>,
+    strides: &[isize],
+    shape: [usize; 3],
+) -> Option<Vec<f64>> {
+    if strides.len() == 3 && strides[1] == 0 && strides[2] == 0 && shape[1] > 0 && shape[2] > 0 {
+        let v3 = arr.view().into_dimensionality::<Ix3>().ok()?;
+        let mut buf = Vec::with_capacity(shape[0]);
+        for k in 0..shape[0] {
+            buf.push(v3[[k, 0, 0]].into());
+        }
+        Some(buf)
+    } else {
+        None
+    }
+}
+
 fn extract_f64_3d<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     ndim_err: &str,
+    allow_broadcast_1d: bool,
 ) -> PyResult<F64Grid3D<'py>> {
     if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
         if arr.ndim() != 3 {
@@ -148,6 +185,11 @@ fn extract_f64_3d<'py>(
         if arr.is_c_contiguous() && arr.as_slice().is_ok() {
             return Ok(F64Grid3D::BorrowedCOrder { arr, shape });
         }
+        if allow_broadcast_1d {
+            if let Some(buf) = try_extract_broadcast_1d(&arr.as_array(), arr.strides(), shape) {
+                return Ok(F64Grid3D::Broadcast1D { buf, shape });
+            }
+        }
         let buf = pack_3d_f_order(&arr.as_array());
         return Ok(F64Grid3D::OwnedFortran { buf, shape });
     }
@@ -157,6 +199,11 @@ fn extract_f64_3d<'py>(
         }
         let s = arr32.shape();
         let shape = [s[0], s[1], s[2]];
+        if allow_broadcast_1d {
+            if let Some(buf) = try_extract_broadcast_1d(&arr32.as_array(), arr32.strides(), shape) {
+                return Ok(F64Grid3D::Broadcast1D { buf, shape });
+            }
+        }
         let buf = pack_3d_f_order(&arr32.as_array());
         return Ok(F64Grid3D::OwnedFortran { buf, shape });
     }
@@ -179,6 +226,12 @@ fn extract_f64_3d<'py>(
         Ok(F64Grid3D::BorrowedFortran { arr, shape })
     } else if arr.is_c_contiguous() && arr.as_slice().is_ok() {
         Ok(F64Grid3D::BorrowedCOrder { arr, shape })
+    } else if allow_broadcast_1d {
+        if let Some(buf) = try_extract_broadcast_1d(&arr.as_array(), arr.strides(), shape) {
+            return Ok(F64Grid3D::Broadcast1D { buf, shape });
+        }
+        let buf = pack_3d_f_order(&arr.as_array());
+        Ok(F64Grid3D::OwnedFortran { buf, shape })
     } else {
         let buf = pack_3d_f_order(&arr.as_array());
         Ok(F64Grid3D::OwnedFortran { buf, shape })
@@ -222,9 +275,9 @@ fn dcape_grid<'py>(
     dewpoint: &Bound<'py, PyAny>,
 ) -> PyResult<Py<PyArray2<f64>>> {
     const NDIM_ERR: &str = "pressure, temperature, and dewpoint must be 3D arrays";
-    let p = extract_f64_3d(py, pressure, NDIM_ERR)?;
-    let t = extract_f64_3d(py, temperature, NDIM_ERR)?;
-    let td = extract_f64_3d(py, dewpoint, NDIM_ERR)?;
+    let p = extract_f64_3d(py, pressure, NDIM_ERR, true)?;
+    let t = extract_f64_3d(py, temperature, NDIM_ERR, false)?;
+    let td = extract_f64_3d(py, dewpoint, NDIM_ERR, false)?;
 
     let ps = p.shape();
     if t.shape() != ps || td.shape() != ps {
@@ -240,11 +293,13 @@ fn dcape_grid<'py>(
         .checked_mul(ncols)
         .ok_or_else(|| PyValueError::new_err("grid dimensions overflow"))?;
 
+    let c_order_out = t.is_c_order() && td.is_c_order();
+    let p_1d = p.as_pressure_1d();
     let p_g = p.as_grid_input();
     let t_g = t.as_grid_input();
     let td_g = td.as_grid_input();
 
-    let out_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], true) };
+    let out_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out) };
     unsafe {
         let out_raw: &mut [MaybeUninit<f64>] = if ncols == 0 {
             &mut []
@@ -252,7 +307,7 @@ fn dcape_grid<'py>(
             std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, ncols)
         };
         maybe_detach(py, total, || {
-            rs_dcape_grid_into_uninit(nlev, nlat, nlon, p_g, t_g, td_g, out_raw)
+            rs_dcape_grid_with_order(nlev, nlat, nlon, p_1d, p_g, t_g, td_g, c_order_out, out_raw)
         })
         .map_err(PyValueError::new_err)?;
     }

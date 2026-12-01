@@ -347,3 +347,182 @@ fn zero_and_single_level_guards_never_panic_above_parallel_threshold() {
     .unwrap();
     assert!(out_nd.iter().all(|v| v.is_nan()));
 }
+
+#[test]
+fn vinth2p_nodes_batch16_matches_nd_and_c_in_across_intyp_and_kxtrp() {
+    let nlevi = 12usize;
+    let ncol = 43usize;
+    let nlevo = 9usize;
+    let p0 = 1000.0;
+    let spvl = -999.0;
+    let hyam: Vec<f64> = (0..nlevi).map(|k| 0.005 * (k as f64 + 1.0)).collect();
+    let hybm: Vec<f64> = (0..nlevi)
+        .map(|k| (k as f64 + 0.5) / (nlevi as f64))
+        .collect();
+    let plevo: Vec<f64> = (0..nlevo)
+        .map(|k| 10.0 + (1010.0 * k as f64) / ((nlevo - 1) as f64))
+        .collect();
+    let mut ps: Vec<f64> = (0..ncol)
+        .map(|c| 75000.0 + ((c * 137) % 28000) as f64)
+        .collect();
+    ps[37] = spvl;
+
+    let mut dati_f = vec![0.0_f64; nlevi * ncol];
+    let mut dati_c = vec![0.0_f64; nlevi * ncol];
+    for c in 0..ncol {
+        for k in 0..nlevi {
+            let val = 210.0 + (k as f64) * 5.2 + (c as f64) * 0.3;
+            dati_f[c * nlevi + k] = val;
+            dati_c[k * ncol + c] = val;
+        }
+    }
+
+    for &intyp in &[1_i32, 2_i32] {
+        for &kxtrp in &[0_i32, 1_i32] {
+            let mut out_f = vec![0.0_f64; nlevo * ncol];
+            vinth2p_nodes_pa(
+                &dati_f, &mut out_f, &hyam, &hybm, p0, &plevo, intyp, &ps, spvl, kxtrp, nlevi,
+                ncol,
+            )
+            .unwrap();
+
+            let mut out_c_in = vec![std::mem::MaybeUninit::<f64>::uninit(); nlevo * ncol];
+            crate::vinth2p::vinth2p_nodes_pa_c_in_uninit(
+                &dati_c,
+                &mut out_c_in,
+                &hyam,
+                &hybm,
+                p0,
+                &plevo,
+                intyp,
+                &ps,
+                spvl,
+                kxtrp,
+                nlevi,
+                ncol,
+            )
+            .unwrap();
+
+            let mut out_nd = vec![0.0_f64; nlevo * ncol];
+            interp_hybrid_to_pressure_nd(
+                &dati_c,
+                FloatSlice::F64(&ps),
+                &hyam,
+                &hybm,
+                &plevo,
+                p0,
+                intyp,
+                kxtrp != 0,
+                Some(spvl),
+                false,
+                None,
+                None,
+                0,
+                1,
+                nlevi,
+                ncol,
+                &mut out_nd,
+            )
+            .unwrap();
+
+            for c in 0..ncol {
+                for k in 0..nlevo {
+                    let vf = out_f[c * nlevo + k];
+                    let vc = unsafe { out_c_in[c * nlevo + k].assume_init() };
+                    let vnd = out_nd[k * ncol + c];
+                    assert!(
+                        (vf - vnd).abs() < 1e-13,
+                        "f vs nd mismatch at ({k},{c}): {vf} vs {vnd}"
+                    );
+                    assert!(
+                        (vc - vnd).abs() < 1e-13,
+                        "c_in vs nd mismatch at ({k},{c}): {vc} vs {vnd}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sigma2hybrid_corder_tiled_matches_nodes_across_modes_and_layouts() {
+    let nlevi = 18usize;
+    let nlevo = 12usize;
+    let spvl = -9999.0_f64;
+    let p0 = 100_000.0_f64;
+    let sigma_asc: Vec<f64> = (0..nlevi)
+        .map(|k| 0.02 + 0.975 * (k as f64) / ((nlevi - 1) as f64))
+        .collect();
+    let sigma_desc: Vec<f64> = sigma_asc.iter().copied().rev().collect();
+    let hyam: Vec<f64> = (0..nlevo).map(|k| 0.002 * (1.0 - (k as f64) / (nlevo as f64))).collect();
+    let hybm: Vec<f64> = (0..nlevo).map(|k| (k as f64) / (nlevo as f64)).collect();
+
+    for &(nouter, ninner) in &[(1usize, 97usize), (3usize, 70usize)] {
+        let cols = nouter * ninner;
+        let mut ps = Vec::with_capacity(cols);
+        for c in 0..cols {
+            ps.push(if c == 19 {
+                f64::NAN
+            } else {
+                88_000.0 + ((c * 293) % 15_000) as f64
+            });
+        }
+        let mut dati_c = vec![0.0_f64; nouter * nlevi * ninner];
+        for o in 0..nouter {
+            for k in 0..nlevi {
+                for j in 0..ninner {
+                    dati_c[(o * nlevi + k) * ninner + j] =
+                        240.0 + (k as f64) * 3.1 + (j as f64) * 0.15 + (o as f64) * 1.7;
+                }
+            }
+        }
+        let mut sigmao_f = vec![0.0_f64; cols * nlevo];
+        let mut dati_f = vec![0.0_f64; cols * nlevi];
+        for o in 0..nouter {
+            for j in 0..ninner {
+                let col = o * ninner + j;
+                for k in 0..nlevi {
+                    dati_f[col * nlevi + k] = dati_c[(o * nlevi + k) * ninner + j];
+                }
+                for k in 0..nlevo {
+                    sigmao_f[col * nlevo + k] = hyam[k] * p0 / ps[col] + hybm[k];
+                }
+            }
+        }
+
+        for &sigmai in &[&sigma_asc, &sigma_desc] {
+            for &intyp in &[1_i32, 2_i32, 3_i32] {
+                let mut out_c = vec![0.0_f64; nouter * nlevo * ninner];
+                sigma2hybrid_nodes_corder(
+                    &dati_c, &mut out_c, sigmai, &hyam, &hybm, p0, &ps, intyp, spvl, nouter,
+                    nlevi, ninner, nlevo,
+                )
+                .unwrap();
+
+                let mut out_f = vec![0.0_f64; cols * nlevo];
+                sigma2hybrid_nodes(
+                    &dati_f, &mut out_f, sigmai, &sigmao_f, intyp, spvl, nlevi, cols, nlevo,
+                )
+                .unwrap();
+
+                for o in 0..nouter {
+                    for k in 0..nlevo {
+                        for j in 0..ninner {
+                            let vc = out_c[(o * nlevo + k) * ninner + j];
+                            let vf = out_f[(o * ninner + j) * nlevo + k];
+                            if vf == spvl {
+                                assert_eq!(vc, spvl, "spvl mismatch intyp={intyp}");
+                            } else {
+                                assert!(
+                                    (vc - vf).abs() <= 1e-13 * vf.abs().max(1.0),
+                                    "mismatch intyp={intyp} ({o},{k},{j}): {vc} vs {vf}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
