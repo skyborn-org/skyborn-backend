@@ -28,7 +28,7 @@
 ## Architecture &amp; Cargo Workspace
 
 <p align="center">
-  <img src="assets/skyborn_backend_architecture.svg" alt="skyborn-backend Pure-Rust Workspace &amp; Python Extension Architecture" width="880"/>
+  <img src="https://raw.githubusercontent.com/skyborn-org/skyborn-backend/main/assets/skyborn_backend_architecture.svg" alt="skyborn-backend Pure-Rust Workspace &amp; Python Extension Architecture" width="880"/>
 </p>
 
 ---
@@ -36,7 +36,7 @@
 ## Performance Benchmarks
 
 <p align="center">
-  <img src="assets/skyborn_backend_benchmark.svg" alt="skyborn-backend Observed Pure-Rust Performance Benchmarks" width="880"/>
+  <img src="https://raw.githubusercontent.com/skyborn-org/skyborn-backend/main/assets/skyborn_backend_benchmark.svg" alt="skyborn-backend Observed Pure-Rust Performance Benchmarks" width="880"/>
 </p>
 
 *Measured on **Apple M5** (`arm64`, 10 CPU, 32 GB RAM) comparing Pure-Rust kernels against legacy Fortran/C/Cython baselines and external Python libraries (`pymannkendall`, `tcpyPI`), including Emanuel `JMIN`-aligned gridded GPI (`1.30 ms` vs `37.44 ms`, `28.80×` faster, `5.5e−4 m/s` max `vmax` diff).*
