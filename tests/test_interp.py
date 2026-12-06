@@ -15,9 +15,14 @@ from skybornbackend.interp.fortran.isentropic_kernels import (
     dinterp_to_isentropic_corder_into,
     interp_to_isentropic_nd,
 )
-from skybornbackend.interp.fortran.rcm2points import drcm2points
-from skybornbackend.interp.fortran.rcm2rgrid import drcm2rgrid, drgrid2rcm
-from skybornbackend.interp.fortran.triple2grid import triple2grid1
+from skybornbackend.interp.fortran.rcm2points import drcm2points, drcm2points_corder
+from skybornbackend.interp.fortran.rcm2rgrid import (
+    drcm2rgrid,
+    drcm2rgrid_corder,
+    drgrid2rcm,
+    drgrid2rcm_corder,
+)
+from skybornbackend.interp.fortran.triple2grid import triple2grid1, triple2grid1_batch
 from skybornbackend.interp.fortran.vinth2p_kernels import (
     ddelta_pressure_hybrid_pa,
     ddelta_pressure_hybrid_pa_into,
@@ -377,6 +382,82 @@ def test_triple_and_rcm_ci():
 
     fo_rcm = drgrid2rcm(lat1d, lon1d, fo_reg, lat2d_f, lon2d_f, xmsg=-999.0, ncrit=1, opt=1)
     assert fo_rcm.shape == (12, 10, 1)
+
+
+def test_triple2grid1_batch_and_rcm_corder_nan_native_ci():
+    # triple2grid1_batch parity with triple2grid1 across methods and missing values
+    gx = np.linspace(0.0, 4.0, 5)
+    gy = np.linspace(10.0, 13.0, 4)
+    xi = np.array([0.3, 1.0, 2.7, -0.2, 4.3])
+    yi = np.array([10.4, 11.0, 12.2, 10.8, 12.5])
+    zi = np.array(
+        [
+            [1.0, 2.0, 3.0, 4.0, 5.0],
+            [-99.0, 10.0, 20.0, -99.0, -99.0],
+            [9.0, -99.0, 8.0, 7.0, 6.0],
+        ],
+        dtype=np.float64,
+    )
+    for method in (0, 1):
+        batch = triple2grid1_batch(xi, yi, zi, gx, gy, zmsg=-99.0, domain=1.0, method=method)
+        assert batch.shape == (3, 5, 4) and batch.flags["C_CONTIGUOUS"]
+        for b in range(3):
+            ref = triple2grid1(xi, yi, zi[b], gx, gy, zmsg=-99.0, domain=1.0, method=method)
+            assert np.allclose(batch[b], ref, rtol=1e-13, atol=1e-13)
+
+    # NaN-native support on triple2grid1_batch
+    zi_nan = np.where(zi == -99.0, np.nan, zi)
+    batch_nan = triple2grid1_batch(xi, yi, zi_nan, gx, gy, zmsg=np.nan, domain=1.0, method=1)
+    batch_sent = triple2grid1_batch(xi, yi, zi, gx, gy, zmsg=-99.0, domain=1.0, method=1)
+    assert np.array_equal(np.isnan(batch_nan), batch_sent == -99.0)
+
+    # C-order NaN-native RCM parity against legacy F-order sentinel entry points
+    lat2d, lon2d, field2d = sample_curvilinear_grid(10, 12)
+    fi_c = np.stack([field2d, field2d + 5.0], axis=0)
+    fi_c[0, 3, 4] = np.nan
+    fi_c[1, 5, 6] = np.nan
+
+    fi_sent = np.where(np.isnan(fi_c), -999.0, fi_c)
+    lat2d_f = np.asfortranarray(lat2d.T)
+    lon2d_f = np.asfortranarray(lon2d.T)
+    fi_f = np.asfortranarray(np.transpose(fi_sent, (2, 1, 0)))
+
+    pts_lat = np.array([26.0, 33.0, 39.0])
+    pts_lon = np.array([108.0, 115.0, 122.0])
+    ref_pts = np.asarray(drcm2points(lat2d_f, lon2d_f, fi_f, pts_lat, pts_lon, xmsg=-999.0, opt=0)).T
+    got_pts = drcm2points_corder(lat2d, lon2d, fi_c, pts_lat, pts_lon, opt=0)
+    assert got_pts.shape == (2, 3) and got_pts.flags["C_CONTIGUOUS"]
+    assert np.array_equal(np.isnan(got_pts), ref_pts == -999.0)
+    valid = ref_pts != -999.0
+    assert np.allclose(got_pts[valid], ref_pts[valid], rtol=1e-13, atol=1e-13)
+
+    lat1d = np.linspace(22.0, 42.0, 6)
+    lon1d = np.linspace(102.0, 126.0, 7)
+    ref_reg = np.transpose(
+        np.asarray(drcm2rgrid(lat2d_f, lon2d_f, fi_f, lat1d, lon1d, xmsg=-999.0, ncrit=1, opt=1)),
+        (2, 1, 0),
+    )
+    got_reg = drcm2rgrid_corder(lat2d, lon2d, fi_c, lat1d, lon1d, ncrit=1, opt=1)
+    assert got_reg.shape == (2, 6, 7) and got_reg.flags["C_CONTIGUOUS"]
+    assert np.array_equal(np.isnan(got_reg), ref_reg == -999.0)
+    valid_r = ref_reg != -999.0
+    assert np.allclose(got_reg[valid_r], ref_reg[valid_r], rtol=1e-13, atol=1e-13)
+
+    ref_reg_f = np.asfortranarray(np.transpose(ref_reg, (2, 1, 0)))
+    ref_rcm = np.transpose(
+        np.asarray(drgrid2rcm(lat1d, lon1d, ref_reg_f, lat2d_f, lon2d_f, xmsg=-999.0, ncrit=1, opt=1)),
+        (2, 1, 0),
+    )
+    got_rcm = drgrid2rcm_corder(lat1d, lon1d, got_reg, lat2d, lon2d, ncrit=1, opt=1)
+    assert got_rcm.shape == (2, 10, 12) and got_rcm.flags["C_CONTIGUOUS"]
+    assert np.array_equal(np.isnan(got_rcm), ref_rcm == -999.0)
+    valid_g = ref_rcm != -999.0
+    assert np.allclose(got_rcm[valid_g], ref_rcm[valid_g], rtol=1e-13, atol=1e-13)
+
+    # 2D input without leading dims
+    got_2d = drcm2points_corder(lat2d, lon2d, fi_c[0], pts_lat, pts_lon, opt=0)
+    assert got_2d.shape == (3,)
+    assert np.allclose(got_2d, got_pts[0], equal_nan=True)
 
 
 @pytest.mark.parametrize("intyp", [1, 2, 3])

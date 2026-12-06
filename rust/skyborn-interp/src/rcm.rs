@@ -148,6 +148,24 @@ pub fn dgcdist_core(rlat1: f64, rlon1: f64, rlat2: f64, rlon2: f64, iu: usize) -
     dgcdist_core_precomp(rlat1, rlon1, sin1, cos1, rlat2, rlon2, iu)
 }
 
+#[inline(always)]
+fn is_xmsg(v: f64, xmsg: f64, xmsg_is_nan: bool) -> bool {
+    if xmsg_is_nan {
+        v.is_nan()
+    } else {
+        v == xmsg
+    }
+}
+
+#[inline(always)]
+fn contains_xmsg(slice: &[f64], xmsg: f64, xmsg_is_nan: bool) -> bool {
+    if xmsg_is_nan {
+        slice.iter().any(|v| v.is_nan())
+    } else {
+        slice.contains(&xmsg)
+    }
+}
+
 /// Fill interior missing runs of length 1 or 2 along a 1D row in place,
 /// matching `dlinmsg_interior_short_gaps` in `linmsg_dp.f90`.
 #[inline]
@@ -156,16 +174,17 @@ pub fn dlinmsg_interior_short_gaps(x: &mut [f64], xmsg: f64) {
     if npts <= 2 {
         return;
     }
+    let xmsg_is_nan = xmsg.is_nan();
 
     let mut n = 1usize;
     while n <= npts - 2 {
-        if x[n] != xmsg {
+        if !is_xmsg(x[n], xmsg, xmsg_is_nan) {
             n += 1;
             continue;
         }
 
         let gap_start = n;
-        while n < npts && x[n] == xmsg {
+        while n < npts && is_xmsg(x[n], xmsg, xmsg_is_nan) {
             n += 1;
         }
 
@@ -173,7 +192,7 @@ pub fn dlinmsg_interior_short_gaps(x: &mut [f64], xmsg: f64) {
         if n >= npts || gap_len > 2 {
             continue;
         }
-        if x[gap_start - 1] == xmsg || x[n] == xmsg {
+        if is_xmsg(x[gap_start - 1], xmsg, xmsg_is_nan) || is_xmsg(x[n], xmsg, xmsg_is_nan) {
             continue;
         }
 
@@ -703,6 +722,8 @@ fn drcm2points_into_slot<S: F64OutSlot>(
     let pi = 4.0_f64 * 1.0_f64.atan();
     let dkm = dlat * (2.0 * pi * rearth) / 360.0;
 
+    let xmsg_is_nan = xmsg.is_nan();
+
     let solve_point = |nxy: usize, out_ng: &mut [f64], cands: &mut Vec<(usize, f64)>| {
         out_ng.fill(xmsg);
         let xo_n = xo[nxy];
@@ -713,7 +734,7 @@ fn drcm2points_into_slot<S: F64OutSlot>(
             for (ng, dst) in out_ng.iter_mut().enumerate() {
                 *dst = fi[ng * plane + idx];
             }
-            if !out_ng.contains(&xmsg) {
+            if !contains_xmsg(out_ng, xmsg, xmsg_is_nan) {
                 return;
             }
         }
@@ -775,7 +796,7 @@ fn drcm2points_into_slot<S: F64OutSlot>(
             };
 
             for (ng, dst) in out_ng.iter_mut().enumerate() {
-                if *dst != xmsg {
+                if !is_xmsg(*dst, xmsg, xmsg_is_nan) {
                     continue;
                 }
                 let base = ng * plane;
@@ -789,7 +810,7 @@ fn drcm2points_into_slot<S: F64OutSlot>(
                 let mut sumf = 0.0_f64;
                 let mut sumw = 0.0_f64;
                 for &(fv, wv) in &corners {
-                    if fv != xmsg {
+                    if !is_xmsg(fv, xmsg, xmsg_is_nan) {
                         sumf += fv * wv;
                         sumw += wv;
                         nw += 1;
@@ -801,7 +822,7 @@ fn drcm2points_into_slot<S: F64OutSlot>(
             }
         }
 
-        if !out_ng.contains(&xmsg) {
+        if !contains_xmsg(out_ng, xmsg, xmsg_is_nan) {
             return;
         }
 
@@ -830,7 +851,7 @@ fn drcm2points_into_slot<S: F64OutSlot>(
 
         if !cands.is_empty() {
             for (ng, dst) in out_ng.iter_mut().enumerate() {
-                if *dst != xmsg {
+                if !is_xmsg(*dst, xmsg, xmsg_is_nan) {
                     continue;
                 }
                 let base = ng * plane;
@@ -838,7 +859,7 @@ fn drcm2points_into_slot<S: F64OutSlot>(
                 let mut sumw = 0.0_f64;
                 for &(idx, wv) in cands.iter() {
                     let fv = fi[base + idx];
-                    if fv != xmsg {
+                    if !is_xmsg(fv, xmsg, xmsg_is_nan) {
                         sumf += fv * wv;
                         sumw += wv;
                     }
@@ -1038,8 +1059,9 @@ fn interpolate_curv_cell_point_precomp(
     let w12 = if d12 == 0.0 { f64::MAX } else { (1.0 / d12).powi(2) };
     let w22 = if d22 == 0.0 { f64::MAX } else { (1.0 / d22).powi(2) };
 
+    let xmsg_is_nan = xmsg.is_nan();
     for (ng, dst) in out.iter_mut().enumerate() {
-        if *dst != xmsg {
+        if !is_xmsg(*dst, xmsg, xmsg_is_nan) {
             continue;
         }
         let base = ng * plane;
@@ -1048,19 +1070,19 @@ fn interpolate_curv_cell_point_precomp(
         let fw12 = fi[base + idx12];
         let fw22 = fi[base + idx22];
 
-        if d11 == 0.0 && fw11 != xmsg {
+        if d11 == 0.0 && !is_xmsg(fw11, xmsg, xmsg_is_nan) {
             *dst = fw11;
             continue;
         }
-        if d21 == 0.0 && fw21 != xmsg {
+        if d21 == 0.0 && !is_xmsg(fw21, xmsg, xmsg_is_nan) {
             *dst = fw21;
             continue;
         }
-        if d12 == 0.0 && fw12 != xmsg {
+        if d12 == 0.0 && !is_xmsg(fw12, xmsg, xmsg_is_nan) {
             *dst = fw12;
             continue;
         }
-        if d22 == 0.0 && fw22 != xmsg {
+        if d22 == 0.0 && !is_xmsg(fw22, xmsg, xmsg_is_nan) {
             *dst = fw22;
             continue;
         }
@@ -1069,7 +1091,7 @@ fn interpolate_curv_cell_point_precomp(
         let mut sumf = 0.0_f64;
         let mut sumw = 0.0_f64;
         for &(fv, wv) in &[(fw11, w11), (fw21, w21), (fw12, w12), (fw22, w22)] {
-            if fv != xmsg {
+            if !is_xmsg(fv, xmsg, xmsg_is_nan) {
                 sumf += fv * wv;
                 sumw += wv;
                 nw += 1;
@@ -1207,6 +1229,7 @@ fn drcm2rgrid_into_slot<S: F64OutSlot>(
             )
         };
 
+    let xmsg_is_nan = xmsg.is_nan();
     let solve_point = |nx: usize, ny: usize, out_ng: &mut [f64]| {
         out_ng.fill(xmsg);
         let xov = xo[nx];
@@ -1231,7 +1254,7 @@ fn drcm2rgrid_into_slot<S: F64OutSlot>(
                 for (ng, dst) in out_ng.iter_mut().enumerate() {
                     *dst = fi[ng * plane + idx];
                 }
-                if !out_ng.contains(&xmsg) {
+                if !contains_xmsg(out_ng, xmsg, xmsg_is_nan) {
                     return;
                 }
             }
@@ -1260,7 +1283,7 @@ fn drcm2rgrid_into_slot<S: F64OutSlot>(
                     for (ng, dst) in out_ng.iter_mut().enumerate() {
                         *dst = fi[ng * plane + idx];
                     }
-                    if !out_ng.contains(&xmsg) {
+                    if !contains_xmsg(out_ng, xmsg, xmsg_is_nan) {
                         return;
                     }
                 }
@@ -1524,9 +1547,10 @@ fn interpolate_regular_cell_point(
     let idx22 = (iy + 1) * nxi + (ix + 1);
 
     let mut idw_weights: Option<[f64; 4]> = None;
+    let xmsg_is_nan = xmsg.is_nan();
 
     for (ng, dst) in out.iter_mut().enumerate() {
-        if *dst != xmsg {
+        if !is_xmsg(*dst, xmsg, xmsg_is_nan) {
             continue;
         }
         let base = ng * plane;
@@ -1535,7 +1559,11 @@ fn interpolate_regular_cell_point(
         let fw12 = fi[base + idx12];
         let fw22 = fi[base + idx22];
 
-        if fw11 != xmsg && fw21 != xmsg && fw12 != xmsg && fw22 != xmsg {
+        if !is_xmsg(fw11, xmsg, xmsg_is_nan)
+            && !is_xmsg(fw21, xmsg, xmsg_is_nan)
+            && !is_xmsg(fw12, xmsg, xmsg_is_nan)
+            && !is_xmsg(fw22, xmsg, xmsg_is_nan)
+        {
             let sx = (xo - xi[ix]) / (xi[ix + 1] - xi[ix]);
             let sy = (yo - yi[iy]) / (yi[iy + 1] - yi[iy]);
             let bot = fw11 + sx * (fw21 - fw11);
@@ -1566,7 +1594,7 @@ fn interpolate_regular_cell_point(
             (fw12, weights[2]),
             (fw22, weights[3]),
         ] {
-            if fv != xmsg {
+            if !is_xmsg(fv, xmsg, xmsg_is_nan) {
                 sumf += fv * wv;
                 sumw += wv;
             }
@@ -1621,6 +1649,7 @@ fn drgrid2rcm_into_slot<S: F64OutSlot>(
     let plane = nxi * nyi;
     let use_fast_path = is_strictly_increasing(xi) && is_strictly_increasing(yi);
 
+    let xmsg_is_nan = xmsg.is_nan();
     let solve_point = |pt: usize, out_ng: &mut [f64]| {
         out_ng.fill(xmsg);
         let xov = xo[pt];
@@ -1640,7 +1669,7 @@ fn drgrid2rcm_into_slot<S: F64OutSlot>(
                 for (ng, dst) in out_ng.iter_mut().enumerate() {
                     *dst = fi[ng * plane + idx];
                 }
-                if !out_ng.contains(&xmsg) {
+                if !contains_xmsg(out_ng, xmsg, xmsg_is_nan) {
                     return;
                 }
             }
@@ -1660,7 +1689,7 @@ fn drgrid2rcm_into_slot<S: F64OutSlot>(
                     for (ng, dst) in out_ng.iter_mut().enumerate() {
                         *dst = fi[ng * plane + idx];
                     }
-                    if !out_ng.contains(&xmsg) {
+                    if !contains_xmsg(out_ng, xmsg, xmsg_is_nan) {
                         return;
                     }
                 }
@@ -1952,6 +1981,67 @@ mod tests {
                 fo_cp[k],
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn rcm_nan_native_matches_sentinel() {
+        let mut xi = Vec::with_capacity(36);
+        let mut yi = Vec::with_capacity(36);
+        let mut fi_sent = Vec::with_capacity(36);
+        let mut fi_nan = Vec::with_capacity(36);
+        let sent = -999.0_f64;
+        for iy in 0..6 {
+            for ix in 0..6 {
+                xi.push(100.0 + ix as f64);
+                yi.push(20.0 + iy as f64);
+                let v = if ix == 2 && iy == 2 {
+                    sent
+                } else {
+                    (ix + iy * 6) as f64
+                };
+                fi_sent.push(v);
+                fi_nan.push(if v == sent { f64::NAN } else { v });
+            }
+        }
+        let xo = [101.4, 102.0, 104.2, 99.0];
+        let yo = [21.4, 22.0, 24.1, 18.0];
+        let (p_s, _) = drcm2points(1, 6, 6, &yi, &xi, &fi_sent, 4, &yo, &xo, sent, 0, 1, 1).unwrap();
+        let (p_n, _) =
+            drcm2points(1, 6, 6, &yi, &xi, &fi_nan, 4, &yo, &xo, f64::NAN, 0, 1, 1).unwrap();
+        for (a, b) in p_s.iter().zip(p_n.iter()) {
+            if *a == sent {
+                assert!(b.is_nan());
+            } else {
+                assert!((a - b).abs() < 1e-14);
+            }
+        }
+
+        let lat1d = [20.5, 21.5, 22.5, 23.5, 24.5];
+        let lon1d = [100.5, 101.5, 102.5, 103.5, 104.5];
+        let (r_s, _) =
+            drcm2rgrid(1, 6, 6, &yi, &xi, &fi_sent, 5, &lat1d, 5, &lon1d, sent, 1, 1).unwrap();
+        let (r_n, _) =
+            drcm2rgrid(1, 6, 6, &yi, &xi, &fi_nan, 5, &lat1d, 5, &lon1d, f64::NAN, 1, 1)
+                .unwrap();
+        for (a, b) in r_s.iter().zip(r_n.iter()) {
+            if *a == sent {
+                assert!(b.is_nan());
+            } else {
+                assert!((a - b).abs() < 1e-14);
+            }
+        }
+
+        let (g_s, _) =
+            drgrid2rcm(1, 5, 5, &lat1d, &lon1d, &r_s, 6, 6, &yi, &xi, sent, 1, 1).unwrap();
+        let (g_n, _) =
+            drgrid2rcm(1, 5, 5, &lat1d, &lon1d, &r_n, 6, 6, &yi, &xi, f64::NAN, 1, 1).unwrap();
+        for (a, b) in g_s.iter().zip(g_n.iter()) {
+            if *a == sent {
+                assert!(b.is_nan());
+            } else {
+                assert!((a - b).abs() < 1e-14);
+            }
         }
     }
 }

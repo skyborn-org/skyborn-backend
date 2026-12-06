@@ -8,6 +8,7 @@
 use std::mem::MaybeUninit;
 
 use rayon::prelude::*;
+use skyborn_core::BackendFloat;
 
 /// Standard gravity used by `DSTATTROP` [m s^-2].
 const GRAV: f64 = 9.80665;
@@ -585,9 +586,9 @@ impl PreparedLevels {
     /// using SoA SIMD `fast_ln_normal_f64` and zero per-tile stack zero-init or heap allocation.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn eval_f_order_tile8<PF, HF, IF, LF, SF>(
+    fn eval_f_order_tile8<T, PF, HF, IF, LF, SF>(
         &self,
-        tfull_f: &[f64],
+        tfull_f: &[T],
         nspatial: usize,
         idx0: usize,
         tmsg: f64,
@@ -600,6 +601,7 @@ impl PreparedLevels {
         success: &mut [SF],
         scratch: &mut TropopauseScratch,
     ) where
+        T: BackendFloat,
         PF: Slot<f64>,
         HF: Slot<f64>,
         IF: Slot<i32>,
@@ -631,7 +633,7 @@ impl PreparedLevels {
         for k in 0..nlev {
             let row = &tfull_f[k * nspatial + idx0..k * nspatial + idx0 + W];
             for lane in 0..W {
-                let v = row[lane];
+                let v = row[lane].to_f64();
                 let miss = if tmsg_is_nan {
                     v.is_nan()
                 } else {
@@ -652,7 +654,7 @@ impl PreparedLevels {
                 let src = &tfull_f[k * nspatial + idx0..k * nspatial + idx0 + W];
                 let dst = &mut ln_tile[k * W..(k + 1) * W];
                 for lane in 0..W {
-                    dst[lane] = fast_ln_normal_f64(src[lane]);
+                    dst[lane] = fast_ln_normal_f64(src[lane].to_f64());
                 }
             }
         } else {
@@ -661,7 +663,7 @@ impl PreparedLevels {
                 let dst = &mut ln_tile[k * W..(k + 1) * W];
                 for lane in 0..W {
                     if valid_mask[lane] {
-                        dst[lane] = fast_ln_pos_f64(src[lane]);
+                        dst[lane] = fast_ln_pos_f64(src[lane].to_f64());
                     }
                 }
             }
@@ -703,7 +705,7 @@ impl PreparedLevels {
                         (self.ln_phalf[ilev], true)
                     };
 
-                    let t_ilev = tfull_f[ilev * nspatial + idx0 + lane];
+                    let t_ilev = tfull_f[ilev * nspatial + idx0 + lane].to_f64();
                     let ln_p2km = ln_cand - DELTAZ_CONST / t_ilev;
                     let mut lapsesum = 0.0_f64;
                     let mut kount = 0usize;
@@ -828,9 +830,9 @@ fn fill_missing_outputs<PF, HF, IF, LF, SF>(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn eval_f_order_range<PF, HF, IF, LF, SF>(
+fn eval_f_order_range<T, PF, HF, IF, LF, SF>(
     prep: &PreparedLevels,
-    tfull_f: &[f64],
+    tfull_f: &[T],
     nspatial: usize,
     start: usize,
     tmsg: f64,
@@ -843,6 +845,7 @@ fn eval_f_order_range<PF, HF, IF, LF, SF>(
     s_c: &mut [SF],
     scratch: &mut TropopauseScratch,
 ) where
+    T: BackendFloat,
     PF: Slot<f64>,
     HF: Slot<f64>,
     IF: Slot<i32>,
@@ -874,7 +877,7 @@ fn eval_f_order_range<PF, HF, IF, LF, SF>(
         let idx = start + local;
         let mut valid = true;
         for k in 0..nlev {
-            let val = tfull_f[k * nspatial + idx];
+            let val = tfull_f[k * nspatial + idx].to_f64();
             if is_missing_value(val, tmsg) {
                 valid = false;
                 break;
@@ -1453,6 +1456,190 @@ where
     Ok(())
 }
 
+/// Compute WMO tropopause properties for C-order `(outer, nlev, inner)` temperature data
+/// of arbitrary `f32`/`f64` precision directly into uninitialized C-order `(outer, inner)` output buffers.
+///
+/// When `inner == 1`, each vertical profile is contiguous; when `inner > 1`, each `outer` slice
+/// has `(nlev, inner)` C-order layout which matches `(inner, nlev)` F-order and runs the 8-wide SoA SIMD path.
+#[allow(clippy::too_many_arguments)]
+pub fn tropopause_grid_c_order_uninit<T: BackendFloat>(
+    outer: usize,
+    nlev: usize,
+    inner: usize,
+    pfull: &[f64],
+    tfull_c: &[T],
+    tmsg: f64,
+    lapsec: f64,
+    punit: i32,
+    ptrop_hpa: &mut [MaybeUninit<f64>],
+    htrop_m: &mut [MaybeUninit<f64>],
+    itrop: &mut [MaybeUninit<i32>],
+    lapse_rate: &mut [MaybeUninit<f64>],
+    success: &mut [MaybeUninit<bool>],
+) -> Result<(), String> {
+    if pfull.len() != nlev {
+        return Err("pfull length must match nlev".to_string());
+    }
+    let expected_out = outer
+        .checked_mul(inner)
+        .ok_or_else(|| "output size overflow".to_string())?;
+    let t_plane = nlev
+        .checked_mul(inner)
+        .ok_or_else(|| "plane size overflow".to_string())?;
+    let expected_t = outer
+        .checked_mul(t_plane)
+        .ok_or_else(|| "grid size overflow".to_string())?;
+    if tfull_c.len() != expected_t {
+        return Err("tfull length must equal outer * nlev * inner".to_string());
+    }
+    if ptrop_hpa.len() != expected_out
+        || htrop_m.len() != expected_out
+        || itrop.len() != expected_out
+        || lapse_rate.len() != expected_out
+        || success.len() != expected_out
+    {
+        return Err("output buffer lengths must equal outer * inner".to_string());
+    }
+    if expected_out == 0 {
+        return Ok(());
+    }
+
+    let prep = PreparedLevels::new(pfull, tmsg, punit);
+    if prep.has_missing_p() {
+        fill_missing_outputs(ptrop_hpa, htrop_m, itrop, lapse_rate, success, tmsg);
+        return Ok(());
+    }
+
+    if inner == 1 {
+        let eval_contiguous = |off: usize, scratch: &mut TropopauseScratch| -> TropopauseResult {
+            scratch.ensure_len(nlev);
+            let mut valid = true;
+            for k in 0..nlev {
+                let val = tfull_c[off + k].to_f64();
+                if is_missing_value(val, tmsg) {
+                    valid = false;
+                    break;
+                }
+                scratch.profile_t[k] = val;
+            }
+            if valid {
+                prep.eval_scratch_profile(tmsg, lapsec, punit, scratch)
+            } else {
+                TropopauseResult {
+                    ptrop_hpa: tmsg,
+                    htrop_m: tmsg,
+                    itrop: -999,
+                    lapse_rate: tmsg,
+                    success: false,
+                }
+            }
+        };
+        if expected_t >= TROPOPAUSE_PAR_THRESHOLD && outer >= 16 {
+            let chunk_pts = outer.div_ceil(8).max(256);
+            ptrop_hpa
+                .par_chunks_mut(chunk_pts)
+                .zip(htrop_m.par_chunks_mut(chunk_pts))
+                .zip(itrop.par_chunks_mut(chunk_pts))
+                .zip(lapse_rate.par_chunks_mut(chunk_pts))
+                .zip(success.par_chunks_mut(chunk_pts))
+                .enumerate()
+                .for_each_init(
+                    || TropopauseScratch::with_capacity(nlev),
+                    |scratch, (chunk_idx, ((((p_c, h_c), i_c), l_c), s_c))| {
+                        let start = chunk_idx * chunk_pts;
+                        for local in 0..p_c.len() {
+                            let res = eval_contiguous((start + local) * nlev, scratch);
+                            p_c[local].write(res.ptrop_hpa);
+                            h_c[local].write(res.htrop_m);
+                            i_c[local].write(res.itrop);
+                            l_c[local].write(res.lapse_rate);
+                            s_c[local].write(res.success);
+                        }
+                    },
+                );
+        } else {
+            let mut scratch = TropopauseScratch::with_capacity(nlev);
+            for idx in 0..outer {
+                let res = eval_contiguous(idx * nlev, &mut scratch);
+                ptrop_hpa[idx].write(res.ptrop_hpa);
+                htrop_m[idx].write(res.htrop_m);
+                itrop[idx].write(res.itrop);
+                lapse_rate[idx].write(res.lapse_rate);
+                success[idx].write(res.success);
+            }
+        }
+        return Ok(());
+    }
+
+    if expected_t >= TROPOPAUSE_PAR_THRESHOLD && outer >= 2 {
+        ptrop_hpa
+            .par_chunks_mut(inner)
+            .zip(htrop_m.par_chunks_mut(inner))
+            .zip(itrop.par_chunks_mut(inner))
+            .zip(lapse_rate.par_chunks_mut(inner))
+            .zip(success.par_chunks_mut(inner))
+            .enumerate()
+            .for_each_init(
+                || TropopauseScratch::with_capacity(nlev),
+                |scratch, (o_idx, ((((p_c, h_c), i_c), l_c), s_c))| {
+                    let t_slice = &tfull_c[o_idx * t_plane..(o_idx + 1) * t_plane];
+                    eval_f_order_range(
+                        &prep, t_slice, inner, 0, tmsg, lapsec, punit, p_c, h_c, i_c, l_c, s_c,
+                        scratch,
+                    );
+                },
+            );
+    } else if expected_t >= TROPOPAUSE_PAR_THRESHOLD && inner >= 16 {
+        let chunk_pts = inner.div_ceil(8).max(256);
+        for o_idx in 0..outer {
+            let off = o_idx * inner;
+            let end = off + inner;
+            let t_slice = &tfull_c[o_idx * t_plane..(o_idx + 1) * t_plane];
+            ptrop_hpa[off..end]
+                .par_chunks_mut(chunk_pts)
+                .zip(htrop_m[off..end].par_chunks_mut(chunk_pts))
+                .zip(itrop[off..end].par_chunks_mut(chunk_pts))
+                .zip(lapse_rate[off..end].par_chunks_mut(chunk_pts))
+                .zip(success[off..end].par_chunks_mut(chunk_pts))
+                .enumerate()
+                .for_each_init(
+                    || TropopauseScratch::with_capacity(nlev),
+                    |scratch, (chunk_idx, ((((p_c, h_c), i_c), l_c), s_c))| {
+                        let start = chunk_idx * chunk_pts;
+                        eval_f_order_range(
+                            &prep, t_slice, inner, start, tmsg, lapsec, punit, p_c, h_c, i_c, l_c,
+                            s_c, scratch,
+                        );
+                    },
+                );
+        }
+    } else {
+        let mut scratch = TropopauseScratch::with_capacity(nlev);
+        for o_idx in 0..outer {
+            let off = o_idx * inner;
+            let end = off + inner;
+            let t_slice = &tfull_c[o_idx * t_plane..(o_idx + 1) * t_plane];
+            eval_f_order_range(
+                &prep,
+                t_slice,
+                inner,
+                0,
+                tmsg,
+                lapsec,
+                punit,
+                &mut ptrop_hpa[off..end],
+                &mut htrop_m[off..end],
+                &mut itrop[off..end],
+                &mut lapse_rate[off..end],
+                &mut success[off..end],
+                &mut scratch,
+            );
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1607,6 +1794,94 @@ mod tests {
                 assert!((h3[idx] - ref_res.htrop_m).abs() < 1e-12);
                 assert_eq!(i3[idx], ref_res.itrop);
                 assert!((l3[idx] - ref_res.lapse_rate).abs() < 1e-14);
+            }
+        }
+    }
+
+    #[test]
+    fn test_tropopause_grid_c_order_arbitrary_axis_f32_f64() {
+        let (p, t1) = standard_profile();
+        let nlev = p.len();
+        let ref_res = tropopause_profile_1d(&p, &t1, -999.0, 2.0, 0).unwrap();
+
+        // Test (outer=2, nlev=13, inner=30*40) -> C-order (time, lev, lat, lon)
+        let outer = 2usize;
+        let inner = 1200usize;
+        let mut t_f64 = vec![0.0_f64; outer * nlev * inner];
+        let mut t_f32 = vec![0.0_f32; outer * nlev * inner];
+        for o in 0..outer {
+            for k in 0..nlev {
+                for j in 0..inner {
+                    let off = (o * nlev + k) * inner + j;
+                    let v = if j % 9 == 0 && k == 2 { -999.0 } else { t1[k] };
+                    t_f64[off] = v;
+                    t_f32[off] = v as f32;
+                }
+            }
+        }
+        let n_out = outer * inner;
+        let mut p64 = vec![MaybeUninit::uninit(); n_out];
+        let mut h64 = vec![MaybeUninit::uninit(); n_out];
+        let mut i64 = vec![MaybeUninit::uninit(); n_out];
+        let mut l64 = vec![MaybeUninit::uninit(); n_out];
+        let mut s64 = vec![MaybeUninit::uninit(); n_out];
+        tropopause_grid_c_order_uninit(
+            outer, nlev, inner, &p, &t_f64, -999.0, 2.0, 0, &mut p64, &mut h64, &mut i64,
+            &mut l64, &mut s64,
+        )
+        .unwrap();
+
+        let mut p32 = vec![MaybeUninit::uninit(); n_out];
+        let mut h32 = vec![MaybeUninit::uninit(); n_out];
+        let mut i32_o = vec![MaybeUninit::uninit(); n_out];
+        let mut l32 = vec![MaybeUninit::uninit(); n_out];
+        let mut s32 = vec![MaybeUninit::uninit(); n_out];
+        tropopause_grid_c_order_uninit(
+            outer, nlev, inner, &p, &t_f32, -999.0, 2.0, 0, &mut p32, &mut h32, &mut i32_o,
+            &mut l32, &mut s32,
+        )
+        .unwrap();
+
+        for idx in 0..n_out {
+            let j = idx % inner;
+            unsafe {
+                if j % 9 == 0 {
+                    assert!(!s64[idx].assume_init());
+                    assert!(!s32[idx].assume_init());
+                    assert_eq!(i64[idx].assume_init(), -999);
+                } else {
+                    assert!(s64[idx].assume_init());
+                    assert!(s32[idx].assume_init());
+                    assert!((p64[idx].assume_init() - ref_res.ptrop_hpa).abs() < 1e-13);
+                    assert!((p32[idx].assume_init() - ref_res.ptrop_hpa).abs() < 1e-4);
+                    assert!((h64[idx].assume_init() - ref_res.htrop_m).abs() < 1e-12);
+                    assert_eq!(i64[idx].assume_init(), ref_res.itrop);
+                }
+            }
+        }
+
+        // Test inner == 1 (lev_axis = -1)
+        let outer2 = 12usize;
+        let mut t_last = vec![0.0_f32; outer2 * nlev];
+        for o in 0..outer2 {
+            for k in 0..nlev {
+                t_last[o * nlev + k] = t1[k] as f32;
+            }
+        }
+        let mut p_last = vec![MaybeUninit::uninit(); outer2];
+        let mut h_last = vec![MaybeUninit::uninit(); outer2];
+        let mut i_last = vec![MaybeUninit::uninit(); outer2];
+        let mut l_last = vec![MaybeUninit::uninit(); outer2];
+        let mut s_last = vec![MaybeUninit::uninit(); outer2];
+        tropopause_grid_c_order_uninit(
+            outer2, nlev, 1, &p, &t_last, -999.0, 2.0, 0, &mut p_last, &mut h_last, &mut i_last,
+            &mut l_last, &mut s_last,
+        )
+        .unwrap();
+        for o in 0..outer2 {
+            unsafe {
+                assert!(s_last[o].assume_init());
+                assert!((p_last[o].assume_init() - ref_res.ptrop_hpa).abs() < 1e-4);
             }
         }
     }

@@ -22,6 +22,7 @@ from skybornbackend.calc.troposphere.tropopause_height import (
     tropopause_grid_2d,
     tropopause_grid_3d,
     tropopause_grid_4d,
+    tropopause_grid_c_order,
     tropopause_profile_1d,
 )
 
@@ -37,6 +38,15 @@ def test_dynamics_ci_and_layouts():
     assert np.allclose(ug_c, ug_f, rtol=1e-14, atol=1e-14)
     assert np.allclose(vg_c, vg_f, rtol=1e-14, atol=1e-14)
 
+    # 4D C-order vs F-order parity with non-square trailing dims (3, 4)
+    rng4 = np.random.default_rng(7)
+    z4_base = z[:, :, None, None] + rng4.normal(0.0, 20.0, size=(7, 12, 3, 4))
+    z4_base[3, 4, 1, 2] = -999.0
+    ug4_c, vg4_c = z2geouv_4d(np.ascontiguousarray(z4_base), -999.0, glon, glat, 1)
+    ug4_f, vg4_f = z2geouv_4d(np.asfortranarray(z4_base), -999.0, glon, glat, 1)
+    assert np.allclose(ug4_c, ug4_f, rtol=1e-14, atol=1e-14)
+    assert np.allclose(vg4_c, vg4_f, rtol=1e-14, atol=1e-14)
+
     p_tr = np.array([50.0, 100.0, 150.0, 200.0, 250.0, 300.0, 400.0, 500.0, 700.0, 850.0, 1000.0])
     t_tr = np.array([215.0, 205.0, 208.0, 214.0, 222.0, 232.0, 248.0, 260.0, 276.0, 286.0, 296.0])
     ptrop, htrop, itrop, lr, ok = tropopause_profile_1d(len(p_tr) + 1, p_tr, t_tr, -999.0, 2.0, 0)
@@ -46,6 +56,45 @@ def test_dynamics_ci_and_layouts():
     u_g = 25.0 * np.exp(-((lat_g - 45.0) / 10.0) ** 2)
     g_max, ier = dbarot_growth_rate_1d(lat_g, u_g)
     assert ier == 0 and g_max > 0.0
+
+
+def test_tropopause_grid_c_order_ci():
+    rng = np.random.default_rng(123)
+    p_tr = np.array([50.0, 100.0, 150.0, 200.0, 250.0, 300.0, 400.0, 500.0, 700.0, 850.0, 1000.0])
+    t_base = np.array([215.0, 205.0, 208.0, 214.0, 222.0, 232.0, 248.0, 260.0, 276.0, 286.0, 296.0])
+    nlev = len(p_tr)
+    # 4D ERA5-style (time=2, lev=11, lat=4, lon=5)
+    t_4d_c = np.ascontiguousarray(
+        t_base[None, :, None, None] + rng.normal(0.0, 1.5, size=(2, nlev, 4, 5))
+    )
+    t_4d_c[1, 3, 2, 1] = -999.0
+    # Reference via legacy 4D (lat, lon, lev, time) F-order
+    t_4d_f = np.asfortranarray(np.transpose(t_4d_c, (2, 3, 1, 0)))
+    ref = tropopause_grid_4d(nlev + 1, p_tr, t_4d_f, -999.0, 2.0, 0)
+    # Restore legacy (lat, lon, time) -> (time, lat, lon)
+    ref_c = [np.transpose(np.asarray(arr), (2, 0, 1)) for arr in ref]
+
+    for lev_axis in (1, -3):
+        got = tropopause_grid_c_order(t_4d_c, p_tr, lev_axis=lev_axis, tmsg=-999.0, lapsec=2.0, punit=0)
+        for i in range(5):
+            assert got[i].flags["C_CONTIGUOUS"]
+            assert got[i].shape == (2, 4, 5)
+        for i in (0, 1, 3):
+            assert np.allclose(got[i], ref_c[i], rtol=1e-12, atol=1e-12)
+        assert np.array_equal(got[2], ref_c[2])
+        assert np.array_equal(got[4], ref_c[4])
+
+    # Float32 C-order with lev_axis=-1 and strided view
+    t_last_f32 = np.ascontiguousarray(np.moveaxis(t_4d_c, 1, -1).astype(np.float32))
+    got_f32 = tropopause_grid_c_order(t_last_f32, p_tr.astype(np.float32), lev_axis=-1)
+    assert got_f32[0].shape == (2, 4, 5)
+    assert np.array_equal(got_f32[4], ref_c[4])
+    assert np.allclose(got_f32[0], ref_c[0], rtol=1e-5, atol=1e-4)
+
+    # Strided non-contiguous view
+    got_strided = tropopause_grid_c_order(t_4d_f, p_tr, lev_axis=2)
+    for i in (0, 1, 3):
+        assert np.allclose(got_strided[i], np.asarray(ref[i]), rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.parametrize("iopt", [0, 1])

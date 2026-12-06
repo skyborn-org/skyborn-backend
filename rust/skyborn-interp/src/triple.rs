@@ -1022,6 +1022,489 @@ pub fn triple2grid1_into_uninit(
     )
 }
 
+#[inline(always)]
+fn is_zmsg(v: f64, zmsg: f64, zmsg_is_nan: bool) -> bool {
+    if zmsg_is_nan {
+        v.is_nan()
+    } else {
+        v == zmsg
+    }
+}
+
+struct TripleGridPlan {
+    mx: usize,
+    ny: usize,
+    exact_cells: Vec<usize>,
+    cand_cells: Vec<usize>,
+    cand_dists: Vec<f64>,
+}
+
+impl TripleGridPlan {
+    fn build(
+        xi: &[f64],
+        yi: &[f64],
+        gxout: &[f64],
+        gyout: &[f64],
+        mflag: bool,
+        nflag: bool,
+        method: i32,
+        c_order_cells: bool,
+    ) -> Self {
+        let kpts = xi.len();
+        let mx = gxout.len();
+        let ny = gyout.len();
+
+        let dx = if mx >= 3 {
+            (gxout[2] - gxout[1]).abs()
+        } else if mx == 2 {
+            (gxout[1] - gxout[0]).abs()
+        } else {
+            0.0
+        };
+        let dy = if ny >= 3 {
+            (gyout[2] - gyout[1]).abs()
+        } else if ny == 2 {
+            (gyout[1] - gyout[0]).abs()
+        } else {
+            0.0
+        };
+
+        let cell_idx = |m: usize, n: usize| -> usize {
+            if c_order_cells {
+                m * ny + n
+            } else {
+                m + n * mx
+            }
+        };
+
+        let find_exact = |k: usize| -> usize {
+            let xk = xi[k];
+            let yk = yi[k];
+            if mflag && nflag {
+                if dx > 0.0 && dy > 0.0 {
+                    if let (Some(mm), Some(nn)) = (
+                        round_f64_to_isize((xk - gxout[0]) / dx, mx),
+                        round_f64_to_isize((yk - gyout[0]) / dy, ny),
+                    ) {
+                        if xk == gxout[mm] && yk == gyout[nn] {
+                            return cell_idx(mm, nn);
+                        }
+                    }
+                }
+                usize::MAX
+            } else {
+                for (n, &gyn) in gyout.iter().enumerate() {
+                    if yk == gyn {
+                        for (m, &gxm) in gxout.iter().enumerate() {
+                            if xk == gxm {
+                                return cell_idx(m, n);
+                            }
+                        }
+                    }
+                }
+                usize::MAX
+            }
+        };
+
+        let re = 6371.2200_f64;
+        let rad = 4.0_f64 * 1.0_f64.atan() / 180.0_f64;
+        let (sin_gx, cos_gy): (Vec<f64>, Vec<f64>) = if method != 0 {
+            (
+                gxout.iter().map(|&v| (v * rad).sin()).collect(),
+                gyout.iter().map(|&v| (v * rad).cos()).collect(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let eval_candidate = |k: usize| -> (usize, f64) {
+            let xk = xi[k];
+            let yk = yi[k];
+
+            let mut slpy = 0.0_f64;
+            let nn_opt = if nflag {
+                if dy > 0.0 {
+                    trunc_offset_to_usize((yk - gyout[0]) / dy, 1, ny)
+                } else {
+                    None
+                }
+            } else {
+                let mut found = None;
+                for n in 0..ny - 1 {
+                    if yk >= gyout[n] && yk < gyout[n + 1] {
+                        let loc_dy = yk - gyout[n];
+                        slpy = loc_dy / (gyout[n + 1] - gyout[n]);
+                        let yy = ((n + 1) as f64) + slpy;
+                        let idx = (yy.round() as isize) - 1;
+                        if idx >= 0 && idx < ny as isize {
+                            found = Some(idx as usize);
+                        }
+                        break;
+                    }
+                }
+                found
+            };
+
+            let mut slpx = 0.0_f64;
+            let mm_opt = if mflag {
+                if dx > 0.0 {
+                    trunc_offset_to_usize((xk - gxout[0]) / dx, 1, mx)
+                } else {
+                    None
+                }
+            } else {
+                let mut found = None;
+                for m in 0..mx - 1 {
+                    if xk >= gxout[m] && xk < gxout[m + 1] {
+                        let loc_dx = xk - gxout[m];
+                        slpx = loc_dx / (gxout[m + 1] - gxout[m]);
+                        let xx = ((m + 1) as f64) + slpx;
+                        let idx = (xx.round() as isize) - 1;
+                        if idx >= 0 && idx < mx as isize {
+                            found = Some(idx as usize);
+                        }
+                        break;
+                    }
+                }
+                found
+            };
+
+            let (Some(mm), Some(nn)) = (mm_opt, nn_opt) else {
+                return (usize::MAX, 0.0);
+            };
+
+            let dd = if method == 0 {
+                (slpx * slpx + slpy * slpy).sqrt()
+            } else {
+                let ylat = yk * rad;
+                let (sin_ylat, cos_ylat) = ylat.sin_cos();
+                let atmp = (sin_ylat * sin_gx[mm]
+                    + cos_ylat * cos_gy[nn] * ((xk - gxout[mm]) * rad).cos())
+                .clamp(-1.0, 1.0);
+                atmp.acos() * re
+            };
+
+            (cell_idx(mm, nn), dd)
+        };
+
+        let mut exact_cells = vec![usize::MAX; kpts];
+        let mut cand_cells = vec![usize::MAX; kpts];
+        let mut cand_dists = vec![0.0_f64; kpts];
+
+        if (method != 0 && kpts >= TRIPLE_TRIG_PAR_THRESHOLD) || kpts >= PAR_WORK_THRESHOLD {
+            const CHUNK: usize = 256;
+            exact_cells
+                .par_chunks_mut(CHUNK)
+                .zip(cand_cells.par_chunks_mut(CHUNK))
+                .zip(cand_dists.par_chunks_mut(CHUNK))
+                .enumerate()
+                .for_each(|(cidx, ((ex_c, cc_c), cd_c))| {
+                    let k0 = cidx * CHUNK;
+                    for i in 0..ex_c.len() {
+                        let k = k0 + i;
+                        ex_c[i] = find_exact(k);
+                        let (cell, dd) = eval_candidate(k);
+                        cc_c[i] = cell;
+                        cd_c[i] = dd;
+                    }
+                });
+        } else {
+            for k in 0..kpts {
+                exact_cells[k] = find_exact(k);
+                let (cell, dd) = eval_candidate(k);
+                cand_cells[k] = cell;
+                cand_dists[k] = dd;
+            }
+        }
+
+        Self {
+            mx,
+            ny,
+            exact_cells,
+            cand_cells,
+            cand_dists,
+        }
+    }
+
+    fn apply_slice<S: F64OutSlot>(
+        &self,
+        zi: &[f64],
+        zmsg: f64,
+        zmsg_is_nan: bool,
+        ddcrit: f64,
+        dout: &mut [f64],
+        gout: &mut [S],
+    ) {
+        let total = self.mx * self.ny;
+        dout[..total].fill(1.0e20_f64);
+        fill_slice_val(&mut gout[..total], zmsg);
+
+        let mut n_valid = 0usize;
+        let mut ksum = 0usize;
+        for (k, &zk) in zi.iter().enumerate() {
+            if is_zmsg(zk, zmsg, zmsg_is_nan) {
+                continue;
+            }
+            n_valid += 1;
+            let cell = self.exact_cells[k];
+            if cell != usize::MAX {
+                gout[cell].put(zk);
+                dout[cell] = 0.0;
+                ksum += 1;
+            }
+        }
+        if n_valid == 0 || ksum == n_valid {
+            return;
+        }
+        for (k, &zk) in zi.iter().enumerate() {
+            if is_zmsg(zk, zmsg, zmsg_is_nan) {
+                continue;
+            }
+            let cell = self.cand_cells[k];
+            if cell != usize::MAX {
+                let dd = self.cand_dists[k];
+                if dd < dout[cell] && dd < ddcrit {
+                    gout[cell].put(zk);
+                    dout[cell] = dd;
+                }
+            }
+        }
+    }
+}
+
+/// Batched `triple2grid1`: maps `(nbatch, kz)` slices sharing `(xi, yi, gx, gy)` onto a
+/// C-order `(nbatch, mx, ny)` output buffer, precomputing grid geometry once per call.
+#[allow(clippy::too_many_arguments)]
+pub fn triple2grid1_batch_into_uninit(
+    xi: &[f64],
+    yi: &[f64],
+    zi_batch: &[f64],
+    nbatch: usize,
+    zmsg: f64,
+    gx: &[f64],
+    gy: &[f64],
+    domain: f64,
+    loop_mode: i32,
+    method: i32,
+    distmx: f64,
+    out_grids: &mut [MaybeUninit<f64>],
+) -> Result<(), String> {
+    let kz = xi.len();
+    if yi.len() != kz {
+        return Err("xi, yi, and zi must have the same length".to_string());
+    }
+    let expected_zi = nbatch
+        .checked_mul(kz)
+        .ok_or_else(|| "zi_batch dimensions overflow usize".to_string())?;
+    if zi_batch.len() != expected_zi {
+        return Err(format!(
+            "zi_batch must have {} elements (nbatch={nbatch}, kz={kz}), got {}",
+            expected_zi,
+            zi_batch.len()
+        ));
+    }
+    let mx = gx.len();
+    let ny = gy.len();
+    if mx == 0 || ny == 0 {
+        return Err("gx and gy must be non-empty".to_string());
+    }
+    let plane = mx
+        .checked_mul(ny)
+        .ok_or_else(|| "grid dimensions overflow usize".to_string())?;
+    let expected_out = nbatch
+        .checked_mul(plane)
+        .ok_or_else(|| "output grid dimensions overflow usize".to_string())?;
+    if out_grids.len() != expected_out {
+        return Err(format!(
+            "out_grids must have {expected_out} elements, got {}",
+            out_grids.len()
+        ));
+    }
+    if nbatch == 0 {
+        return Ok(());
+    }
+
+    let zmsg_is_nan = zmsg.is_nan();
+    if kz == 0 {
+        fill_slice_val(out_grids, zmsg);
+        return Ok(());
+    }
+    if mx < 2 || ny < 2 {
+        let any_valid = zi_batch
+            .iter()
+            .any(|&v| !is_zmsg(v, zmsg, zmsg_is_nan));
+        if any_valid {
+            return Err("gx and gy must have at least 2 elements".to_string());
+        }
+        fill_slice_val(out_grids, zmsg);
+        return Ok(());
+    }
+
+    let ddeps = 1.0e-3_f64;
+    let ddcrit = if distmx <= 0.0 { 1.0e20 } else { distmx };
+    let gx_lo = gx[0];
+    let gx_hi = gx[mx - 1];
+    let gy_lo = gy[0];
+    let gy_hi = gy[ny - 1];
+
+    let mut mflag = true;
+    let dd_x = (gx[1] - gx[0]).abs();
+    for m in 1..mx - 1 {
+        let step = gx[m + 1] - gx[m];
+        if dd_x < step - ddeps || dd_x > step + ddeps {
+            mflag = false;
+            break;
+        }
+    }
+
+    let mut nflag = true;
+    let dd_y = (gy[1] - gy[0]).abs();
+    for n in 1..ny - 1 {
+        let step = gy[n + 1] - gy[n];
+        if dd_y < step - ddeps || dd_y > step + ddeps {
+            nflag = false;
+            break;
+        }
+    }
+
+    let is_out: Vec<bool> = (0..kz)
+        .map(|k| xi[k] < gx_lo || xi[k] > gx_hi || yi[k] < gy_lo || yi[k] > gy_hi)
+        .collect();
+
+    let mut need_in = false;
+    let mut need_out = false;
+    let mut slice_has_out = Vec::with_capacity(nbatch);
+    for b in 0..nbatch {
+        let zi_b = &zi_batch[b * kz..(b + 1) * kz];
+        let mut kout_b = false;
+        for k in 0..kz {
+            if is_out[k] && !is_zmsg(zi_b[k], zmsg, zmsg_is_nan) {
+                kout_b = true;
+                break;
+            }
+        }
+        if kout_b {
+            need_out = true;
+        } else {
+            need_in = true;
+        }
+        slice_has_out.push(kout_b);
+    }
+
+    if loop_mode == 0 {
+        let plan_in = if need_in {
+            Some(TripleGridPlan::build(
+                xi, yi, gx, gy, mflag, nflag, method, true,
+            ))
+        } else {
+            None
+        };
+        let plan_out = if need_out {
+            let mx2 = mx + 2;
+            let ny2 = ny + 2;
+            let mut gbigx = Vec::with_capacity(mx2);
+            gbigx.push(gx[0] - domain * (gx[1] - gx[0]));
+            gbigx.extend_from_slice(gx);
+            gbigx.push(gx[mx - 1] + domain * (gx[mx - 1] - gx[mx - 2]));
+
+            let mut gbigy = Vec::with_capacity(ny2);
+            gbigy.push(gy[0] - domain * (gy[1] - gy[0]));
+            gbigy.extend_from_slice(gy);
+            gbigy.push(gy[ny - 1] + domain * (gy[ny - 1] - gy[ny - 2]));
+            Some(TripleGridPlan::build(
+                xi, yi, &gbigx, &gbigy, mflag, nflag, method, false,
+            ))
+        } else {
+            None
+        };
+
+        let scratch_len = if need_out { (mx + 2) * (ny + 2) } else { plane };
+        let run_slice = |(b, out_b): (usize, &mut [MaybeUninit<f64>]),
+                         (dout, gbigxy): &mut (Vec<f64>, Vec<f64>)| {
+            let zi_b = &zi_batch[b * kz..(b + 1) * kz];
+            if slice_has_out[b] {
+                let p = plan_out.as_ref().expect("plan_out built");
+                p.apply_slice(zi_b, zmsg, zmsg_is_nan, ddcrit, dout, gbigxy);
+                let mx2 = p.mx;
+                for m in 0..mx {
+                    let dst_off = m * ny;
+                    for n in 0..ny {
+                        out_b[dst_off + n].put(gbigxy[(n + 1) * mx2 + (m + 1)]);
+                    }
+                }
+            } else {
+                let p = plan_in.as_ref().expect("plan_in built");
+                p.apply_slice(zi_b, zmsg, zmsg_is_nan, ddcrit, dout, out_b);
+            }
+        };
+
+        let use_par = nbatch >= 2
+            && (nbatch * kz >= PAR_WORK_THRESHOLD
+                || nbatch * plane >= PAR_WORK_THRESHOLD
+                || (method != 0 && nbatch * kz >= TRIPLE_TRIG_PAR_THRESHOLD));
+        if use_par {
+            out_grids
+                .par_chunks_mut(plane)
+                .enumerate()
+                .for_each_init(
+                    || (vec![0.0_f64; scratch_len], vec![zmsg; scratch_len]),
+                    |st, pair| run_slice(pair, st),
+                );
+        } else {
+            let mut st = (vec![0.0_f64; scratch_len], vec![zmsg; scratch_len]);
+            for pair in out_grids.chunks_mut(plane).enumerate() {
+                run_slice(pair, &mut st);
+            }
+        }
+        return Ok(());
+    }
+
+    // loop_mode != 0 fallback: reuse per-slice `triple2grid1_into_impl` and transpose F -> C.
+    let mut f_buf = vec![zmsg; plane];
+    for (b, out_b) in out_grids.chunks_mut(plane).enumerate() {
+        let zi_b = &zi_batch[b * kz..(b + 1) * kz];
+        let mut x_b = Vec::new();
+        let mut y_b = Vec::new();
+        let mut z_b = Vec::new();
+        let (xs, ys, zs): (&[f64], &[f64], &[f64]) = if zmsg_is_nan {
+            x_b.reserve(kz);
+            y_b.reserve(kz);
+            z_b.reserve(kz);
+            for k in 0..kz {
+                if !zi_b[k].is_nan() {
+                    x_b.push(xi[k]);
+                    y_b.push(yi[k]);
+                    z_b.push(zi_b[k]);
+                }
+            }
+            (&x_b, &y_b, &z_b)
+        } else {
+            (xi, yi, zi_b)
+        };
+        let zmsg_call = if zmsg_is_nan { -99.0 } else { zmsg };
+        triple2grid1_into_impl(
+            xs,
+            ys,
+            zs,
+            zmsg_call,
+            gx,
+            gy,
+            domain,
+            loop_mode,
+            method,
+            distmx,
+            &mut f_buf,
+        )?;
+        for m in 0..mx {
+            for n in 0..ny {
+                let v = f_buf[n * mx + m];
+                out_b[m * ny + n].put(if zmsg_is_nan && v == zmsg_call { f64::NAN } else { v });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Map unstructured `(xi, yi, zi)` observations onto a rectilinear target grid
 /// `(gx, gy)` using nearest-point assignment.
 ///
@@ -1159,6 +1642,47 @@ mod tests {
                     let vf = unsafe { out_f[i].assume_init() };
                     let vc = unsafe { out_c[i].assume_init() };
                     assert_eq!(vf, vc, "mismatch at {i} for {mx}x{ny} hole={has_hole}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn triple2grid1_batch_matches_single_slice_for_all_paths() {
+        let gx = [0.0, 1.0, 2.0, 3.0];
+        let gy = [10.0, 11.0, 12.0, 13.0, 14.0];
+        let xi = [0.2, 1.0, 2.4, -0.2, 3.1];
+        let yi = [10.4, 11.0, 12.8, 10.5, 13.7];
+        let zmsg = -99.0;
+        let slices = [
+            vec![1.0, 2.0, 3.0, 4.0, 5.0],
+            vec![zmsg, 10.0, 20.0, zmsg, zmsg], // kout == 0 slice
+            vec![zmsg, zmsg, zmsg, zmsg, zmsg], // all missing
+            vec![9.0, 8.0, zmsg, 7.0, 6.0],     // kout > 0 slice
+        ];
+        let nbatch = slices.len();
+        let kz = xi.len();
+        let mut zi_batch = Vec::with_capacity(nbatch * kz);
+        for s in &slices {
+            zi_batch.extend_from_slice(s);
+        }
+        let mx = gx.len();
+        let ny = gy.len();
+        for method in [0, 1] {
+            let mut out = vec![MaybeUninit::uninit(); nbatch * mx * ny];
+            triple2grid1_batch_into_uninit(
+                &xi, &yi, &zi_batch, nbatch, zmsg, &gx, &gy, 1.0, 0, method, 1.0e20, &mut out,
+            )
+            .unwrap();
+            for (b, s) in slices.iter().enumerate() {
+                let (ref_f, _) =
+                    triple2grid1(&xi, &yi, s, zmsg, &gx, &gy, 1.0, 0, method, 1.0e20).unwrap();
+                for m in 0..mx {
+                    for n in 0..ny {
+                        let got = unsafe { out[b * mx * ny + m * ny + n].assume_init() };
+                        let want = ref_f[n * mx + m];
+                        assert_eq!(got, want, "method={method} b={b} m={m} n={n}");
+                    }
                 }
             }
         }

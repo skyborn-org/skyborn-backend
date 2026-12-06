@@ -702,9 +702,10 @@ fn z2geouv_4d<'py>(
                     let grid = GeostrophicGrid::new(glon_s, glat_s, parsed.iopt, flip)
                         .map_err(PyValueError::new_err)?;
                     maybe_detach(py, len, || {
-                        grid.eval_3d_c_order_uninit(
+                        grid.eval_4d_c_order_uninit(
                             z_c,
-                            n3rd * n4th,
+                            n3rd,
+                            n4th,
                             parsed.zmsg,
                             ug_raw,
                             vg_raw,

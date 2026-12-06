@@ -638,6 +638,18 @@ class _TripleModule(ModuleType):
         method: int | None = None,
         distmx: float | None = None,
     ) -> npt.NDArray[np.float64]: ...
+    def triple2grid1_batch(
+        self,
+        xi: npt.ArrayLike,
+        yi: npt.ArrayLike,
+        zi: npt.ArrayLike,
+        gx: npt.ArrayLike,
+        gy: npt.ArrayLike,
+        zmsg: float | None = None,
+        domain: float | None = None,
+        method: int | None = None,
+        distmx: float | None = None,
+    ) -> npt.NDArray[np.float64]: ...
 
 class _RcmModule(ModuleType):
     def drcm2points(
@@ -669,6 +681,38 @@ class _RcmModule(ModuleType):
         lat2d: npt.ArrayLike,
         lon2d: npt.ArrayLike,
         xmsg: float = -99.0,
+        ncrit: int = 1,
+        opt: int = 1,
+    ) -> npt.NDArray[np.float64]: ...
+    def drcm2points_corder(
+        self,
+        lat2d: npt.ArrayLike,
+        lon2d: npt.ArrayLike,
+        fi: npt.ArrayLike,
+        lat1d: npt.ArrayLike,
+        lon1d: npt.ArrayLike,
+        xmsg: float | None = None,
+        opt: int = 0,
+    ) -> npt.NDArray[np.float64]: ...
+    def drcm2rgrid_corder(
+        self,
+        lat2d: npt.ArrayLike,
+        lon2d: npt.ArrayLike,
+        fi: npt.ArrayLike,
+        lat1d: npt.ArrayLike,
+        lon1d: npt.ArrayLike,
+        xmsg: float | None = None,
+        ncrit: int = 1,
+        opt: int = 1,
+    ) -> npt.NDArray[np.float64]: ...
+    def drgrid2rcm_corder(
+        self,
+        lat1d: npt.ArrayLike,
+        lon1d: npt.ArrayLike,
+        fi: npt.ArrayLike,
+        lat2d: npt.ArrayLike,
+        lon2d: npt.ArrayLike,
+        xmsg: float | None = None,
         ncrit: int = 1,
         opt: int = 1,
     ) -> npt.NDArray[np.float64]: ...
@@ -1186,6 +1230,21 @@ class _TroposphereModule(ModuleType):
         tmsg: float,
         lapsec: float,
         punit: int,
+    ) -> tuple[
+        npt.NDArray[np.float64],
+        npt.NDArray[np.float64],
+        npt.NDArray[np.int32],
+        npt.NDArray[np.float64],
+        npt.NDArray[np.bool_],
+    ]: ...
+    def tropopause_grid_c_order(
+        self,
+        tfull: npt.ArrayLike,
+        pfull: npt.ArrayLike,
+        lev_axis: int = -1,
+        tmsg: float = -999.0,
+        lapsec: float = 2.0,
+        punit: int = 0,
     ) -> tuple[
         npt.NDArray[np.float64],
         npt.NDArray[np.float64],
