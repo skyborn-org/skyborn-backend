@@ -3,8 +3,8 @@
 use std::mem::MaybeUninit;
 
 use numpy::{
-    ndarray::Ix2, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
-    PyReadonlyArrayDyn, PyUntypedArrayMethods,
+    ndarray::Ix2, PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1,
+    PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -12,6 +12,7 @@ use skyborn_core::PAR_WORK_THRESHOLD;
 use skyborn_interp::triple::{
     grid2triple_c_in_into_uninit as rs_grid2triple_c_in_into_uninit,
     grid2triple_into_uninit as rs_grid2triple_into_uninit,
+    triple2grid1_batch_into_uninit as rs_triple2grid1_batch_into_uninit,
     triple2grid1_into_uninit as rs_triple2grid1_into_uninit, GRID2TRIPLE_PAR_THRESHOLD,
     TRIPLE_TRIG_PAR_THRESHOLD,
 };
@@ -360,10 +361,102 @@ fn triple2grid1<'py>(
     Ok(out_arr.unbind())
 }
 
+/// Batched `triple2grid1`: maps `(nbatch, kz)` slices sharing `(xi, yi, gx, gy)`
+/// onto a C-order `(nbatch, mx, ny)` output array in one FFI call.
+#[pyfunction]
+#[pyo3(signature = (xi, yi, zi, gx, gy, zmsg=None, domain=None, method=None, distmx=None))]
+#[allow(clippy::too_many_arguments)]
+fn triple2grid1_batch<'py>(
+    py: Python<'py>,
+    xi: &Bound<'py, PyAny>,
+    yi: &Bound<'py, PyAny>,
+    zi: &Bound<'py, PyAny>,
+    gx: &Bound<'py, PyAny>,
+    gy: &Bound<'py, PyAny>,
+    zmsg: Option<f64>,
+    domain: Option<f64>,
+    method: Option<i32>,
+    distmx: Option<f64>,
+) -> PyResult<Py<PyArray3<f64>>> {
+    let err_msg = "triple2grid1_batch expects 1D xi, yi, gx, gy and 2D (nbatch, kz) zi";
+    let xis = extract_1d_f64(py, xi, err_msg)?;
+    let yis = extract_1d_f64(py, yi, err_msg)?;
+    let gxs = extract_1d_f64(py, gx, err_msg)?;
+    let gys = extract_1d_f64(py, gy, err_msg)?;
+
+    let xi_sl = xis.as_slice();
+    let yi_sl = yis.as_slice();
+    let gx_sl = gxs.as_slice();
+    let gy_sl = gys.as_slice();
+
+    let kz = xi_sl.len();
+    if yi_sl.len() != kz {
+        return Err(PyValueError::new_err("xi and yi must have the same length"));
+    }
+
+    let zi_arr = to_f64_dyn(py, zi)?;
+    if zi_arr.ndim() != 2 {
+        return Err(PyValueError::new_err(
+            "zi must be a 2D array with shape (nbatch, kz)",
+        ));
+    }
+    let nbatch = zi_arr.shape()[0];
+    if zi_arr.shape()[1] != kz {
+        return Err(PyValueError::new_err(
+            "zi.shape[1] must match len(xi) and len(yi)",
+        ));
+    }
+    let zi_own: Vec<f64>;
+    let zi_sl: &[f64] = if let Ok(sl) = zi_arr.as_slice() {
+        sl
+    } else {
+        zi_own = zi_arr.as_array().iter().copied().collect();
+        &zi_own
+    };
+
+    let mx = gx_sl.len();
+    let ny = gy_sl.len();
+    let zmsg_val = zmsg.unwrap_or(-99.0);
+    let domain_val = domain.unwrap_or(1.0);
+    let method_val = method.unwrap_or(1);
+    let distmx_val = distmx.unwrap_or(1.0e20);
+
+    let plane = mx
+        .checked_mul(ny)
+        .ok_or_else(|| PyValueError::new_err("triple2grid1_batch grid dimensions overflow"))?;
+    let total_out = nbatch
+        .checked_mul(plane)
+        .ok_or_else(|| PyValueError::new_err("triple2grid1_batch output dimensions overflow"))?;
+    // SAFETY: `rs_triple2grid1_batch_into_uninit` writes every element of `out_arr`.
+    let out_arr = unsafe { PyArray3::<f64>::new(py, [nbatch, mx, ny], false) };
+    if total_out > 0 {
+        let out_raw = unsafe {
+            std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, total_out)
+        };
+        let detach_work = if (method_val != 0 && nbatch * kz >= TRIPLE_TRIG_PAR_THRESHOLD)
+            || nbatch * kz >= PAR_WORK_THRESHOLD
+            || total_out >= PAR_WORK_THRESHOLD
+        {
+            PAR_WORK_THRESHOLD
+        } else {
+            0
+        };
+        maybe_detach(py, detach_work, || {
+            rs_triple2grid1_batch_into_uninit(
+                xi_sl, yi_sl, zi_sl, nbatch, zmsg_val, gx_sl, gy_sl, domain_val, 0, method_val,
+                distmx_val, out_raw,
+            )
+        })
+        .map_err(PyValueError::new_err)?;
+    }
+    Ok(out_arr.unbind())
+}
+
 pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let m = PyModule::new(parent.py(), "triple")?;
     m.add_function(wrap_pyfunction!(grid2triple, &m)?)?;
     m.add_function(wrap_pyfunction!(triple2grid1, &m)?)?;
+    m.add_function(wrap_pyfunction!(triple2grid1_batch, &m)?)?;
     parent.add_submodule(&m)?;
     Ok(())
 }

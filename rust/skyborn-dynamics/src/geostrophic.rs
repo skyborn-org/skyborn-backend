@@ -532,38 +532,63 @@ impl GeostrophicGrid {
         }
     }
 
-    /// Evaluate a 3D C-contiguous `(nlat, mlon, n3rd)` grid directly into uninitialized
-    /// Fortran-order `(ug, vg)` buffers with L1-cached inner `n3rd` vectorization.
-    pub fn eval_3d_c_order_uninit(
+    #[inline(always)]
+    unsafe fn write_c_order_uv<const ZMSG_IS_NAN: bool>(
+        zu_s: &[f64],
+        zd_s: &[f64],
+        zr_s: &[f64],
+        zl_s: &[f64],
+        k_c: usize,
+        k_f: usize,
+        slice_len: usize,
+        col_off: usize,
+        fy_nl: f64,
+        fx_col: f64,
+        zmsg: f64,
+        ug_ptr: *mut MaybeUninit<f64>,
+        vg_ptr: *mut MaybeUninit<f64>,
+    ) {
+        let zu = *zu_s.get_unchecked(k_c);
+        let zd = *zd_s.get_unchecked(k_c);
+        let zr = *zr_s.get_unchecked(k_c);
+        let zl = *zl_s.get_unchecked(k_c);
+        let (ok_u, ok_v) = if ZMSG_IS_NAN {
+            ((!zu.is_nan()) && (!zd.is_nan()), (!zr.is_nan()) && (!zl.is_nan()))
+        } else {
+            (zu != zmsg && zd != zmsg, zr != zmsg && zl != zmsg)
+        };
+        let u = if ok_u { fy_nl * (zu - zd) } else { zmsg };
+        let v = if ok_v { fx_col * (zr - zl) } else { zmsg };
+        (*ug_ptr.add(k_f * slice_len + col_off)).write(u);
+        (*vg_ptr.add(k_f * slice_len + col_off)).write(v);
+    }
+
+    fn eval_trailing_c_order_impl<const ZMSG_IS_NAN: bool, const TRANSPOSE_TRAILING: bool>(
         &self,
         z_c: &[f64],
         n3rd: usize,
+        n4th: usize,
         zmsg: f64,
         ug: &mut [MaybeUninit<f64>],
         vg: &mut [MaybeUninit<f64>],
     ) {
-        if self.is_degenerate() {
-            fill_all(ug, zmsg);
-            fill_all(vg, zmsg);
-            return;
-        }
         let nlat = self.nlat;
         let mlon = self.mlon;
         let slice_len = nlat * mlon;
-        let row_stride = mlon * n3rd;
-        debug_assert_eq!(z_c.len(), slice_len * n3rd);
-        debug_assert_eq!(ug.len(), slice_len * n3rd);
-        debug_assert_eq!(vg.len(), slice_len * n3rd);
+        let n_trailing = n3rd * n4th;
+        let row_stride = mlon * n_trailing;
+        debug_assert_eq!(z_c.len(), slice_len * n_trailing);
+        debug_assert_eq!(ug.len(), slice_len * n_trailing);
+        debug_assert_eq!(vg.len(), slice_len * n_trailing);
 
         let (fy, fx_int, fx_bnd) = self.factor_slices();
-        let zmsg_is_nan = zmsg.is_nan();
 
         let eval_lat_row = |nl: usize, ug_ptr: *mut MaybeUninit<f64>, vg_ptr: *mut MaybeUninit<f64>| {
             if !self.valid_lat[nl] {
                 for ml in 0..mlon {
                     let col_off = ml * nlat + nl;
-                    for k in 0..n3rd {
-                        // SAFETY: `k * slice_len + col_off < slice_len * n3rd` and unique across `nl`.
+                    for k in 0..n_trailing {
+                        // SAFETY: `k * slice_len + col_off < slice_len * n_trailing` and unique across `nl`.
                         unsafe {
                             (*ug_ptr.add(k * slice_len + col_off)).write(zmsg);
                             (*vg_ptr.add(k * slice_len + col_off)).write(zmsg);
@@ -585,58 +610,39 @@ impl GeostrophicGrid {
             for ml in 0..mlon {
                 let (ml_prev, ml_next, is_bnd) = self.zonal_neighbors(ml);
                 let fx_col = if is_bnd { fx_bnd_nl } else { fx_nl };
-                let base_cur = ml * n3rd;
-                let base_rt = ml_next * n3rd;
-                let base_lt = ml_prev * n3rd;
+                let base_cur = ml * n_trailing;
+                let base_rt = ml_next * n_trailing;
+                let base_lt = ml_prev * n_trailing;
 
-                let zu_s = &z_up_row[base_cur..base_cur + n3rd];
-                let zd_s = &z_dn_row[base_cur..base_cur + n3rd];
-                let zr_s = &z_row[base_rt..base_rt + n3rd];
-                let zl_s = &z_row[base_lt..base_lt + n3rd];
+                let zu_s = &z_up_row[base_cur..base_cur + n_trailing];
+                let zd_s = &z_dn_row[base_cur..base_cur + n_trailing];
+                let zr_s = &z_row[base_rt..base_rt + n_trailing];
+                let zl_s = &z_row[base_lt..base_lt + n_trailing];
 
                 let col_off = ml * nlat + nl;
-                if zmsg_is_nan {
-                    for k in 0..n3rd {
-                        let zu = zu_s[k];
-                        let zd = zd_s[k];
-                        let zr = zr_s[k];
-                        let zl = zl_s[k];
-                        let u = if !zu.is_nan() && !zd.is_nan() {
-                            fy_nl * (zu - zd)
-                        } else {
-                            zmsg
-                        };
-                        let v = if !zr.is_nan() && !zl.is_nan() {
-                            fx_col * (zr - zl)
-                        } else {
-                            zmsg
-                        };
-                        // SAFETY: `(nl, ml, k)` maps injectively to `k * slice_len + ml * nlat + nl`.
-                        unsafe {
-                            (*ug_ptr.add(k * slice_len + col_off)).write(u);
-                            (*vg_ptr.add(k * slice_len + col_off)).write(v);
+                if TRANSPOSE_TRAILING {
+                    for i3 in 0..n3rd {
+                        let base_c = i3 * n4th;
+                        for i4 in 0..n4th {
+                            let k_c = base_c + i4;
+                            let k_f = i4 * n3rd + i3;
+                            // SAFETY: `k_c < n_trailing` and `(nl, ml, i3, i4)` maps bijectively to `k_f * slice_len + col_off`.
+                            unsafe {
+                                Self::write_c_order_uv::<ZMSG_IS_NAN>(
+                                    zu_s, zd_s, zr_s, zl_s, k_c, k_f, slice_len, col_off, fy_nl,
+                                    fx_col, zmsg, ug_ptr, vg_ptr,
+                                );
+                            }
                         }
                     }
                 } else {
-                    for k in 0..n3rd {
-                        let zu = zu_s[k];
-                        let zd = zd_s[k];
-                        let zr = zr_s[k];
-                        let zl = zl_s[k];
-                        let u = if zu != zmsg && zd != zmsg {
-                            fy_nl * (zu - zd)
-                        } else {
-                            zmsg
-                        };
-                        let v = if zr != zmsg && zl != zmsg {
-                            fx_col * (zr - zl)
-                        } else {
-                            zmsg
-                        };
-                        // SAFETY: `(nl, ml, k)` maps injectively to `k * slice_len + ml * nlat + nl`.
+                    for k in 0..n_trailing {
+                        // SAFETY: `k < n_trailing` and `(nl, ml, k)` maps injectively to `k * slice_len + col_off`.
                         unsafe {
-                            (*ug_ptr.add(k * slice_len + col_off)).write(u);
-                            (*vg_ptr.add(k * slice_len + col_off)).write(v);
+                            Self::write_c_order_uv::<ZMSG_IS_NAN>(
+                                zu_s, zd_s, zr_s, zl_s, k, k, slice_len, col_off, fy_nl,
+                                fx_col, zmsg, ug_ptr, vg_ptr,
+                            );
                         }
                     }
                 }
@@ -645,7 +651,7 @@ impl GeostrophicGrid {
 
         let ug_addr = ug.as_mut_ptr() as usize;
         let vg_addr = vg.as_mut_ptr() as usize;
-        if slice_len * n3rd >= GEOSTROPHIC_PAR_THRESHOLD {
+        if slice_len * n_trailing >= GEOSTROPHIC_PAR_THRESHOLD {
             (0..nlat).into_par_iter().for_each(|nl| {
                 eval_lat_row(
                     nl,
@@ -657,6 +663,55 @@ impl GeostrophicGrid {
             for nl in 0..nlat {
                 eval_lat_row(nl, ug.as_mut_ptr(), vg.as_mut_ptr());
             }
+        }
+    }
+
+    /// Evaluate a 3D C-contiguous `(nlat, mlon, n3rd)` grid directly into uninitialized
+    /// Fortran-order `(ug, vg)` buffers with L1-cached inner `n3rd` vectorization.
+    pub fn eval_3d_c_order_uninit(
+        &self,
+        z_c: &[f64],
+        n3rd: usize,
+        zmsg: f64,
+        ug: &mut [MaybeUninit<f64>],
+        vg: &mut [MaybeUninit<f64>],
+    ) {
+        if self.is_degenerate() {
+            fill_all(ug, zmsg);
+            fill_all(vg, zmsg);
+            return;
+        }
+        if zmsg.is_nan() {
+            self.eval_trailing_c_order_impl::<true, false>(z_c, n3rd, 1, zmsg, ug, vg);
+        } else {
+            self.eval_trailing_c_order_impl::<false, false>(z_c, n3rd, 1, zmsg, ug, vg);
+        }
+    }
+
+    /// Evaluate a 4D C-contiguous `(nlat, mlon, n3rd, n4th)` grid directly into uninitialized
+    /// Fortran-order `[nlat, mlon, n3rd, n4th]` `(ug, vg)` buffers without scrambling `(n3rd, n4th)`.
+    pub fn eval_4d_c_order_uninit(
+        &self,
+        z_c: &[f64],
+        n3rd: usize,
+        n4th: usize,
+        zmsg: f64,
+        ug: &mut [MaybeUninit<f64>],
+        vg: &mut [MaybeUninit<f64>],
+    ) {
+        if n3rd <= 1 || n4th <= 1 {
+            self.eval_3d_c_order_uninit(z_c, n3rd * n4th, zmsg, ug, vg);
+            return;
+        }
+        if self.is_degenerate() {
+            fill_all(ug, zmsg);
+            fill_all(vg, zmsg);
+            return;
+        }
+        if zmsg.is_nan() {
+            self.eval_trailing_c_order_impl::<true, true>(z_c, n3rd, n4th, zmsg, ug, vg);
+        } else {
+            self.eval_trailing_c_order_impl::<false, true>(z_c, n3rd, n4th, zmsg, ug, vg);
         }
     }
 
@@ -1231,6 +1286,29 @@ mod tests {
         for idx in 0..n3rd * slice_len {
             assert_eq!(unsafe { ug3_c[idx].assume_init() }, ug3[idx]);
             assert_eq!(unsafe { vg3_c[idx].assume_init() }, vg3[idx]);
+        }
+
+        // Verify C-order 4D fast path with non-square trailing dims (20, 40) matches F-order
+        let (d3, d4) = (20, 40);
+        let mut z4_c = vec![0.0; n3rd * slice_len];
+        for i4 in 0..d4 {
+            for i3 in 0..d3 {
+                let k_f = i4 * d3 + i3;
+                let k_c = i3 * d4 + i4;
+                for ml in 0..mlon {
+                    for nl in 0..nlat {
+                        z4_c[(nl * mlon + ml) * n3rd + k_c] =
+                            z3[k_f * slice_len + ml * nlat + nl];
+                    }
+                }
+            }
+        }
+        let mut ug4_c: Vec<MaybeUninit<f64>> = vec![MaybeUninit::uninit(); n3rd * slice_len];
+        let mut vg4_c: Vec<MaybeUninit<f64>> = vec![MaybeUninit::uninit(); n3rd * slice_len];
+        grid.eval_4d_c_order_uninit(&z4_c, d3, d4, -999.0, &mut ug4_c, &mut vg4_c);
+        for idx in 0..n3rd * slice_len {
+            assert_eq!(unsafe { ug4_c[idx].assume_init() }, ug4[idx]);
+            assert_eq!(unsafe { vg4_c[idx].assume_init() }, vg4[idx]);
         }
 
         let mut z2_c = vec![0.0; slice_len];

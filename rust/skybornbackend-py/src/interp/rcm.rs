@@ -5,7 +5,7 @@ use std::mem::MaybeUninit;
 
 use numpy::{
     ndarray::{Ix2, Ix3},
-    PyArray2, PyArray3, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods,
+    PyArray2, PyArray3, PyArrayDyn, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -144,6 +144,374 @@ fn to_fortran_fi<'a>(
         }
     }
     Ok(Cow::Owned(out))
+}
+
+enum CContigF64<'py> {
+    Borrowed(PyReadonlyArrayDyn<'py, f64>),
+    Owned(Vec<usize>, Vec<f64>),
+}
+
+impl<'py> CContigF64<'py> {
+    fn extract(py: Python<'py>, obj: &Bound<'py, PyAny>) -> PyResult<Self> {
+        if let Ok(arr64) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
+            if arr64.is_c_contiguous() && arr64.as_slice().is_ok() {
+                return Ok(Self::Borrowed(arr64));
+            }
+            let shape = arr64.shape().to_vec();
+            let data: Vec<f64> = arr64.as_array().iter().copied().collect();
+            return Ok(Self::Owned(shape, data));
+        }
+        if let Ok(arr32) = obj.extract::<PyReadonlyArrayDyn<'py, f32>>() {
+            let shape = arr32.shape().to_vec();
+            let data: Vec<f64> = arr32.as_array().iter().map(|&v| v as f64).collect();
+            return Ok(Self::Owned(shape, data));
+        }
+        let np = py.import("numpy")?;
+        let f64_dtype = np.getattr("float64")?;
+        let arr_obj = np.call_method1("asarray", (obj, f64_dtype))?;
+        let arr64 = arr_obj.extract::<PyReadonlyArrayDyn<'py, f64>>()?;
+        if arr64.is_c_contiguous() && arr64.as_slice().is_ok() {
+            return Ok(Self::Borrowed(arr64));
+        }
+        let shape = arr64.shape().to_vec();
+        let data: Vec<f64> = arr64.as_array().iter().copied().collect();
+        Ok(Self::Owned(shape, data))
+    }
+
+    fn shape(&self) -> &[usize] {
+        match self {
+            Self::Borrowed(a) => a.shape(),
+            Self::Owned(s, _) => s.as_slice(),
+        }
+    }
+
+    fn as_slice(&self) -> &[f64] {
+        match self {
+            Self::Borrowed(a) => a.as_slice().expect("validated C-contiguous"),
+            Self::Owned(_, v) => v.as_slice(),
+        }
+    }
+}
+
+/// C-order NaN-native `drcm2points`: accepts `(nyi, nxi)` `lat2d`/`lon2d` and `(..., nyi, nxi)` `fi`,
+/// returning a C-order array of shape `fi.shape[:-2] + (nxyo,)` with zero transpose roundtrips.
+#[pyfunction]
+#[pyo3(signature = (lat2d, lon2d, fi, lat1d, lon1d, xmsg=None, opt=0))]
+#[allow(clippy::too_many_arguments)]
+fn drcm2points_corder<'py>(
+    py: Python<'py>,
+    lat2d: &Bound<'py, PyAny>,
+    lon2d: &Bound<'py, PyAny>,
+    fi: &Bound<'py, PyAny>,
+    lat1d: &Bound<'py, PyAny>,
+    lon1d: &Bound<'py, PyAny>,
+    xmsg: Option<f64>,
+    opt: i32,
+) -> PyResult<Py<PyArrayDyn<f64>>> {
+    let lat2d_c = CContigF64::extract(py, lat2d)?;
+    let lon2d_c = CContigF64::extract(py, lon2d)?;
+    let fi_c = CContigF64::extract(py, fi)?;
+    let lat1d_c = CContigF64::extract(py, lat1d)?;
+    let lon1d_c = CContigF64::extract(py, lon1d)?;
+
+    if lat2d_c.shape().len() != 2
+        || lon2d_c.shape().len() != 2
+        || fi_c.shape().len() < 2
+        || lat1d_c.shape().len() != 1
+        || lon1d_c.shape().len() != 1
+    {
+        return Err(PyValueError::new_err(
+            "drcm2points_corder expects 2D lat/lon grids, 1D target coords, and fi with >=2 dims",
+        ));
+    }
+
+    let nyi = lat2d_c.shape()[0];
+    let nxi = lat2d_c.shape()[1];
+    if lon2d_c.shape()[0] != nyi || lon2d_c.shape()[1] != nxi {
+        return Err(PyValueError::new_err(
+            "lat2d and lon2d must have the same shape",
+        ));
+    }
+    let fi_shape = fi_c.shape();
+    let fi_ndim = fi_shape.len();
+    if fi_shape[fi_ndim - 2] != nyi || fi_shape[fi_ndim - 1] != nxi {
+        return Err(PyValueError::new_err(
+            "fi trailing dimensions must match lat2d/lon2d",
+        ));
+    }
+    let nxyo = lat1d_c.shape()[0];
+    if lon1d_c.shape()[0] != nxyo {
+        return Err(PyValueError::new_err(
+            "lat1d and lon1d must have the same length",
+        ));
+    }
+
+    let lead_shape = &fi_shape[..fi_ndim - 2];
+    let mut ngrd = 1usize;
+    for &d in lead_shape {
+        ngrd = ngrd
+            .checked_mul(d)
+            .ok_or_else(|| PyValueError::new_err("fi size overflow"))?;
+    }
+    let mut out_shape = Vec::with_capacity(lead_shape.len() + 1);
+    out_shape.extend_from_slice(lead_shape);
+    out_shape.push(nxyo);
+    let total_out = ngrd
+        .checked_mul(nxyo)
+        .ok_or_else(|| PyValueError::new_err("output size overflow"))?;
+
+    let out_arr = unsafe { PyArrayDyn::<f64>::new(py, out_shape.as_slice(), false) };
+    if total_out == 0 {
+        return Ok(out_arr.unbind());
+    }
+
+    let xmsg_val = xmsg.unwrap_or(f64::NAN);
+    let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl) = (
+        lat2d_c.as_slice(),
+        lon2d_c.as_slice(),
+        fi_c.as_slice(),
+        lat1d_c.as_slice(),
+        lon1d_c.as_slice(),
+    );
+    let detach_work = if nxyo >= RCM_PAR_POINTS_THRESHOLD {
+        PAR_WORK_THRESHOLD
+    } else {
+        nxyo.saturating_mul(nxi)
+            .saturating_mul(nyi.max(1))
+            .saturating_add(total_out)
+    };
+    let fo_slice = unsafe {
+        std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, total_out)
+    };
+    let ier = maybe_detach(py, detach_work, || {
+        rs_drcm2points_into_uninit(
+            ngrd, nyi, nxi, yi_sl, xi_sl, fi_sl, nxyo, yo_sl, xo_sl, xmsg_val, opt, 1, 1,
+            fo_slice,
+        )
+    })
+    .map_err(PyValueError::new_err)?;
+
+    if ier != 0 {
+        return Err(PyRuntimeError::new_err(format!(
+            "drcm2points_corder backend returned ier={ier}"
+        )));
+    }
+    Ok(out_arr.unbind())
+}
+
+/// C-order NaN-native `drcm2rgrid`: accepts `(nyi, nxi)` `lat2d`/`lon2d` and `(..., nyi, nxi)` `fi`,
+/// returning a C-order array of shape `fi.shape[:-2] + (len(lat1d), len(lon1d))`.
+#[pyfunction]
+#[pyo3(signature = (lat2d, lon2d, fi, lat1d, lon1d, xmsg=None, ncrit=1, opt=1))]
+#[allow(clippy::too_many_arguments)]
+fn drcm2rgrid_corder<'py>(
+    py: Python<'py>,
+    lat2d: &Bound<'py, PyAny>,
+    lon2d: &Bound<'py, PyAny>,
+    fi: &Bound<'py, PyAny>,
+    lat1d: &Bound<'py, PyAny>,
+    lon1d: &Bound<'py, PyAny>,
+    xmsg: Option<f64>,
+    ncrit: i32,
+    opt: i32,
+) -> PyResult<Py<PyArrayDyn<f64>>> {
+    let lat2d_c = CContigF64::extract(py, lat2d)?;
+    let lon2d_c = CContigF64::extract(py, lon2d)?;
+    let fi_c = CContigF64::extract(py, fi)?;
+    let lat1d_c = CContigF64::extract(py, lat1d)?;
+    let lon1d_c = CContigF64::extract(py, lon1d)?;
+
+    if lat2d_c.shape().len() != 2
+        || lon2d_c.shape().len() != 2
+        || fi_c.shape().len() < 2
+        || lat1d_c.shape().len() != 1
+        || lon1d_c.shape().len() != 1
+    {
+        return Err(PyValueError::new_err(
+            "drcm2rgrid_corder expects 2D lat/lon grids, 1D target coords, and fi with >=2 dims",
+        ));
+    }
+
+    let nyi = lat2d_c.shape()[0];
+    let nxi = lat2d_c.shape()[1];
+    if lon2d_c.shape()[0] != nyi || lon2d_c.shape()[1] != nxi {
+        return Err(PyValueError::new_err(
+            "lat2d and lon2d must have the same shape",
+        ));
+    }
+    let fi_shape = fi_c.shape();
+    let fi_ndim = fi_shape.len();
+    if fi_shape[fi_ndim - 2] != nyi || fi_shape[fi_ndim - 1] != nxi {
+        return Err(PyValueError::new_err(
+            "fi trailing dimensions must match lat2d/lon2d",
+        ));
+    }
+    let nyo = lat1d_c.shape()[0];
+    let nxo = lon1d_c.shape()[0];
+    if nyo == 0 || nxo == 0 {
+        return Err(PyValueError::new_err(
+            "target coordinate arrays must be non-empty",
+        ));
+    }
+
+    let lead_shape = &fi_shape[..fi_ndim - 2];
+    let mut ngrd = 1usize;
+    for &d in lead_shape {
+        ngrd = ngrd
+            .checked_mul(d)
+            .ok_or_else(|| PyValueError::new_err("fi size overflow"))?;
+    }
+    let mut out_shape = Vec::with_capacity(lead_shape.len() + 2);
+    out_shape.extend_from_slice(lead_shape);
+    out_shape.push(nyo);
+    out_shape.push(nxo);
+    let n_pts = nxo
+        .checked_mul(nyo)
+        .ok_or_else(|| PyValueError::new_err("output grid overflow"))?;
+    let total_out = ngrd
+        .checked_mul(n_pts)
+        .ok_or_else(|| PyValueError::new_err("output size overflow"))?;
+
+    let out_arr = unsafe { PyArrayDyn::<f64>::new(py, out_shape.as_slice(), false) };
+    if total_out == 0 {
+        return Ok(out_arr.unbind());
+    }
+
+    let xmsg_val = xmsg.unwrap_or(f64::NAN);
+    let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl) = (
+        lat2d_c.as_slice(),
+        lon2d_c.as_slice(),
+        fi_c.as_slice(),
+        lat1d_c.as_slice(),
+        lon1d_c.as_slice(),
+    );
+    let detach_work = if n_pts >= RCM_PAR_POINTS_THRESHOLD {
+        PAR_WORK_THRESHOLD
+    } else {
+        total_out
+    };
+    let fo_slice = unsafe {
+        std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, total_out)
+    };
+    let ier = maybe_detach(py, detach_work, || {
+        rs_drcm2rgrid_into_uninit(
+            ngrd, nyi, nxi, yi_sl, xi_sl, fi_sl, nyo, yo_sl, nxo, xo_sl, xmsg_val, ncrit, opt,
+            fo_slice,
+        )
+    })
+    .map_err(PyValueError::new_err)?;
+
+    if ier != 0 {
+        return Err(PyRuntimeError::new_err(format!(
+            "drcm2rgrid_corder backend returned ier={ier}"
+        )));
+    }
+    Ok(out_arr.unbind())
+}
+
+/// C-order NaN-native `drgrid2rcm`: accepts 1D `lat1d`/`lon1d`, `(..., nyi, nxi)` `fi`, and
+/// `(nyo, nxo)` `lat2d`/`lon2d`, returning a C-order array of shape `fi.shape[:-2] + (nyo, nxo)`.
+#[pyfunction]
+#[pyo3(signature = (lat1d, lon1d, fi, lat2d, lon2d, xmsg=None, ncrit=1, opt=1))]
+#[allow(clippy::too_many_arguments)]
+fn drgrid2rcm_corder<'py>(
+    py: Python<'py>,
+    lat1d: &Bound<'py, PyAny>,
+    lon1d: &Bound<'py, PyAny>,
+    fi: &Bound<'py, PyAny>,
+    lat2d: &Bound<'py, PyAny>,
+    lon2d: &Bound<'py, PyAny>,
+    xmsg: Option<f64>,
+    ncrit: i32,
+    opt: i32,
+) -> PyResult<Py<PyArrayDyn<f64>>> {
+    let lat1d_c = CContigF64::extract(py, lat1d)?;
+    let lon1d_c = CContigF64::extract(py, lon1d)?;
+    let fi_c = CContigF64::extract(py, fi)?;
+    let lat2d_c = CContigF64::extract(py, lat2d)?;
+    let lon2d_c = CContigF64::extract(py, lon2d)?;
+
+    if lat1d_c.shape().len() != 1
+        || lon1d_c.shape().len() != 1
+        || fi_c.shape().len() < 2
+        || lat2d_c.shape().len() != 2
+        || lon2d_c.shape().len() != 2
+    {
+        return Err(PyValueError::new_err(
+            "drgrid2rcm_corder expects 1D source coords, 2D target coords, and fi with >=2 dims",
+        ));
+    }
+
+    let nyi = lat1d_c.shape()[0];
+    let nxi = lon1d_c.shape()[0];
+    let nyo = lat2d_c.shape()[0];
+    let nxo = lat2d_c.shape()[1];
+    if lon2d_c.shape()[0] != nyo || lon2d_c.shape()[1] != nxo {
+        return Err(PyValueError::new_err(
+            "lat2d and lon2d must have the same shape",
+        ));
+    }
+    let fi_shape = fi_c.shape();
+    let fi_ndim = fi_shape.len();
+    if fi_shape[fi_ndim - 2] != nyi || fi_shape[fi_ndim - 1] != nxi {
+        return Err(PyValueError::new_err(
+            "fi trailing dimensions must match lat1d/lon1d",
+        ));
+    }
+
+    let lead_shape = &fi_shape[..fi_ndim - 2];
+    let mut ngrd = 1usize;
+    for &d in lead_shape {
+        ngrd = ngrd
+            .checked_mul(d)
+            .ok_or_else(|| PyValueError::new_err("fi size overflow"))?;
+    }
+    let mut out_shape = Vec::with_capacity(lead_shape.len() + 2);
+    out_shape.extend_from_slice(lead_shape);
+    out_shape.push(nyo);
+    out_shape.push(nxo);
+    let n_pts = nxo
+        .checked_mul(nyo)
+        .ok_or_else(|| PyValueError::new_err("output grid overflow"))?;
+    let total_out = ngrd
+        .checked_mul(n_pts)
+        .ok_or_else(|| PyValueError::new_err("output size overflow"))?;
+
+    let out_arr = unsafe { PyArrayDyn::<f64>::new(py, out_shape.as_slice(), false) };
+    if total_out == 0 {
+        return Ok(out_arr.unbind());
+    }
+
+    let xmsg_val = xmsg.unwrap_or(f64::NAN);
+    let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl) = (
+        lat1d_c.as_slice(),
+        lon1d_c.as_slice(),
+        fi_c.as_slice(),
+        lat2d_c.as_slice(),
+        lon2d_c.as_slice(),
+    );
+    let detach_work = if n_pts >= RCM_PAR_POINTS_THRESHOLD {
+        PAR_WORK_THRESHOLD
+    } else {
+        total_out
+    };
+    let fo_slice = unsafe {
+        std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, total_out)
+    };
+    let ier = maybe_detach(py, detach_work, || {
+        rs_drgrid2rcm_into_uninit(
+            ngrd, nyi, nxi, yi_sl, xi_sl, fi_sl, nyo, nxo, yo_sl, xo_sl, xmsg_val, ncrit, opt,
+            fo_slice,
+        )
+    })
+    .map_err(PyValueError::new_err)?;
+
+    if ier != 0 {
+        return Err(PyRuntimeError::new_err(format!(
+            "drgrid2rcm_corder backend returned ier={ier}"
+        )));
+    }
+    Ok(out_arr.unbind())
 }
 
 /// Interpolate curvilinear-grid data `(nxi, nyi, ...)` to unstructured point
@@ -439,6 +807,9 @@ pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(drcm2points, &m)?)?;
     m.add_function(wrap_pyfunction!(drcm2rgrid, &m)?)?;
     m.add_function(wrap_pyfunction!(drgrid2rcm, &m)?)?;
+    m.add_function(wrap_pyfunction!(drcm2points_corder, &m)?)?;
+    m.add_function(wrap_pyfunction!(drcm2rgrid_corder, &m)?)?;
+    m.add_function(wrap_pyfunction!(drgrid2rcm_corder, &m)?)?;
     parent.add_submodule(&m)?;
     Ok(())
 }

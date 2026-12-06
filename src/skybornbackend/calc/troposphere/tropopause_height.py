@@ -6,6 +6,7 @@ from skybornbackend._backend_rs.troposphere import (
     tropopause_grid_2d,
     tropopause_grid_3d,
     tropopause_grid_4d,
+    tropopause_grid_c_order,
     tropopause_profile_1d,
 )
 
@@ -13,5 +14,6 @@ __all__ = [
     "tropopause_grid_2d",
     "tropopause_grid_3d",
     "tropopause_grid_4d",
+    "tropopause_grid_c_order",
     "tropopause_profile_1d",
 ]
