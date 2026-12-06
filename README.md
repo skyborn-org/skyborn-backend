@@ -19,7 +19,7 @@
 ## Why `skyborn-backend`?
 
 - **Pure-Rust Cargo Workspace**: Compiled with **PyO3** + **maturin** (Fat LTO) into a single self-contained `_backend_rs` binary extension with zero `gfortran` / `libgfortran` / OpenBLAS / Cython runtime dependencies (`numpy` only).
-- **Prebuilt Cross-Platform Wheels (`Python 3.10+`)**: Distributed for Linux (`manylinux2014 x86_64`), macOS (`arm64` &amp; `x86_64`), and Windows (`win_amd64`).
+- **Prebuilt Cross-Platform Wheels (`Python 3.10+`)**: Distributed for Linux (`manylinux2014 x86_64` &amp; `aarch64`), macOS (`arm64` &amp; `x86_64`), and Windows (`win_amd64`).
 - **Zero-Copy NumPy &amp; Adaptive GIL Detach**: Supports native `float32` and `float64` C-contiguous and Fortran-order strides, automatically releasing the Python GIL (`maybe_detach`) and dispatching `rayon` work-stealing parallelism for workloads with `>= 16,384` scalar elements.
 - **Physical Parity + Modern Spherical Solvers**: Preserves numerical parity with legacy Fortran/C/Cython kernels while aligning tropical cyclone potential intensity (`GPI`) with the Emanuel `JMIN` formulation (`tcpyPI`-compatible) and adding spherical-metric conservative gap filling (`SphericalPlan`, `ReducedPlan`, 3D Cartesian vector wind filling), fused `mk_batch_v2` trend kernels, and N-D hybrid-sigma vertical interpolation.
 

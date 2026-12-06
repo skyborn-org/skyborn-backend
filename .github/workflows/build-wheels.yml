@@ -32,9 +32,21 @@ env:
 
 jobs:
   build_linux:
-    name: Build Linux wheels (manylinux2014 x86_64)
-    runs-on: ubuntu-latest
+    name: Build Linux wheels (${{ matrix.arch_label }})
+    runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runs-on: ubuntu-latest
+            arch_label: manylinux2014 x86_64
+            image: quay.io/pypa/manylinux2014_x86_64:latest
+            artifact_suffix: x86_64
+          - runs-on: ubuntu-24.04-arm
+            arch_label: manylinux2014 aarch64
+            image: quay.io/pypa/manylinux2014_aarch64:latest
+            artifact_suffix: aarch64
 
     steps:
       - uses: actions/checkout@v7
@@ -45,7 +57,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          IMAGE="quay.io/pypa/manylinux2014_x86_64:latest"
+          IMAGE="${{ matrix.image }}"
           for attempt in 1 2 3; do
             if docker pull "$IMAGE"; then
               break
@@ -96,13 +108,14 @@ jobs:
         run: |
           python -m pip install --upgrade pip numpy
           WHL=$(find dist -name '*-cp312-*manylinux*.whl' | head -n 1)
-          echo "Testing $WHL"
+          test -n "$WHL"
+          echo "Testing $WHL on $(uname -m)"
           pip install --no-deps "$WHL"
-          python -B -c "import skybornbackend._backend_rs, skybornbackend.gridfill._gridfill, skybornbackend.interp.regrid, skybornbackend.calc.causality._causality_core, skybornbackend.calc.filter._lanczos_core, skybornbackend.interp.fortran.vinth2p_kernels, skybornbackend.interp.fortran.int2p_kernels, skybornbackend.interp.fortran.isentropic_kernels, skybornbackend.interp.fortran.grid2triple, skybornbackend.interp.fortran.triple2grid, skybornbackend.interp.fortran.rcm2points, skybornbackend.interp.fortran.rcm2rgrid, skybornbackend.calc.mann_kendall.mann_kendall_core, skybornbackend.calc.GPI.tropical_cyclone_potential_intensity, skybornbackend.calc.cape.cape_core, skybornbackend.calc.dcape.dcape_core, skybornbackend.calc.srh.srh_core, skybornbackend.calc.geostrophic.geostrophicwind, skybornbackend.calc.troposphere.tropopause_height, skybornbackend.calc.growth_rate.growth_rate_kernels; print('linux wheel ok')"
+          python -B -c "import platform, skybornbackend._backend_rs, skybornbackend.gridfill._gridfill, skybornbackend.interp.regrid, skybornbackend.calc.causality._causality_core, skybornbackend.calc.filter._lanczos_core, skybornbackend.interp.fortran.vinth2p_kernels, skybornbackend.interp.fortran.int2p_kernels, skybornbackend.interp.fortran.isentropic_kernels, skybornbackend.interp.fortran.grid2triple, skybornbackend.interp.fortran.triple2grid, skybornbackend.interp.fortran.rcm2points, skybornbackend.interp.fortran.rcm2rgrid, skybornbackend.calc.mann_kendall.mann_kendall_core, skybornbackend.calc.GPI.tropical_cyclone_potential_intensity, skybornbackend.calc.cape.cape_core, skybornbackend.calc.dcape.dcape_core, skybornbackend.calc.srh.srh_core, skybornbackend.calc.geostrophic.geostrophicwind, skybornbackend.calc.troposphere.tropopause_height, skybornbackend.calc.growth_rate.growth_rate_kernels; print('linux wheel ok:', platform.machine())"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: wheels-linux
+          name: wheels-linux-${{ matrix.artifact_suffix }}
           path: dist/*.whl
 
   build_macos:
