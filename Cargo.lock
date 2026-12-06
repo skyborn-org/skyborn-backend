@@ -249,11 +249,11 @@ checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
 
 [[package]]
 name = "skyborn-core"
-version = "0.2.3"
+version = "0.2.4"
 
 [[package]]
 name = "skyborn-dynamics"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "rayon",
  "skyborn-core",
@@ -261,14 +261,14 @@ dependencies = [
 
 [[package]]
 name = "skyborn-gridfill"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "rayon",
 ]
 
 [[package]]
 name = "skyborn-interp"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "rayon",
  "skyborn-core",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "skyborn-stats"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "rayon",
  "skyborn-core",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "skyborn-thermo"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "rayon",
  "skyborn-core",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "skybornbackend-py"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "numpy",
  "pyo3",
