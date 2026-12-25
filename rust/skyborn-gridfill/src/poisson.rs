@@ -138,6 +138,7 @@ fn initialize_poisson_grid(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_with_schedule(
     grid: &mut [f64],
     mask: &[i32],
@@ -271,9 +272,8 @@ fn solve_4wide_work_with_schedule(
                     let ep = *row_cur.add(1);
                     let mut next = cur;
                     for lane in 0..4 {
-                        let res =
-                            (0.25 * (up[lane] + dn[lane] + wm[lane] + ep[lane]) - cur[lane])
-                                * relaxc;
+                        let res = (0.25 * (up[lane] + dn[lane] + wm[lane] + ep[lane]) - cur[lane])
+                            * relaxc;
                         if active[lane] {
                             next[lane] = cur[lane] + res;
                             lane_resmax[lane] = lane_resmax[lane].max(res.abs());
@@ -291,10 +291,9 @@ fn solve_4wide_work_with_schedule(
                         let cur = *row_cur.add(j);
                         let mut next = cur;
                         for lane in 0..4 {
-                            let res =
-                                (0.25 * (up[lane] + dn[lane] + left[lane] + right[lane])
-                                    - cur[lane])
-                                    * relaxc;
+                            let res = (0.25 * (up[lane] + dn[lane] + left[lane] + right[lane])
+                                - cur[lane])
+                                * relaxc;
                             if active[lane] {
                                 next[lane] = cur[lane] + res;
                                 lane_resmax[lane] = lane_resmax[lane].max(res.abs());
@@ -313,9 +312,8 @@ fn solve_4wide_work_with_schedule(
                     let ep = *row_cur.add(jp_last);
                     let mut next = cur;
                     for lane in 0..4 {
-                        let res =
-                            (0.25 * (up[lane] + dn[lane] + wm[lane] + ep[lane]) - cur[lane])
-                                * relaxc;
+                        let res = (0.25 * (up[lane] + dn[lane] + wm[lane] + ep[lane]) - cur[lane])
+                            * relaxc;
                         if active[lane] {
                             next[lane] = cur[lane] + res;
                             lane_resmax[lane] = lane_resmax[lane].max(res.abs());
@@ -361,6 +359,31 @@ pub fn poisson_fill_slice_inplace(
     poisson_fill_slice_inplace_with_const(grid, mask, nlat, nlon, opts, fallback)
 }
 
+#[inline]
+fn poisson_fill_slice_validated(
+    grid: &mut [f64],
+    mask: &[i32],
+    nlat: usize,
+    nlon: usize,
+    opts: &PoissonOptions,
+    constant_fallback: f64,
+) -> (u32, f64) {
+    let mut rows = Vec::with_capacity(nlat);
+    let mut spans = Vec::new();
+    let missing = build_row_schedules(mask, nlat, nlon, &mut rows, &mut spans);
+    solve_with_schedule(
+        grid,
+        mask,
+        nlat,
+        nlon,
+        opts,
+        constant_fallback,
+        &rows,
+        &spans,
+        missing,
+    )
+}
+
 /// Exact planar 5-point Poisson SOR variant preserving explicit `constant_fallback` for all-missing rows
 /// under `InitMode::ZonalLinear`.
 pub fn poisson_fill_slice_inplace_with_const(
@@ -380,19 +403,13 @@ pub fn poisson_fill_slice_inplace_with_const(
     if grid.len() < plane || mask.len() < plane {
         return Err("grid or mask buffer shorter than nlat * nlon".to_string());
     }
-    let mut rows = Vec::with_capacity(nlat);
-    let mut spans = Vec::new();
-    let missing = build_row_schedules(mask, nlat, nlon, &mut rows, &mut spans);
-    Ok(solve_with_schedule(
+    Ok(poisson_fill_slice_validated(
         grid,
         mask,
         nlat,
         nlon,
         opts,
         constant_fallback,
-        &rows,
-        &spans,
-        missing,
     ))
 }
 
@@ -530,13 +547,7 @@ pub fn poisson_fill_grids_strided(
                     work4[idx] = [s0[idx], s1[idx], s2[idx], s3[idx]];
                 }
                 let (ni, rm) = solve_4wide_work_with_schedule(
-                    &mut work4,
-                    nlat,
-                    nlon,
-                    opts,
-                    &rows,
-                    &spans,
-                    missing,
+                    &mut work4, nlat, nlon, opts, &rows, &spans, missing,
                 );
                 let (s0, rest) = chunk_g.split_at_mut(plane);
                 let (s1, rest) = rest.split_at_mut(plane);
@@ -659,15 +670,8 @@ pub fn poisson_fill_grids_strided(
             .zip(numiter.par_iter_mut())
             .zip(resmax.par_iter_mut())
             .for_each(|(((g, m), ni), rm)| {
-                let (it, rs) = poisson_fill_slice_inplace_with_const(
-                    g,
-                    m,
-                    nlat,
-                    nlon,
-                    opts,
-                    constant_fallback,
-                )
-                .expect("validated shape");
+                let (it, rs) =
+                    poisson_fill_slice_validated(g, m, nlat, nlon, opts, constant_fallback);
                 *ni = it;
                 *rm = rs;
             });
@@ -675,14 +679,8 @@ pub fn poisson_fill_grids_strided(
         for k in 0..ngrid {
             let g = &mut packed_grids[k * plane..(k + 1) * plane];
             let m = &pm[k * plane..(k + 1) * plane];
-            let (it, rs) = poisson_fill_slice_inplace_with_const(
-                g,
-                m,
-                nlat,
-                nlon,
-                opts,
-                constant_fallback,
-            )?;
+            let (it, rs) =
+                poisson_fill_slice_inplace_with_const(g, m, nlat, nlon, opts, constant_fallback)?;
             numiter[k] = it;
             resmax[k] = rs;
         }
@@ -757,8 +755,9 @@ fn solve_shared_mask_corder<T: GridFillFloat>(
             for idx in 0..plane {
                 work4[idx] = [s0[idx], s1[idx], s2[idx], s3[idx]];
             }
-            let (ni, rm) =
-                solve_4wide_work_with_schedule(&mut work4, nlat, nlon, opts, &rows, &spans, missing);
+            let (ni, rm) = solve_4wide_work_with_schedule(
+                &mut work4, nlat, nlon, opts, &rows, &spans, missing,
+            );
             let (d0, rest) = chunk_g.split_at_mut(plane);
             let (d1, rest) = rest.split_at_mut(plane);
             let (d2, d3) = rest.split_at_mut(plane);
@@ -798,30 +797,14 @@ fn solve_shared_mask_corder<T: GridFillFloat>(
         {
             if let Some(g64) = T::as_f64_slice_mut(g_slice) {
                 let (it, rs) = solve_with_schedule(
-                    g64,
-                    mask,
-                    nlat,
-                    nlon,
-                    opts,
-                    fallback,
-                    &rows,
-                    &spans,
-                    missing,
+                    g64, mask, nlat, nlon, opts, fallback, &rows, &spans, missing,
                 );
                 *ni = it;
                 *rm = rs;
             } else {
                 let mut work: Vec<f64> = g_slice.iter().map(|v| v.to_f64()).collect();
                 let (it, rs) = solve_with_schedule(
-                    &mut work,
-                    mask,
-                    nlat,
-                    nlon,
-                    opts,
-                    fallback,
-                    &rows,
-                    &spans,
-                    missing,
+                    &mut work, mask, nlat, nlon, opts, fallback, &rows, &spans, missing,
                 );
                 *ni = it;
                 *rm = rs;
@@ -838,30 +821,14 @@ fn solve_shared_mask_corder<T: GridFillFloat>(
     let solve_rem = |g_slice: &mut [T], ni: &mut u32, rm: &mut f64| {
         if let Some(g64) = T::as_f64_slice_mut(g_slice) {
             let (it, rs) = solve_with_schedule(
-                g64,
-                mask,
-                nlat,
-                nlon,
-                opts,
-                fallback,
-                &rows,
-                &spans,
-                missing,
+                g64, mask, nlat, nlon, opts, fallback, &rows, &spans, missing,
             );
             *ni = it;
             *rm = rs;
         } else {
             let mut work: Vec<f64> = g_slice.iter().map(|v| v.to_f64()).collect();
             let (it, rs) = solve_with_schedule(
-                &mut work,
-                mask,
-                nlat,
-                nlon,
-                opts,
-                fallback,
-                &rows,
-                &spans,
-                missing,
+                &mut work, mask, nlat, nlon, opts, fallback, &rows, &spans, missing,
             );
             *ni = it;
             *rm = rs;
@@ -965,12 +932,7 @@ pub fn poisson_fill_corder<T: GridFillFloat>(
         let all_shared = nt == 1 || (1..nt).all(|k| &m[k * plane..(k + 1) * plane] == first_m);
         if all_shared {
             return Ok(solve_shared_mask_corder(
-                grids,
-                first_m,
-                nt,
-                nlat,
-                nlon,
-                opts,
+                grids, first_m, nt, nlat, nlon, opts,
             ));
         }
     }
@@ -978,18 +940,28 @@ pub fn poisson_fill_corder<T: GridFillFloat>(
     let mut numiter = vec![0_u32; nt];
     let mut resmax = vec![0.0_f64; nt];
 
+    let corder_fallback = match opts.init_mode {
+        InitMode::Constant(v) => v,
+        InitMode::ZonalMean | InitMode::ZonalLinear => 0.0,
+    };
     let solve_one = |(k, g_slice, ni, rm): (usize, &mut [T], &mut u32, &mut f64)| {
         if let Some(m_all) = masks {
             let m_slice = &m_all[k * plane..(k + 1) * plane];
             if let Some(g64) = T::as_f64_slice_mut(g_slice) {
-                let (it, rs) = poisson_fill_slice_inplace(g64, m_slice, nlat, nlon, opts)
-                    .expect("validated dims");
+                let (it, rs) =
+                    poisson_fill_slice_validated(g64, m_slice, nlat, nlon, opts, corder_fallback);
                 *ni = it;
                 *rm = rs;
             } else {
                 let mut work: Vec<f64> = g_slice.iter().map(|v| v.to_f64()).collect();
-                let (it, rs) = poisson_fill_slice_inplace(&mut work, m_slice, nlat, nlon, opts)
-                    .expect("validated dims");
+                let (it, rs) = poisson_fill_slice_validated(
+                    &mut work,
+                    m_slice,
+                    nlat,
+                    nlon,
+                    opts,
+                    corder_fallback,
+                );
                 *ni = it;
                 *rm = rs;
                 for (dst, (&w, &m)) in g_slice.iter_mut().zip(work.iter().zip(m_slice.iter())) {
@@ -1020,8 +992,8 @@ pub fn poisson_fill_corder<T: GridFillFloat>(
                     *dst = global_mean;
                 }
             }
-            let (it, rs) = poisson_fill_slice_inplace(g64, &derived_mask, nlat, nlon, opts)
-                .expect("validated dims");
+            let (it, rs) =
+                poisson_fill_slice_validated(g64, &derived_mask, nlat, nlon, opts, corder_fallback);
             *ni = it;
             *rm = rs;
         } else {
@@ -1048,8 +1020,14 @@ pub fn poisson_fill_corder<T: GridFillFloat>(
                     *dst = global_mean;
                 }
             }
-            let (it, rs) = poisson_fill_slice_inplace(&mut work, &derived_mask, nlat, nlon, opts)
-                .expect("validated dims");
+            let (it, rs) = poisson_fill_slice_validated(
+                &mut work,
+                &derived_mask,
+                nlat,
+                nlon,
+                opts,
+                corder_fallback,
+            );
             *ni = it;
             *rm = rs;
             for (dst, (&w, &m)) in g_slice.iter_mut().zip(work.iter().zip(derived_mask.iter())) {

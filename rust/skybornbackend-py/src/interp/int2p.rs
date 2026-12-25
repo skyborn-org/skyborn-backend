@@ -19,7 +19,11 @@ use skyborn_interp::int2p::{
 use crate::maybe_detach;
 
 enum F64Seq<'py> {
-    Borrowed(&'py [f64]),
+    Readonly1 {
+        _arr: PyReadonlyArray1<'py, f64>,
+        ptr: *const f64,
+        len: usize,
+    },
     Owned(Vec<f64>),
 }
 
@@ -27,7 +31,10 @@ impl<'py> F64Seq<'py> {
     #[inline(always)]
     fn as_slice(&self) -> &[f64] {
         match self {
-            Self::Borrowed(sl) => sl,
+            Self::Readonly1 { ptr, len, .. } => {
+                // SAFETY: `ptr` and `len` come from `_arr.as_slice()`, kept alive by `self`.
+                unsafe { std::slice::from_raw_parts(*ptr, *len) }
+            }
             Self::Owned(v) => v.as_slice(),
         }
     }
@@ -40,20 +47,21 @@ fn extract_1d_f64<'py>(
     ndim_err: &str,
 ) -> PyResult<F64Seq<'py>> {
     if let Ok(arr64) = obj.cast::<PyArray1<f64>>() {
-        // SAFETY: `dinterp_pressure_1d` holds the GIL on the un-detached fast path and
-        // `as_slice()` validates C-contiguity.
-        if let Ok(sl) = unsafe { arr64.as_slice() } {
-            let sl_static: &'py [f64] = unsafe { std::mem::transmute::<&[f64], &'py [f64]>(sl) };
-            return Ok(F64Seq::Borrowed(sl_static));
+        let ro = arr64.readonly();
+        if let Ok(sl) = ro.as_slice() {
+            let (ptr, len) = (sl.as_ptr(), sl.len());
+            return Ok(F64Seq::Readonly1 { _arr: ro, ptr, len });
         }
-        return Ok(F64Seq::Owned(
-            unsafe { arr64.as_array() }.iter().copied().collect(),
-        ));
+        return Ok(F64Seq::Owned(ro.as_array().iter().copied().collect()));
     }
     if let Ok(arr64) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
         if let Ok(sl) = arr64.as_slice() {
-            let sl_static: &'py [f64] = unsafe { std::mem::transmute::<&[f64], &'py [f64]>(sl) };
-            return Ok(F64Seq::Borrowed(sl_static));
+            let (ptr, len) = (sl.as_ptr(), sl.len());
+            return Ok(F64Seq::Readonly1 {
+                _arr: arr64,
+                ptr,
+                len,
+            });
         }
         return Ok(F64Seq::Owned(arr64.as_array().iter().copied().collect()));
     }
@@ -126,11 +134,7 @@ fn normalize_axis(axis: isize, ndim: usize) -> PyResult<usize> {
             "interp_pressure_nd requires arrays with ndim >= 1",
         ));
     }
-    let norm = if axis < 0 {
-        ndim as isize + axis
-    } else {
-        axis
-    };
+    let norm = if axis < 0 { ndim as isize + axis } else { axis };
     if norm < 0 || norm >= ndim as isize {
         return Err(PyValueError::new_err(format!(
             "lev_axis {axis} is out of bounds for array of dimension {ndim}"
@@ -389,6 +393,7 @@ fn run_strided_1d_pin<P: BackendFloat, X: BackendFloat, O: BackendFloat>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_compute<'py, P: BackendFloat, X: BackendFloat, O: BackendFloat>(
     py: Python<'py>,
     pin_view: &ArrayViewD<'_, P>,
@@ -499,30 +504,14 @@ fn dispatch_with_output<'py, P: BackendFloat, X: BackendFloat + numpy::Element>(
                     if out64.is_c_contiguous() {
                         let out_sl = out64.as_slice_mut()?;
                         dispatch_compute(
-                            py,
-                            pin_view,
-                            pin_is_1d,
-                            xin_view,
-                            xin_shape,
-                            pout,
-                            axis,
-                            linlog,
-                            missing,
-                            out_sl,
+                            py, pin_view, pin_is_1d, xin_view, xin_shape, pout, axis, linlog,
+                            missing, out_sl,
                         )?;
                     } else {
                         let mut tmp = vec![0.0_f64; total_out];
                         dispatch_compute(
-                            py,
-                            pin_view,
-                            pin_is_1d,
-                            xin_view,
-                            xin_shape,
-                            pout,
-                            axis,
-                            linlog,
-                            missing,
-                            &mut tmp,
+                            py, pin_view, pin_is_1d, xin_view, xin_shape, pout, axis, linlog,
+                            missing, &mut tmp,
                         )?;
                         scatter_to_strided_out(out_shape, &tmp, out64.as_array_mut())?;
                     }
@@ -531,30 +520,14 @@ fn dispatch_with_output<'py, P: BackendFloat, X: BackendFloat + numpy::Element>(
                     if out32.is_c_contiguous() {
                         let out_sl = out32.as_slice_mut()?;
                         dispatch_compute(
-                            py,
-                            pin_view,
-                            pin_is_1d,
-                            xin_view,
-                            xin_shape,
-                            pout,
-                            axis,
-                            linlog,
-                            missing,
-                            out_sl,
+                            py, pin_view, pin_is_1d, xin_view, xin_shape, pout, axis, linlog,
+                            missing, out_sl,
                         )?;
                     } else {
                         let mut tmp = vec![0.0_f32; total_out];
                         dispatch_compute(
-                            py,
-                            pin_view,
-                            pin_is_1d,
-                            xin_view,
-                            xin_shape,
-                            pout,
-                            axis,
-                            linlog,
-                            missing,
-                            &mut tmp,
+                            py, pin_view, pin_is_1d, xin_view, xin_shape, pout, axis, linlog,
+                            missing, &mut tmp,
                         )?;
                         scatter_to_strided_out(out_shape, &tmp, out32.as_array_mut())?;
                     }
@@ -594,8 +567,10 @@ fn dinterp_pressure_1d<'py>(
     // SAFETY: `rs_dinterp_pressure_1d_uninit` initializes every element in `0..npout`.
     let out_arr = unsafe { PyArray1::<f64>::new(py, [npout], false) };
     let ier = if npout > 0 {
-        let out_raw =
-            unsafe { std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, npout) };
+        // SAFETY: `out_arr` is uniquely owned with `npout` elements initialized by `rs_dinterp_pressure_1d_uninit`.
+        let out_raw = unsafe {
+            std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, npout)
+        };
         maybe_detach(py, p_in.len() + npout, || {
             rs_dinterp_pressure_1d_uninit(p_in, x_in, p_out, out_raw, linlog, xmsg)
         })

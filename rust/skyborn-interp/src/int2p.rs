@@ -109,7 +109,10 @@ impl<T> DisjointMutPtr<T> {
     /// Caller must ensure `offset` is in bounds and disjoint across concurrent threads.
     #[inline]
     unsafe fn write_at(self, offset: usize, val: T) {
-        *self.0.add(offset) = val;
+        // SAFETY: Caller guarantees `offset` is in bounds and disjoint across threads.
+        unsafe {
+            *self.0.add(offset) = val;
+        }
     }
 }
 
@@ -427,14 +430,17 @@ fn dinterp_pressure_1d_impl<S: F64OutSlot>(
     // Fast zero-copy path when input is already descending and contains no `xmsg`.
     if !reverse_input && !ppin.contains(&xmsg) && !xxin.contains(&xmsg) {
         if npout >= PAR_WORK_THRESHOLD {
-            xxout.par_iter_mut().enumerate().for_each(|(dst_idx, slot)| {
-                let p_target = ppout[dst_idx];
-                slot.put(if p_target == xmsg {
-                    xmsg
-                } else {
-                    eval_point_desc(p_target, ppin, xxin, linlog, xmsg)
+            xxout
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(dst_idx, slot)| {
+                    let p_target = ppout[dst_idx];
+                    slot.put(if p_target == xmsg {
+                        xmsg
+                    } else {
+                        eval_point_desc(p_target, ppin, xxin, linlog, xmsg)
+                    });
                 });
-            });
         } else {
             eval_desc_monotonic(ppout, xxout, ppin, xxin, linlog, xmsg, reverse_output);
         }
@@ -510,14 +516,17 @@ fn dinterp_pressure_1d_impl<S: F64OutSlot>(
     }
 
     if npout >= PAR_WORK_THRESHOLD {
-        xxout.par_iter_mut().enumerate().for_each(|(dst_idx, slot)| {
-            let p_target = ppout[dst_idx];
-            slot.put(if p_target == xmsg {
-                xmsg
-            } else {
-                eval_point_desc(p_target, p_valid_ref, x_valid_ref, linlog, xmsg)
+        xxout
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(dst_idx, slot)| {
+                let p_target = ppout[dst_idx];
+                slot.put(if p_target == xmsg {
+                    xmsg
+                } else {
+                    eval_point_desc(p_target, p_valid_ref, x_valid_ref, linlog, xmsg)
+                });
             });
-        });
     } else {
         eval_desc_monotonic(
             ppout,
@@ -768,14 +777,23 @@ fn eval_with_1d_plan<X: BackendFloat, O: BackendFloat>(
         return;
     }
 
-    let all_x_valid = valid_indices.iter().all(|&idx| !missing.is_missing(get_x(idx)));
+    let all_x_valid = valid_indices
+        .iter()
+        .all(|&idx| !missing.is_missing(get_x(idx)));
     if all_x_valid {
         for (k, &plan) in plans.iter().enumerate() {
             match plan {
                 PoutPlan::Missing => write_at(k, out_fill),
                 PoutPlan::Exact(src_idx) => {
                     let v = get_x(src_idx).to_f64();
-                    write_at(k, if v.is_finite() { O::from_f64(v) } else { out_fill });
+                    write_at(
+                        k,
+                        if v.is_finite() {
+                            O::from_f64(v)
+                        } else {
+                            out_fill
+                        },
+                    );
                 }
                 PoutPlan::Interp {
                     idx_hi,
@@ -790,7 +808,14 @@ fn eval_with_1d_plan<X: BackendFloat, O: BackendFloat>(
                     } else {
                         x_lo + (x_hi - x_lo) * weight
                     };
-                    write_at(k, if val.is_finite() { O::from_f64(val) } else { out_fill });
+                    write_at(
+                        k,
+                        if val.is_finite() {
+                            O::from_f64(val)
+                        } else {
+                            out_fill
+                        },
+                    );
                 }
             }
         }
@@ -887,7 +912,9 @@ pub fn interp_pressure_corder<P: BackendFloat, X: BackendFloat, O: BackendFloat>
                 |scratch, ((p_slice, x_slice), out_slice)| {
                     for inner in 0..ninner {
                         interp_profile_from_iter(
-                            (0..nlev).map(|k| (p_slice[k * ninner + inner], x_slice[k * ninner + inner])),
+                            (0..nlev).map(|k| {
+                                (p_slice[k * ninner + inner], x_slice[k * ninner + inner])
+                            }),
                             pout,
                             linlog,
                             missing,
@@ -1168,7 +1195,7 @@ mod tests {
                 }
             }
         }
-        xin[1 * nlev * ninner + 1 * ninner + 2] = f64::NAN;
+        xin[nlev * ninner + ninner + 2] = f64::NAN;
 
         let mut out_1d_pin = vec![0.0_f64; nouter * pout.len() * ninner];
         interp_pressure_corder_1d_pin(
@@ -1185,9 +1212,7 @@ mod tests {
         .unwrap();
 
         let pin_nd: Vec<f64> = (0..nouter)
-            .flat_map(|_| {
-                (0..nlev).flat_map(|k| std::iter::repeat(pin[k]).take(ninner))
-            })
+            .flat_map(|_| (0..nlev).flat_map(|k| std::iter::repeat_n(pin[k], ninner)))
             .collect();
         let mut out_nd_pin = vec![0.0_f64; nouter * pout.len() * ninner];
         interp_pressure_corder(
@@ -1210,7 +1235,7 @@ mod tests {
         // Verify exact parity against dinterp_pressure_1d for column (outer=1, inner=2) with NaN
         let col_x: Vec<f64> = (0..nlev)
             .map(|k| {
-                let v = xin[1 * nlev * ninner + k * ninner + 2];
+                let v = xin[nlev * ninner + k * ninner + 2];
                 if v.is_nan() {
                     -9999.0
                 } else {
@@ -1221,7 +1246,7 @@ mod tests {
         let (ref_col, ier) = dinterp_pressure_1d(&pin, &col_x, &pout, 2, -9999.0).unwrap();
         assert_eq!(ier, 0);
         for k in 0..pout.len() {
-            let got = out_1d_pin[1 * pout.len() * ninner + k * ninner + 2];
+            let got = out_1d_pin[pout.len() * ninner + k * ninner + 2];
             assert!((got - ref_col[k]).abs() < 1e-13);
         }
 
@@ -1241,9 +1266,7 @@ mod tests {
             nlev,
             ninner,
             1,
-            MissingSpec {
-                spvl: Some(-999.5),
-            },
+            MissingSpec { spvl: Some(-999.5) },
             &mut out_f32,
         )
         .unwrap();

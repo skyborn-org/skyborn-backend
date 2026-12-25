@@ -72,15 +72,18 @@ unsafe fn apply_row_2_ptr(
 ) {
     let o1 = r1 - 1;
     let o2 = r2 - 1;
-    for j in col_start..=col_end {
-        let base = (j - 1) * nm;
-        let p1 = mp.add(base + o1);
-        let p2 = mp.add(base + o2);
-        let x1 = *p1;
-        let x2 = *p2;
-        let t = x1 + u2 * x2;
-        *p1 = x1 + t * v1;
-        *p2 = x2 + t * v2;
+    // SAFETY: Caller guarantees `r1, r2` and `col_start..=col_end` are 1-based in-bounds for `mp` with stride `nm`.
+    unsafe {
+        for j in col_start..=col_end {
+            let base = (j - 1) * nm;
+            let p1 = mp.add(base + o1);
+            let p2 = mp.add(base + o2);
+            let x1 = *p1;
+            let x2 = *p2;
+            let t = x1 + u2 * x2;
+            *p1 = x1 + t * v1;
+            *p2 = x2 + t * v2;
+        }
     }
 }
 
@@ -100,19 +103,22 @@ unsafe fn apply_row_2_pair(
 ) {
     let o1 = r1 - 1;
     let o2 = r2 - 1;
-    for j in col_start..=col_end {
-        let base = (j - 1) * nm;
-        let a1 = ap.add(base + o1);
-        let a2 = ap.add(base + o2);
-        let ta = *a1 + u2 * *a2;
-        *a1 += ta * v1;
-        *a2 += ta * v2;
+    // SAFETY: Caller guarantees `r1, r2` and `col_start..=col_end` are 1-based in-bounds for `ap, bp` with stride `nm`.
+    unsafe {
+        for j in col_start..=col_end {
+            let base = (j - 1) * nm;
+            let a1 = ap.add(base + o1);
+            let a2 = ap.add(base + o2);
+            let ta = *a1 + u2 * *a2;
+            *a1 += ta * v1;
+            *a2 += ta * v2;
 
-        let b1 = bp.add(base + o1);
-        let b2 = bp.add(base + o2);
-        let tb = *b1 + u2 * *b2;
-        *b1 += tb * v1;
-        *b2 += tb * v2;
+            let b1 = bp.add(base + o1);
+            let b2 = bp.add(base + o2);
+            let tb = *b1 + u2 * *b2;
+            *b1 += tb * v1;
+            *b2 += tb * v2;
+        }
     }
 }
 
@@ -131,14 +137,17 @@ unsafe fn apply_col_2_ptr(
 ) {
     let off1 = (c1 - 1) * nm;
     let off2 = (c2 - 1) * nm;
-    for i in (row_start - 1)..row_end {
-        let p1 = mp.add(off1 + i);
-        let p2 = mp.add(off2 + i);
-        let x1 = *p1;
-        let x2 = *p2;
-        let t = x1 + u2 * x2;
-        *p1 = x1 + t * v1;
-        *p2 = x2 + t * v2;
+    // SAFETY: Caller guarantees `c1, c2` and `row_start..=row_end` are 1-based in-bounds for `mp` with stride `nm`.
+    unsafe {
+        for i in (row_start - 1)..row_end {
+            let p1 = mp.add(off1 + i);
+            let p2 = mp.add(off2 + i);
+            let x1 = *p1;
+            let x2 = *p2;
+            let t = x1 + u2 * x2;
+            *p1 = x1 + t * v1;
+            *p2 = x2 + t * v2;
+        }
     }
 }
 
@@ -158,18 +167,21 @@ unsafe fn apply_col_2_pair(
 ) {
     let off1 = (c1 - 1) * nm;
     let off2 = (c2 - 1) * nm;
-    for i in (row_start - 1)..row_end {
-        let a1 = ap.add(off1 + i);
-        let a2 = ap.add(off2 + i);
-        let ta = *a1 + u2 * *a2;
-        *a1 += ta * v1;
-        *a2 += ta * v2;
+    // SAFETY: Caller guarantees `c1, c2` and `row_start..=row_end` are 1-based in-bounds for `ap, bp` with stride `nm`.
+    unsafe {
+        for i in (row_start - 1)..row_end {
+            let a1 = ap.add(off1 + i);
+            let a2 = ap.add(off2 + i);
+            let ta = *a1 + u2 * *a2;
+            *a1 += ta * v1;
+            *a2 += ta * v2;
 
-        let b1 = bp.add(off1 + i);
-        let b2 = bp.add(off2 + i);
-        let tb = *b1 + u2 * *b2;
-        *b1 += tb * v1;
-        *b2 += tb * v2;
+            let b1 = bp.add(off1 + i);
+            let b2 = bp.add(off2 + i);
+            let tb = *b1 + u2 * *b2;
+            *b1 += tb * v1;
+            *b2 += tb * v2;
+        }
     }
 }
 
@@ -193,23 +205,26 @@ unsafe fn apply_row_3_pair(
     let o1 = r1 - 1;
     let o2 = r2 - 1;
     let o3 = r3 - 1;
-    for j in col_start..=col_end {
-        let base = (j - 1) * nm;
-        let a1 = ap.add(base + o1);
-        let a2 = ap.add(base + o2);
-        let a3 = ap.add(base + o3);
-        let ta = *a1 + u2 * *a2 + u3 * *a3;
-        *a1 += ta * v1;
-        *a2 += ta * v2;
-        *a3 += ta * v3;
+    // SAFETY: Caller guarantees `r1, r2, r3` and `col_start..=col_end` are 1-based in-bounds for `ap, bp` with stride `nm`.
+    unsafe {
+        for j in col_start..=col_end {
+            let base = (j - 1) * nm;
+            let a1 = ap.add(base + o1);
+            let a2 = ap.add(base + o2);
+            let a3 = ap.add(base + o3);
+            let ta = *a1 + u2 * *a2 + u3 * *a3;
+            *a1 += ta * v1;
+            *a2 += ta * v2;
+            *a3 += ta * v3;
 
-        let b1 = bp.add(base + o1);
-        let b2 = bp.add(base + o2);
-        let b3 = bp.add(base + o3);
-        let tb = *b1 + u2 * *b2 + u3 * *b3;
-        *b1 += tb * v1;
-        *b2 += tb * v2;
-        *b3 += tb * v3;
+            let b1 = bp.add(base + o1);
+            let b2 = bp.add(base + o2);
+            let b3 = bp.add(base + o3);
+            let tb = *b1 + u2 * *b2 + u3 * *b3;
+            *b1 += tb * v1;
+            *b2 += tb * v2;
+            *b3 += tb * v3;
+        }
     }
 }
 
@@ -233,22 +248,25 @@ unsafe fn apply_col_3_pair(
     let off1 = (c1 - 1) * nm;
     let off2 = (c2 - 1) * nm;
     let off3 = (c3 - 1) * nm;
-    for i in (row_start - 1)..row_end {
-        let a1 = ap.add(off1 + i);
-        let a2 = ap.add(off2 + i);
-        let a3 = ap.add(off3 + i);
-        let ta = *a1 + u2 * *a2 + u3 * *a3;
-        *a1 += ta * v1;
-        *a2 += ta * v2;
-        *a3 += ta * v3;
+    // SAFETY: Caller guarantees `c1, c2, c3` and `row_start..=row_end` are 1-based in-bounds for `ap, bp` with stride `nm`.
+    unsafe {
+        for i in (row_start - 1)..row_end {
+            let a1 = ap.add(off1 + i);
+            let a2 = ap.add(off2 + i);
+            let a3 = ap.add(off3 + i);
+            let ta = *a1 + u2 * *a2 + u3 * *a3;
+            *a1 += ta * v1;
+            *a2 += ta * v2;
+            *a3 += ta * v3;
 
-        let b1 = bp.add(off1 + i);
-        let b2 = bp.add(off2 + i);
-        let b3 = bp.add(off3 + i);
-        let tb = *b1 + u2 * *b2 + u3 * *b3;
-        *b1 += tb * v1;
-        *b2 += tb * v2;
-        *b3 += tb * v3;
+            let b1 = bp.add(off1 + i);
+            let b2 = bp.add(off2 + i);
+            let b3 = bp.add(off3 + i);
+            let tb = *b1 + u2 * *b2 + u3 * *b3;
+            *b1 += tb * v1;
+            *b2 += tb * v2;
+            *b3 += tb * v3;
+        }
     }
 }
 
@@ -345,20 +363,18 @@ pub fn qzhes(nm: usize, n: usize, a: &mut [f64], b: &mut [f64]) {
                 let l = n - lb;
                 let l1 = l + 1;
 
-                let Some((v1, v2, u2)) = householder2(
-                    *ap.add(col_idx(nm, l, k)),
-                    *ap.add(col_idx(nm, l1, k)),
-                ) else {
+                let Some((v1, v2, u2)) =
+                    householder2(*ap.add(col_idx(nm, l, k)), *ap.add(col_idx(nm, l1, k)))
+                else {
                     continue;
                 };
                 apply_row_2_ptr(ap, nm, l, l1, k, n, v1, v2, u2);
                 *ap.add(col_idx(nm, l1, k)) = 0.0;
                 apply_row_2_ptr(bp, nm, l, l1, l, n, v1, v2, u2);
 
-                let Some((v1, v2, u2)) = householder2(
-                    *bp.add(col_idx(nm, l1, l1)),
-                    *bp.add(col_idx(nm, l1, l)),
-                ) else {
+                let Some((v1, v2, u2)) =
+                    householder2(*bp.add(col_idx(nm, l1, l1)), *bp.add(col_idx(nm, l1, l)))
+                else {
                     continue;
                 };
                 apply_col_2_ptr(bp, nm, l1, l, 1, l1, v1, v2, u2);
@@ -540,8 +556,7 @@ pub fn qzit(nm: usize, n: usize, a: &mut [f64], b: &mut [f64], eps1: f64) -> usi
                         let a12 = a[col_idx(nm, l, l1)] / b22;
                         let a22 = a[col_idx(nm, l1, l1)] / b22;
                         let b12 = b[col_idx(nm, l, l1)] / b22;
-                        a1 = ((a33 - a11) * (a44 - a11) - a34 * a43 + a43 * b34 * a11) / a21
-                            + a12
+                        a1 = ((a33 - a11) * (a44 - a11) - a34 * a43 + a43 * b34 * a11) / a21 + a12
                             - a11 * b12;
                         a2 = (a22 - a11) - a21 * b12 - (a33 - a11) - (a44 - a11) + a43 * b34;
                         a3 = a[col_idx(nm, l1 + 1, l1)] / b22;
@@ -811,7 +826,18 @@ pub fn qzval(
                 let (v1, v2, u2) = householder2_unchecked(a1, a2);
                 // SAFETY: `nm >= n`, `a.len(), b.len() >= nm * n`, `1 <= na, en <= n`.
                 unsafe {
-                    apply_col_2_pair(a.as_mut_ptr(), b.as_mut_ptr(), nm, en, na, 1, en, v1, v2, u2);
+                    apply_col_2_pair(
+                        a.as_mut_ptr(),
+                        b.as_mut_ptr(),
+                        nm,
+                        en,
+                        na,
+                        1,
+                        en,
+                        v1,
+                        v2,
+                        u2,
+                    );
                 }
             }
 
@@ -897,12 +923,7 @@ pub fn qzval(
                     szi * a22,
                 )
             } else {
-                (
-                    cz * b11 + szr * b12,
-                    szi * b12,
-                    szr * b22,
-                    szi * b22,
-                )
+                (cz * b11 + szr * b12, szi * b12, szr * b22, szi * b22)
             };
 
             let mut cq = (q1 * q1 + q1i * q1i).sqrt();

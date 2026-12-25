@@ -1,9 +1,7 @@
 //! Autocorrelation variance adjustments (Yue-Wang, Hamed-Rao), pre-whitening
 //! (PW / TFPW), and pure-Rust `O(n log n)` radix-2 real-input FFT autocovariance.
 
-use super::score::{
-    compute_average_ranks, compute_s_and_base_var, variance_without_ties,
-};
+use super::score::{compute_average_ranks, compute_s_and_base_var, variance_without_ties};
 use super::slope::SenScratch;
 use super::{dot_product, FFT_MIN_LAG, FFT_MIN_N};
 
@@ -36,8 +34,8 @@ impl RealFftPlan {
 
         let bits = n2.trailing_zeros();
         self.bitrev.resize(n2, 0);
-        for i in 0..n2 {
-            self.bitrev[i] = (i as u32).reverse_bits() >> (32 - bits);
+        for (i, slot) in self.bitrev.iter_mut().enumerate() {
+            *slot = (i as u32).reverse_bits() >> (32 - bits);
         }
 
         self.twiddles_half.resize(n2 / 2, Complex::default());
@@ -141,7 +139,7 @@ impl RealFftPlan {
             let b_re = 0.5 * (zk.im + znk.im);
             let b_im = -0.5 * (zk.re - znk.re);
             let tw = self.twiddles_full[k]; // exp(+i 2pi k / M)
-            // W_M^k = conj(tw) = tw.re - i * tw.im
+                                            // W_M^k = conj(tw) = tw.re - i * tw.im
             let wb_re = tw.re * b_re + tw.im * b_im;
             let wb_im = tw.re * b_im - tw.im * b_re;
             let xr_k = a_re + wb_re;
@@ -250,12 +248,7 @@ pub(super) fn autocov_lags_unrolled4(x: &[f64], eff_lag: usize, out: &mut [f64])
 }
 
 #[inline]
-fn compute_autocov_lags(
-    x: &[f64],
-    eff_lag: usize,
-    out: &mut [f64],
-    fft: &mut RealFftPlan,
-) {
+fn compute_autocov_lags(x: &[f64], eff_lag: usize, out: &mut [f64], fft: &mut RealFftPlan) {
     if eff_lag == 0 {
         return;
     }
@@ -467,8 +460,7 @@ pub(super) fn trend_free_pre_whiten_stats_series(
         return (0.0, variance_without_ties(stat_n));
     }
     for i in 0..stat_n {
-        sc.centered[i] =
-            sc.detrended[i + 1] - sc.detrended[i] * acf1 + ((i + 1) as f64) * slope;
+        sc.centered[i] = sc.detrended[i + 1] - sc.detrended[i] * acf1 + ((i + 1) as f64) * slope;
     }
     compute_s_and_base_var(
         &sc.centered[..stat_n],

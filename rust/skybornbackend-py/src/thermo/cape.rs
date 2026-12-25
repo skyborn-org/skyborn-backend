@@ -43,7 +43,7 @@ impl<'py> F64Seq<'py> {
     #[inline]
     fn as_slice(&self) -> &[f64] {
         match self {
-            Self::Borrowed(a) => a.as_slice().expect("validated 1D contiguous"),
+            Self::Borrowed(a) => a.as_slice().unwrap_or(&[]),
             Self::Owned(v) => v.as_slice(),
         }
     }
@@ -137,15 +137,10 @@ impl<'py> F64Grid3D<'py> {
     #[inline]
     fn as_grid_input(&self) -> GridInput3D<'_> {
         match self {
-            Self::BorrowedFortran { arr, .. } => GridInput3D::Fortran(
-                arr.as_array()
-                    .reversed_axes()
-                    .to_slice()
-                    .expect("validated F-contiguous"),
-            ),
-            Self::BorrowedCOrder { arr, .. } => {
-                GridInput3D::COrder(arr.as_slice().expect("validated C-contiguous"))
+            Self::BorrowedFortran { arr, .. } => {
+                GridInput3D::Fortran(arr.as_array().reversed_axes().to_slice().unwrap_or(&[]))
             }
+            Self::BorrowedCOrder { arr, .. } => GridInput3D::COrder(arr.as_slice().unwrap_or(&[])),
             Self::Broadcast1D { .. } => GridInput3D::Fortran(&[]),
             Self::OwnedFortran { buf, .. } => GridInput3D::Fortran(buf.as_slice()),
         }
@@ -153,10 +148,9 @@ impl<'py> F64Grid3D<'py> {
 }
 
 fn pack_3d_f_order<T: Copy + Into<f64>>(arr: &numpy::ndarray::ArrayViewD<'_, T>) -> Vec<f64> {
-    let v3 = arr
-        .view()
-        .into_dimensionality::<Ix3>()
-        .expect("caller verified ndim == 3");
+    let Ok(v3) = arr.view().into_dimensionality::<Ix3>() else {
+        return Vec::new();
+    };
     let (nlev, nlat, nlon) = (v3.shape()[0], v3.shape()[1], v3.shape()[2]);
     let mut out = Vec::with_capacity(nlev * nlat * nlon);
     for i in 0..nlon {
@@ -280,12 +274,15 @@ fn validate_3d_shapes(
     Ok((nlev, nlat, nlon, ncols, total))
 }
 
+/// # Safety
+/// `ptr` must point to a uniquely owned uninitialized buffer of at least `len` elements.
 #[inline]
 unsafe fn ptr_uninit_mut<'a, T>(ptr: *mut T, len: usize) -> &'a mut [MaybeUninit<T>] {
     if len == 0 {
         &mut []
     } else {
-        std::slice::from_raw_parts_mut(ptr as *mut MaybeUninit<T>, len)
+        // SAFETY: Caller guarantees `ptr` points to a uniquely owned buffer of `len` elements.
+        unsafe { std::slice::from_raw_parts_mut(ptr as *mut MaybeUninit<T>, len) }
     }
 }
 
@@ -339,11 +336,17 @@ fn cape_grid<'py>(
     let t_g = t.as_grid_input();
     let td_g = td.as_grid_input();
 
-    let cape_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out) };
-    let cin_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out) };
-    let lfc_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out) };
-    let el_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out) };
+    // SAFETY: All four arrays are uniquely owned `(nlat, nlon)` buffers initialized below.
+    let (cape_arr, cin_arr, lfc_arr, el_arr) = unsafe {
+        (
+            PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out),
+            PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out),
+            PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out),
+            PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out),
+        )
+    };
 
+    // SAFETY: Output slices are disjoint `ncols` buffers initialized by `rs_cape_grid_with_order`.
     unsafe {
         let cape_raw = ptr_uninit_mut(cape_arr.data(), ncols);
         let cin_raw = ptr_uninit_mut(cin_arr.data(), ncols);
@@ -400,7 +403,9 @@ fn parcel_profile<'py>(
         ));
     }
 
+    // SAFETY: `out_arr` is uniquely owned with `nlev` elements initialized by `rs_parcel_profile_into_uninit`.
     let out_arr = unsafe { PyArray1::<f64>::new(py, [nlev], false) };
+    // SAFETY: `out_raw` is a disjoint slice of `nlev` slots filled before returning.
     unsafe {
         let out_raw = ptr_uninit_mut(out_arr.data(), nlev);
         maybe_detach(py, nlev, || {
@@ -432,7 +437,9 @@ fn parcel_profile_grid<'py>(
     let t_g = t.as_grid_input();
     let td_g = td.as_grid_input();
 
+    // SAFETY: `out_arr` is uniquely owned with `total` elements initialized by `rs_parcel_profile_grid_with_order`.
     let out_arr = unsafe { PyArray3::<f64>::new(py, [nlev, nlat, nlon], !c_order_out) };
+    // SAFETY: `out_raw` is a disjoint slice of `total` slots filled before returning.
     unsafe {
         let out_raw = ptr_uninit_mut(out_arr.data(), total);
         maybe_detach(py, total, || {
@@ -478,10 +485,8 @@ fn most_unstable_parcel<'py>(
         ));
     }
 
-    let res = maybe_detach(py, nlev, || {
-        rs_most_unstable_parcel(p_s, t_s, td_s, depth)
-    })
-    .map_err(PyValueError::new_err)?;
+    let res = maybe_detach(py, nlev, || rs_most_unstable_parcel(p_s, t_s, td_s, depth))
+        .map_err(PyValueError::new_err)?;
     Ok((res.pressure, res.temperature, res.dewpoint, res.index))
 }
 
@@ -507,11 +512,17 @@ fn most_unstable_parcel_grid<'py>(
     let t_g = t.as_grid_input();
     let td_g = td.as_grid_input();
 
-    let p_arr = unsafe { PyArray3::<f64>::new(py, [nlev, nlat, nlon], !c_order_out) };
-    let t_arr = unsafe { PyArray3::<f64>::new(py, [nlev, nlat, nlon], !c_order_out) };
-    let td_arr = unsafe { PyArray3::<f64>::new(py, [nlev, nlat, nlon], !c_order_out) };
-    let idx_arr = unsafe { PyArray3::<i32>::new(py, [nlev, nlat, nlon], !c_order_out) };
+    // SAFETY: All four arrays are uniquely owned `(nlev, nlat, nlon)` buffers initialized below.
+    let (p_arr, t_arr, td_arr, idx_arr) = unsafe {
+        (
+            PyArray3::<f64>::new(py, [nlev, nlat, nlon], !c_order_out),
+            PyArray3::<f64>::new(py, [nlev, nlat, nlon], !c_order_out),
+            PyArray3::<f64>::new(py, [nlev, nlat, nlon], !c_order_out),
+            PyArray3::<i32>::new(py, [nlev, nlat, nlon], !c_order_out),
+        )
+    };
 
+    // SAFETY: Output slices are disjoint `total`-element buffers filled by `rs_most_unstable_parcel_grid_with_order`.
     unsafe {
         let p_raw = ptr_uninit_mut(p_arr.data(), total);
         let t_raw = ptr_uninit_mut(t_arr.data(), total);
@@ -597,11 +608,17 @@ fn mucape_grid<'py>(
     let t_g = t.as_grid_input();
     let td_g = td.as_grid_input();
 
-    let cape_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out) };
-    let cin_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out) };
-    let lfc_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out) };
-    let el_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out) };
+    // SAFETY: All four arrays are uniquely owned `(nlat, nlon)` buffers initialized below.
+    let (cape_arr, cin_arr, lfc_arr, el_arr) = unsafe {
+        (
+            PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out),
+            PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out),
+            PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out),
+            PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out),
+        )
+    };
 
+    // SAFETY: Output slices are disjoint `ncols` buffers initialized by `rs_mucape_grid_with_order`.
     unsafe {
         let cape_raw = ptr_uninit_mut(cape_arr.data(), ncols);
         let cin_raw = ptr_uninit_mut(cin_arr.data(), ncols);

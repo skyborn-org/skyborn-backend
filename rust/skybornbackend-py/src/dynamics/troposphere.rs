@@ -4,8 +4,8 @@ use std::mem::MaybeUninit;
 
 use numpy::ndarray::{ArrayView2, ArrayView3, ArrayView4, Ix2, Ix3, Ix4};
 use numpy::{
-    PyArray1, PyArray2, PyArray3, PyArrayDyn, PyArrayMethods, PyReadonlyArray1,
-    PyReadonlyArrayDyn, PyUntypedArray, PyUntypedArrayMethods,
+    PyArray1, PyArray2, PyArray3, PyArrayDyn, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn,
+    PyUntypedArray, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -35,7 +35,7 @@ impl<'py> F64Seq<'py> {
     #[inline]
     fn as_slice(&self) -> &[f64] {
         match self {
-            Self::Borrowed(a) => a.as_slice().expect("validated contiguous"),
+            Self::Borrowed(a) => a.as_slice().unwrap_or(&[]),
             Self::Owned(v) => v.as_slice(),
         }
     }
@@ -108,7 +108,11 @@ impl<'py> FloatInput<'py> {
         Ok(Self::F64(arr64))
     }
 
-    fn extract_min_ndim(py: Python<'py>, obj: &Bound<'py, PyAny>, min_ndim: usize) -> PyResult<Self> {
+    fn extract_min_ndim(
+        py: Python<'py>,
+        obj: &Bound<'py, PyAny>,
+        min_ndim: usize,
+    ) -> PyResult<Self> {
         if let Ok(arr64) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
             if arr64.ndim() < min_ndim {
                 return Err(PyValueError::new_err(format!(
@@ -167,6 +171,7 @@ fn eval_missing_result(tmsg: f64) -> TropopauseResult {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_2d_strided<T: BackendFloat>(
     py: Python<'_>,
     pfull: &[f64],
@@ -516,16 +521,14 @@ fn tropopause_grid_2d<'py>(
     }
 
     // SAFETY: All five arrays are freshly allocated with exact length `nspatial`.
-    let p_raw =
-        unsafe { std::slice::from_raw_parts_mut(ptrop_arr.data() as *mut MaybeUninit<f64>, nspatial) };
-    let h_raw =
-        unsafe { std::slice::from_raw_parts_mut(htrop_arr.data() as *mut MaybeUninit<f64>, nspatial) };
-    let i_raw =
-        unsafe { std::slice::from_raw_parts_mut(itrop_arr.data() as *mut MaybeUninit<i32>, nspatial) };
-    let l_raw =
-        unsafe { std::slice::from_raw_parts_mut(lapse_arr.data() as *mut MaybeUninit<f64>, nspatial) };
-    let s_raw = unsafe {
-        std::slice::from_raw_parts_mut(success_arr.data() as *mut MaybeUninit<bool>, nspatial)
+    let (p_raw, h_raw, i_raw, l_raw, s_raw) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(ptrop_arr.data() as *mut MaybeUninit<f64>, nspatial),
+            std::slice::from_raw_parts_mut(htrop_arr.data() as *mut MaybeUninit<f64>, nspatial),
+            std::slice::from_raw_parts_mut(itrop_arr.data() as *mut MaybeUninit<i32>, nspatial),
+            std::slice::from_raw_parts_mut(lapse_arr.data() as *mut MaybeUninit<f64>, nspatial),
+            std::slice::from_raw_parts_mut(success_arr.data() as *mut MaybeUninit<bool>, nspatial),
+        )
     };
 
     match &t_in {
@@ -650,16 +653,15 @@ fn tropopause_grid_3d<'py>(
         ));
     }
 
-    let p_raw =
-        unsafe { std::slice::from_raw_parts_mut(ptrop_arr.data() as *mut MaybeUninit<f64>, out_len) };
-    let h_raw =
-        unsafe { std::slice::from_raw_parts_mut(htrop_arr.data() as *mut MaybeUninit<f64>, out_len) };
-    let i_raw =
-        unsafe { std::slice::from_raw_parts_mut(itrop_arr.data() as *mut MaybeUninit<i32>, out_len) };
-    let l_raw =
-        unsafe { std::slice::from_raw_parts_mut(lapse_arr.data() as *mut MaybeUninit<f64>, out_len) };
-    let s_raw = unsafe {
-        std::slice::from_raw_parts_mut(success_arr.data() as *mut MaybeUninit<bool>, out_len)
+    // SAFETY: All five arrays are freshly allocated with exact length `out_len`.
+    let (p_raw, h_raw, i_raw, l_raw, s_raw) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(ptrop_arr.data() as *mut MaybeUninit<f64>, out_len),
+            std::slice::from_raw_parts_mut(htrop_arr.data() as *mut MaybeUninit<f64>, out_len),
+            std::slice::from_raw_parts_mut(itrop_arr.data() as *mut MaybeUninit<i32>, out_len),
+            std::slice::from_raw_parts_mut(lapse_arr.data() as *mut MaybeUninit<f64>, out_len),
+            std::slice::from_raw_parts_mut(success_arr.data() as *mut MaybeUninit<bool>, out_len),
+        )
     };
 
     match &t_in {
@@ -813,16 +815,15 @@ fn tropopause_grid_4d<'py>(
         ));
     }
 
-    let p_raw =
-        unsafe { std::slice::from_raw_parts_mut(ptrop_arr.data() as *mut MaybeUninit<f64>, out_len) };
-    let h_raw =
-        unsafe { std::slice::from_raw_parts_mut(htrop_arr.data() as *mut MaybeUninit<f64>, out_len) };
-    let i_raw =
-        unsafe { std::slice::from_raw_parts_mut(itrop_arr.data() as *mut MaybeUninit<i32>, out_len) };
-    let l_raw =
-        unsafe { std::slice::from_raw_parts_mut(lapse_arr.data() as *mut MaybeUninit<f64>, out_len) };
-    let s_raw = unsafe {
-        std::slice::from_raw_parts_mut(success_arr.data() as *mut MaybeUninit<bool>, out_len)
+    // SAFETY: All five arrays are freshly allocated with exact length `out_len`.
+    let (p_raw, h_raw, i_raw, l_raw, s_raw) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(ptrop_arr.data() as *mut MaybeUninit<f64>, out_len),
+            std::slice::from_raw_parts_mut(htrop_arr.data() as *mut MaybeUninit<f64>, out_len),
+            std::slice::from_raw_parts_mut(itrop_arr.data() as *mut MaybeUninit<i32>, out_len),
+            std::slice::from_raw_parts_mut(lapse_arr.data() as *mut MaybeUninit<f64>, out_len),
+            std::slice::from_raw_parts_mut(success_arr.data() as *mut MaybeUninit<bool>, out_len),
+        )
     };
 
     match &t_in {
@@ -924,8 +925,8 @@ fn tropopause_profile_1d<'py>(
     }
     validate_nlevm(nlevm, p_s.len())?;
 
-    let res = rs_tropopause_profile_1d(p_s, t_s, tmsg, lapsec, punit)
-        .map_err(PyValueError::new_err)?;
+    let res =
+        rs_tropopause_profile_1d(p_s, t_s, tmsg, lapsec, punit).map_err(PyValueError::new_err)?;
     Ok((
         res.ptrop_hpa,
         res.htrop_m,
@@ -987,32 +988,33 @@ fn run_c_order_nd_typed<T: BackendFloat + numpy::Element>(
             return;
         }
 
-        let eval_flat = |flat: usize, scratch: &mut TropopauseScratch, idx: &mut [usize]| -> TropopauseResult {
-            let mut rem = flat;
-            for d in (0..out_shape.len()).rev() {
-                let sz = out_shape[d];
-                let coord = rem % sz;
-                rem /= sz;
-                let dst_d = if d >= axis { d + 1 } else { d };
-                idx[dst_d] = coord;
-            }
-            scratch.ensure_len(nlev);
-            let mut valid = true;
-            for k in 0..nlev {
-                idx[axis] = k;
-                let val = view[idx.as_ref()].to_f64();
-                if is_missing_value(val, tmsg) {
-                    valid = false;
-                    break;
+        let eval_flat =
+            |flat: usize, scratch: &mut TropopauseScratch, idx: &mut [usize]| -> TropopauseResult {
+                let mut rem = flat;
+                for d in (0..out_shape.len()).rev() {
+                    let sz = out_shape[d];
+                    let coord = rem % sz;
+                    rem /= sz;
+                    let dst_d = if d >= axis { d + 1 } else { d };
+                    idx[dst_d] = coord;
                 }
-                scratch.profile_t[k] = val;
-            }
-            if valid {
-                prep.eval_scratch_profile(tmsg, lapsec, punit, scratch)
-            } else {
-                eval_missing_result(tmsg)
-            }
-        };
+                scratch.ensure_len(nlev);
+                let mut valid = true;
+                for (k, slot) in scratch.profile_t.iter_mut().enumerate().take(nlev) {
+                    idx[axis] = k;
+                    let val = view[&*idx].to_f64();
+                    if is_missing_value(val, tmsg) {
+                        valid = false;
+                        break;
+                    }
+                    *slot = val;
+                }
+                if valid {
+                    prep.eval_scratch_profile(tmsg, lapsec, punit, scratch)
+                } else {
+                    eval_missing_result(tmsg)
+                }
+            };
 
         if total >= TROPOPAUSE_PAR_THRESHOLD && out_len >= 2 {
             let chunk_pts = (TROPOPAUSE_PAR_THRESHOLD / nlev.max(1)).clamp(1, out_len);
@@ -1138,26 +1140,25 @@ fn tropopause_grid_c_order<'py>(
         ));
     }
 
-    let p_raw =
-        unsafe { std::slice::from_raw_parts_mut(ptrop_arr.data() as *mut MaybeUninit<f64>, out_len) };
-    let h_raw =
-        unsafe { std::slice::from_raw_parts_mut(htrop_arr.data() as *mut MaybeUninit<f64>, out_len) };
-    let i_raw =
-        unsafe { std::slice::from_raw_parts_mut(itrop_arr.data() as *mut MaybeUninit<i32>, out_len) };
-    let l_raw =
-        unsafe { std::slice::from_raw_parts_mut(lapse_arr.data() as *mut MaybeUninit<f64>, out_len) };
-    let s_raw = unsafe {
-        std::slice::from_raw_parts_mut(success_arr.data() as *mut MaybeUninit<bool>, out_len)
+    // SAFETY: All five arrays are freshly allocated with exact length `out_len`.
+    let (p_raw, h_raw, i_raw, l_raw, s_raw) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(ptrop_arr.data() as *mut MaybeUninit<f64>, out_len),
+            std::slice::from_raw_parts_mut(htrop_arr.data() as *mut MaybeUninit<f64>, out_len),
+            std::slice::from_raw_parts_mut(itrop_arr.data() as *mut MaybeUninit<i32>, out_len),
+            std::slice::from_raw_parts_mut(lapse_arr.data() as *mut MaybeUninit<f64>, out_len),
+            std::slice::from_raw_parts_mut(success_arr.data() as *mut MaybeUninit<bool>, out_len),
+        )
     };
 
     match &t_in {
         FloatInput::F64(arr) => run_c_order_nd_typed(
-            py, arr, p_s, outer, nlev, inner, axis, &out_shape, tmsg, lapsec, punit, p_raw,
-            h_raw, i_raw, l_raw, s_raw,
+            py, arr, p_s, outer, nlev, inner, axis, &out_shape, tmsg, lapsec, punit, p_raw, h_raw,
+            i_raw, l_raw, s_raw,
         )?,
         FloatInput::F32(arr) => run_c_order_nd_typed(
-            py, arr, p_s, outer, nlev, inner, axis, &out_shape, tmsg, lapsec, punit, p_raw,
-            h_raw, i_raw, l_raw, s_raw,
+            py, arr, p_s, outer, nlev, inner, axis, &out_shape, tmsg, lapsec, punit, p_raw, h_raw,
+            i_raw, l_raw, s_raw,
         )?,
     }
 

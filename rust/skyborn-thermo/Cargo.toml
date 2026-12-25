@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 skyborn-core = { path = "../skyborn-core" }
 rayon = "1.12"
+
+[lints]
+workspace = true

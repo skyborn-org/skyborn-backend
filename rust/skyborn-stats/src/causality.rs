@@ -663,15 +663,7 @@ fn liang_c_tile<const TILE: usize>(
             ((n - 1) as f64) * res_var
         } else {
             let f1 = mean_g1[c] - a11 * mean_y1[c] - a12 * mean_y2[c];
-            pass3_residual_ss_strided(
-                y1,
-                y2,
-                nsim,
-                col0 + c,
-                n,
-                npt,
-                [inv_npt, f1, a11, a12],
-            )
+            pass3_residual_ss_strided(y1, y2, nsim, col0 + c, n, npt, [inv_npt, f1, a11, a12])
         };
 
         let dh1_noise_raw = (q1.max(0.0) * inv_n) / (2.0 * s11);
@@ -748,6 +740,7 @@ pub fn liang_batch_cols(
     let t_uninit = &mut t21.spare_capacity_mut()[..nsim];
     let tau_uninit = &mut tau21.spare_capacity_mut()[..nsim];
     liang_batch_f_uninit(y1, y2, nm, nsim, npt, t_uninit, tau_uninit)?;
+    // SAFETY: `liang_batch_f_uninit` initialized all `nsim` slots of both vectors.
     unsafe {
         t21.set_len(nsim);
         tau21.set_len(nsim);
@@ -756,7 +749,13 @@ pub fn liang_batch_cols(
 }
 
 #[inline]
-fn ar1_run_col_uninit(in_col: &[f64], burnin: usize, nout: usize, g: f64, out_col: &mut [MaybeUninit<f64>]) {
+fn ar1_run_col_uninit(
+    in_col: &[f64],
+    burnin: usize,
+    nout: usize,
+    g: f64,
+    out_col: &mut [MaybeUninit<f64>],
+) {
     let mut state = 0.0_f64;
     for &eps in &in_col[..burnin] {
         state = g * state + eps;
@@ -878,6 +877,7 @@ pub fn ar1_filter_batch_cols(
     let mut output = Vec::<f64>::with_capacity(total);
     let out_uninit = &mut output.spare_capacity_mut()[..total];
     ar1_filter_batch_f_uninit(innovations, nnoise, nsim, nout, burnin, g, out_uninit)?;
+    // SAFETY: `ar1_filter_batch_f_uninit` initialized all `total` elements of `output`.
     unsafe { output.set_len(total) };
     Ok(output)
 }
@@ -993,13 +993,18 @@ mod tests {
             &mut tauc.spare_capacity_mut()[..nsim],
         )
         .unwrap();
+        // SAFETY: `liang_batch_c_uninit` initialized all `nsim` elements of `tc` and `tauc`.
         unsafe {
             tc.set_len(nsim);
             tauc.set_len(nsim);
         }
 
         for col in 0..nsim {
-            let ref_r = liang_single_reference(&y1_f[col * nm..(col + 1) * nm], &y2_f[col * nm..(col + 1) * nm], 2);
+            let ref_r = liang_single_reference(
+                &y1_f[col * nm..(col + 1) * nm],
+                &y2_f[col * nm..(col + 1) * nm],
+                2,
+            );
             assert!((tf[col] - ref_r.t21).abs() < 1e-14);
             assert!((tauf[col] - ref_r.tau21).abs() < 1e-14);
             assert!((tc[col] - tf[col]).abs() < 1e-14);
@@ -1029,6 +1034,7 @@ mod tests {
             &mut out_c_to_f.spare_capacity_mut()[..nout * nsim],
         )
         .unwrap();
+        // SAFETY: `ar1_filter_batch_c_to_f_uninit` initialized all `nout * nsim` elements.
         unsafe { out_c_to_f.set_len(nout * nsim) };
         for i in 0..nout * nsim {
             assert!((out_f[i] - out_c_to_f[i]).abs() < 1e-14);

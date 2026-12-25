@@ -1,11 +1,10 @@
 use std::mem::MaybeUninit;
 
+pub(super) use crate::common::sat_vapor_pressure_hpa;
 use crate::common::{
     clean_and_sort_slices, lcl_bolton, mixing_ratio_from_e_pa, rk4_integrate_moist_t,
-    sat_vapor_pressure_pa_from_tk, thetae_bolton_like_metpy, virtual_temp_k, KAPPA, RD,
-    TK_OFFSET,
+    sat_vapor_pressure_pa_from_tk, thetae_bolton_like_metpy, virtual_temp_k, KAPPA, RD, TK_OFFSET,
 };
-pub(super) use crate::common::sat_vapor_pressure_hpa;
 use crate::gpi::fast_math::{fast_exp_f64_hp, fast_ln_f64_hp_x4};
 
 use super::{CapeResult, MostUnstableParcel, STACK_LEVELS};
@@ -161,13 +160,7 @@ pub(super) fn parcel_temp_profile(
 }
 
 #[inline]
-fn interp_zero_pressure_ln(
-    lnp0: f64,
-    y0: f64,
-    p1: f64,
-    lnp1: f64,
-    y1: f64,
-) -> (f64, f64) {
+fn interp_zero_pressure_ln(lnp0: f64, y0: f64, p1: f64, lnp1: f64, y1: f64) -> (f64, f64) {
     if (y1 - y0).abs() > 1.0e-12 {
         let w = (0.0 - y0) / (y1 - y0);
         let lnp_z = lnp0 + w * (lnp1 - lnp0);
@@ -202,8 +195,7 @@ fn append_zero_crossings(
             || (y0.abs() < 1.0e-12 && y1 < 0.0);
         let cross_pos_neg = (y0 > 0.0 && y1 < 0.0) || (y0.abs() < 1.0e-12 && y1 > 0.0);
         if cross_neg_pos_or_zero || cross_pos_neg {
-            let (p_zero, lnp_zero) =
-                interp_zero_pressure_ln(ln_p[k - 1], y0, p[k], ln_p[k], y1);
+            let (p_zero, lnp_zero) = interp_zero_pressure_ln(ln_p[k - 1], y0, p[k], ln_p[k], y1);
             if (p_zero - p[k]).abs() > 1.0e-6 && (p_zero - p[k - 1]).abs() > 1.0e-6 {
                 p_ext[n_ext] = p_zero;
                 lnp_ext[n_ext] = lnp_zero;
@@ -497,12 +489,7 @@ pub(super) fn parcel_profile_slices(
         slot.write(f64::NAN);
     }
     let mut m = 0usize;
-    for (k, ((&pv, &tv), &tdv)) in p_in
-        .iter()
-        .zip(t_in.iter())
-        .zip(td_in.iter())
-        .enumerate()
-    {
+    for (k, ((&pv, &tv), &tdv)) in p_in.iter().zip(t_in.iter()).zip(td_in.iter()).enumerate() {
         if pv.is_finite() && tv.is_finite() && tdv.is_finite() {
             p_buf[m] = pv;
             t_buf[m] = tv;
@@ -558,11 +545,21 @@ pub fn cape_profile(
     if nlev <= STACK_LEVELS {
         let mut bufs = StackCapeBuffers::new();
         let mut ws = bufs.as_workspace(nlev);
-        Ok(cape_profile_ws(pressure_hpa, temperature_c, dewpoint_c, &mut ws))
+        Ok(cape_profile_ws(
+            pressure_hpa,
+            temperature_c,
+            dewpoint_c,
+            &mut ws,
+        ))
     } else {
         let mut bufs = HeapCapeBuffers::new(nlev);
         let mut ws = bufs.as_workspace();
-        Ok(cape_profile_ws(pressure_hpa, temperature_c, dewpoint_c, &mut ws))
+        Ok(cape_profile_ws(
+            pressure_hpa,
+            temperature_c,
+            dewpoint_c,
+            &mut ws,
+        ))
     }
 }
 

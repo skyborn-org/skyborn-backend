@@ -1,0 +1,176 @@
+"""Offline unit tests for tools/check_ci_guardrails.py and tools/fast_verify.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import pathlib
+import sys
+
+import pytest
+
+sys.dont_write_bytecode = True
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _load_tool(name: str, rel_path: str):
+    path = REPO_ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+guardrails = _load_tool("check_ci_guardrails", "tools/check_ci_guardrails.py")
+fast_verify = _load_tool("fast_verify", "tools/fast_verify.py")
+
+
+def test_lazy_imports_guard_enforces_optional_and_numpy_boundaries() -> None:
+    assert guardrails.check_lazy_imports_source(
+        "import numpy as np\n",
+        "src/skybornbackend/__init__.py",
+    )
+    assert not guardrails.check_lazy_imports_source(
+        "import numpy as np\n",
+        "src/skybornbackend/interp/regrid.py",
+    )
+    assert guardrails.check_lazy_imports_source(
+        "import xarray as xr\n",
+        "src/skybornbackend/interp/regrid.py",
+    )
+    assert not guardrails.check_lazy_imports_source(
+        "def f():\n    import xarray as xr\n    return xr\n",
+        "src/skybornbackend/interp/regrid.py",
+    )
+
+
+def test_privacy_scan_and_ramdisk_exemption(tmp_path: pathlib.Path) -> None:
+    (tmp_path / "src" / "skybornbackend").mkdir(parents=True)
+    (tmp_path / "tools").mkdir(parents=True)
+
+    leaked = "/" + "Users/alice/work"
+    (tmp_path / "src" / "skybornbackend" / "leak.py").write_text(
+        f'PATH = "{leaked}"\n', encoding="utf-8"
+    )
+    (tmp_path / "tools" / "with_ramdisk.sh").write_text(
+        'VOLUME_PATH="' + "/" + 'Volumes/CargoRAM"\n', encoding="utf-8"
+    )
+
+    errs = guardrails.scan_privacy_and_local_paths(tmp_path)
+    assert len(errs) == 1
+    assert "src/skybornbackend/leak.py" in errs[0]
+
+
+def test_filename_and_pr_diff_guards() -> None:
+    assert guardrails.check_test_filename_issue_suffix("test_gridfill_42.py") is not None
+    assert guardrails.check_test_filename_issue_suffix("test_ci_guardrails.py") is None
+
+    assert guardrails.check_roadmap_stage_filename("phase2_interp.py") is not None
+    assert guardrails.check_roadmap_stage_filename("ci_guardrails.py") is None
+
+    assert guardrails.check_diff_added_line(
+        "rust/skyborn-core/src/lib.rs", "10", "#[allow(dead_code)]"
+    )
+    assert guardrails.check_diff_added_line(
+        "rust/skyborn-core/src/lib.rs", "10", "#[allow(clippy::unwrap_used)]"
+    )
+    assert (
+        guardrails.check_diff_added_line(
+            "rust/skyborn-core/src/lib.rs",
+            "10",
+            '#[expect(clippy::arithmetic_side_effects, reason = "bounded")]',
+        )
+        is None
+    )
+    assert guardrails.check_diff_added_line(
+        "rust/skybornbackend-py/src/gridfill.rs", "20", "py.detach(|| work())"
+    )
+    assert (
+        guardrails.check_diff_added_line(
+            "rust/skybornbackend-py/src/lib.rs", "20", "py.detach(|| work())"
+        )
+        is None
+    )
+
+
+def test_fast_verify_docs_and_python_plans() -> None:
+    docs_plan = fast_verify.build_verification_plan(
+        ["README.md", "assets/arch.svg", "legacy/README.md", "LICENSE"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert docs_plan.tier == "docs"
+    assert not docs_plan.rust_quality
+    assert not docs_plan.rust_test
+    assert not docs_plan.type_check
+    assert not docs_plan.python_test
+
+    py_plan = fast_verify.build_verification_plan(
+        ["src/skybornbackend/__init__.py", "tests/test_ci_guardrails.py"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert py_plan.tier == "L1"
+    assert not py_plan.rust_quality
+    assert not py_plan.rust_test
+    assert py_plan.type_check
+    assert py_plan.python_test
+    assert py_plan.rust_os_matrix == fast_verify.FAST_RUST_OS_MATRIX
+    assert py_plan.python_matrix == fast_verify.FAST_PYTHON_MATRIX
+
+
+def test_fast_verify_crate_dag_and_github_output(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core_plan = fast_verify.build_verification_plan(
+        ["rust/skyborn-core/src/lib.rs"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    assert core_plan.tier == "L2"
+    assert core_plan.rust_crates == fast_verify.PURE_RUST_CRATES
+    assert core_plan.rust_test_args == "--workspace --exclude skybornbackend-py"
+
+    interp_plan = fast_verify.build_verification_plan(
+        ["rust/skyborn-interp/src/lib.rs"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    assert interp_plan.rust_crates == ("skyborn-interp",)
+    assert interp_plan.rust_test_args == "-p skyborn-interp"
+
+    py_ext_plan = fast_verify.build_verification_plan(
+        ["rust/skybornbackend-py/src/lib.rs"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    assert not py_ext_plan.rust_test
+    assert py_ext_plan.rust_crates == ()
+    assert py_ext_plan.clippy_targets == ("skybornbackend-py",)
+    assert py_ext_plan.type_check
+    assert py_ext_plan.python_test
+
+    out_file = tmp_path / "github_output.txt"
+    monkeypatch.setenv("EVENT_NAME", "pull_request")
+    monkeypatch.setenv("REPO_PRIVATE", "false")
+    monkeypatch.setenv("INPUT_FULL_MATRIX", "false")
+    monkeypatch.setenv("PR_HAS_FULL_CI_LABEL", "false")
+    rc = fast_verify.main(
+        ["--ci-plan", "--github-output", str(out_file), "--files", "src/skybornbackend/__init__.py"]
+    )
+    assert rc == 0
+    raw = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines())
+    assert raw["rust_quality"] == "false"
+    assert raw["python_test"] == "true"
+    assert json.loads(raw["rust_os_matrix"]) == ["ubuntu-24.04"]

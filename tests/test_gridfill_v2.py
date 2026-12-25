@@ -2,36 +2,11 @@
 
 from __future__ import annotations
 
-import importlib.util
-from pathlib import Path
-
 import numpy as np
 import pytest
+from _oracle_helpers import load_oracle as _load_oracle
 
 from skybornbackend.gridfill import _gridfill as gf
-
-
-def _find_legacy_so(rel_glob: str) -> Path | None:
-    """Locate pre-migration v0.1.0 extension in installed site-packages, if present."""
-    for base in [
-        Path("/Users/suqianye/Python/envs/skyborn/lib"),
-    ]:
-        matches = sorted(base.glob(f"python*/site-packages/skybornbackend/{rel_glob}"))
-        if matches:
-            return matches[0]
-    return None
-
-
-def _load_oracle(rel_glob: str):
-    so_path = _find_legacy_so(rel_glob)
-    if so_path is None:
-        pytest.skip(f"Legacy oracle '{rel_glob}' not installed locally (CI environment)")
-    init_name = so_path.name.split(".", 1)[0]
-    spec = importlib.util.spec_from_file_location(init_name, str(so_path))
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def _make_mask_2d(
@@ -94,7 +69,6 @@ def _reduced_coords(pl: np.ndarray):
 
 def _lap_fd_sphere(field: np.ndarray, colat_rad: np.ndarray) -> np.ndarray:
     """Discrete spherical Laplacian proxy for checking boundary ringing."""
-    dtheta = np.gradient(colat_rad)
     dlon = 2.0 * np.pi / field.shape[-1]
     sin_t = np.maximum(np.sin(colat_rad), 1e-6)[:, None]
     d_lon2 = (np.roll(field, -1, axis=-1) - 2.0 * field + np.roll(field, 1, axis=-1)) / (

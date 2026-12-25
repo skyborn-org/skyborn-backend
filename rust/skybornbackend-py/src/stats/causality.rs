@@ -2,9 +2,7 @@
 
 use std::mem::MaybeUninit;
 
-use numpy::{
-    PyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
-};
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use skyborn_stats::causality::{
@@ -14,15 +12,15 @@ use skyborn_stats::causality::{
 
 use crate::maybe_detach;
 
+/// # Safety
+/// `ptr` must point to a uniquely owned uninitialized buffer of at least `len` elements.
 #[inline]
-unsafe fn raw_uninit_mut<'a, T: numpy::Element, D: numpy::ndarray::Dimension>(
-    arr: &'a Bound<'_, PyArray<T, D>>,
-    len: usize,
-) -> &'a mut [MaybeUninit<T>] {
+unsafe fn ptr_uninit_mut<'a, T>(ptr: *mut T, len: usize) -> &'a mut [MaybeUninit<T>] {
     if len == 0 {
         &mut []
     } else {
-        std::slice::from_raw_parts_mut(arr.data() as *mut MaybeUninit<T>, len)
+        // SAFETY: Caller guarantees `ptr` points to a uniquely owned buffer of `len` elements.
+        unsafe { std::slice::from_raw_parts_mut(ptr as *mut MaybeUninit<T>, len) }
     }
 }
 
@@ -87,13 +85,15 @@ fn pack_f_cols_2d(arr: &numpy::ndarray::ArrayView2<'_, f64>) -> Vec<f64> {
     out
 }
 
+type PyF64Pair = (Py<PyArray1<f64>>, Py<PyArray1<f64>>);
+
 #[pyfunction]
 fn liang_batch<'py>(
     py: Python<'py>,
     y1: PyReadonlyArray2<'py, f64>,
     y2: PyReadonlyArray2<'py, f64>,
     npt: i32,
-) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
+) -> PyResult<PyF64Pair> {
     let v1 = y1.as_array();
     let v2 = y2.as_array();
     if v1.shape() != v2.shape() {
@@ -109,10 +109,15 @@ fn liang_batch<'py>(
     }
     let (nm, nsim) = (v1.shape()[0], v1.shape()[1]);
     let npt_u = npt as usize;
-    let py_t21 = unsafe { PyArray1::<f64>::new(py, [nsim], false) };
-    let py_tau21 = unsafe { PyArray1::<f64>::new(py, [nsim], false) };
-    let t21_uninit = unsafe { raw_uninit_mut(&py_t21, nsim) };
-    let tau21_uninit = unsafe { raw_uninit_mut(&py_tau21, nsim) };
+    // SAFETY: `py_t21` and `py_tau21` are freshly allocated arrays of length `nsim`,
+    // initialized by `liang_batch_*_uninit` below before returning.
+    let (py_t21, py_tau21, t21_uninit, tau21_uninit) = unsafe {
+        let t21 = PyArray1::<f64>::new(py, [nsim], false);
+        let tau21 = PyArray1::<f64>::new(py, [nsim], false);
+        let t21_u = ptr_uninit_mut(t21.data(), nsim);
+        let tau21_u = ptr_uninit_mut(tau21.data(), nsim);
+        (t21, tau21, t21_u, tau21_u)
+    };
 
     let res = match (v1.as_slice(), v2.as_slice()) {
         (Some(s1), Some(s2)) => maybe_detach(py, nm * nsim, || {
@@ -178,8 +183,13 @@ fn ar1_filter_batch<'py>(
     }
     let nout_u = nout as usize;
     let total_out = nout_u * nsim;
-    let py_out = unsafe { PyArray2::<f64>::new(py, [nout_u, nsim], true) };
-    let out_uninit = unsafe { raw_uninit_mut(&py_out, total_out) };
+    // SAFETY: `py_out` is a freshly allocated F-order array of `total_out` elements,
+    // initialized by `ar1_filter_batch_*_uninit` below before returning.
+    let (py_out, out_uninit) = unsafe {
+        let out = PyArray2::<f64>::new(py, [nout_u, nsim], true);
+        let out_u = ptr_uninit_mut(out.data(), total_out);
+        (out, out_u)
+    };
 
     let res = if let Some(f_sl) = v.t().as_slice() {
         maybe_detach(py, nnoise * nsim, || {

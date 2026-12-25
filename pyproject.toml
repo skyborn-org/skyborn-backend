@@ -53,6 +53,7 @@ dev = [
 module-name = "skybornbackend._backend_rs"
 manifest-path = "rust/skybornbackend-py/Cargo.toml"
 python-source = "src"
+strip = true
 exclude = [
     "assets/**",
     "legacy/**",
@@ -76,3 +77,35 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "UP", "TID251"]
+ignore = ["E501"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"numpy".msg = "Keep numpy out of skybornbackend.__init__ (startup hygiene)."
+"xarray".msg = "Keep optional heavy dependencies out of skybornbackend."
+"dask".msg = "Keep optional heavy dependencies out of skybornbackend."
+"pandas".msg = "Keep optional heavy dependencies out of skybornbackend."
+"scipy".msg = "Keep optional heavy dependencies out of skybornbackend."
+
+[tool.ruff.lint.per-file-ignores]
+"src/skybornbackend/_backend_rs.pyi" = ["TID251"]
+"tests/**" = ["TID251"]
+"tools/**" = ["TID251"]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["src/skybornbackend", "tools"]
+warn_unused_ignores = true
+warn_redundant_casts = true
+show_error_codes = true
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = ["skybornbackend._backend_rs.*"]
+ignore_missing_imports = true

@@ -381,7 +381,11 @@ fn cape_shared_scalar_col(
 
     let mut k = 0usize;
     while k < m && p_sub[k] >= plcl_actual {
-        ws.t_par_k[k] = if k == 0 { t0_k } else { theta_scale * pk_sub[k] };
+        ws.t_par_k[k] = if k == 0 {
+            t0_k
+        } else {
+            theta_scale * pk_sub[k]
+        };
         k += 1;
     }
     if k < m {
@@ -440,10 +444,13 @@ unsafe fn write_cape_at(
     lfc_ptr: SyncPtr,
     el_ptr: SyncPtr,
 ) {
-    cape_ptr.write_at(idx, res.cape);
-    cin_ptr.write_at(idx, res.cin);
-    lfc_ptr.write_at(idx, res.lfc_p);
-    el_ptr.write_at(idx, res.el_p);
+    // SAFETY: Caller guarantees `idx` is in bounds and disjoint across concurrent writes.
+    unsafe {
+        cape_ptr.write_at(idx, res.cape);
+        cin_ptr.write_at(idx, res.cin);
+        lfc_ptr.write_at(idx, res.lfc_p);
+        el_ptr.write_at(idx, res.el_p);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -542,6 +549,7 @@ fn run_cape_shared_range(
                 } else {
                     grid_col_indices(c, nlat, nlon)
                 };
+                // SAFETY: `out_idx` is unique to column `c` and `< ncols`.
                 unsafe {
                     write_cape_at(out_idx, *res, cape_ptr, cin_ptr, lfc_ptr, el_ptr);
                 }
@@ -553,7 +561,14 @@ fn run_cape_shared_range(
                     let cf = c_to_f_col(c, nlat, nlon);
                     (cf, if same_order { c } else { cf })
                 } else {
-                    (c, if same_order { c } else { grid_col_indices(c, nlat, nlon) })
+                    (
+                        c,
+                        if same_order {
+                            c
+                        } else {
+                            grid_col_indices(c, nlat, nlon)
+                        },
+                    )
                 };
                 let m = clean_and_sort_grid_col_g(
                     nlev, nlat, nlon, col_f, p, t_g, td_g, ws.p, ws.t, ws.td,
@@ -573,6 +588,7 @@ fn run_cape_shared_range(
                         ws.y_ext,
                     )
                 };
+                // SAFETY: `out_idx` is unique to column `c` and `< ncols`.
                 unsafe {
                     write_cape_at(out_idx, res, cape_ptr, cin_ptr, lfc_ptr, el_ptr);
                 }
@@ -607,9 +623,8 @@ fn run_cape_shared_range(
             } else {
                 col
             };
-            let m = clean_and_sort_grid_col_g(
-                nlev, nlat, nlon, col_f, p, t_g, td_g, ws.p, ws.t, ws.td,
-            );
+            let m =
+                clean_and_sort_grid_col_g(nlev, nlat, nlon, col_f, p, t_g, td_g, ws.p, ws.t, ws.td);
             if m < 2 {
                 CapeResult::default()
             } else {
@@ -626,6 +641,7 @@ fn run_cape_shared_range(
                 )
             }
         };
+        // SAFETY: `out_idx` is unique to `col` and `< ncols`.
         unsafe {
             write_cape_at(out_idx, res, cape_ptr, cin_ptr, lfc_ptr, el_ptr);
         }
@@ -694,14 +710,42 @@ fn cape_grid_impl(
                     let start = chunk_idx * chunk_cols;
                     let end = (start + chunk_cols).min(ncols);
                     run_cape_shared_range(
-                        &plan, nlat, nlon, is_c_input, out_order, p, temperature, dewpoint, ts,
-                        tds, start, end, cape_ptr, cin_ptr, lfc_ptr, el_ptr,
+                        &plan,
+                        nlat,
+                        nlon,
+                        is_c_input,
+                        out_order,
+                        p,
+                        temperature,
+                        dewpoint,
+                        ts,
+                        tds,
+                        start,
+                        end,
+                        cape_ptr,
+                        cin_ptr,
+                        lfc_ptr,
+                        el_ptr,
                     );
                 });
             } else {
                 run_cape_shared_range(
-                    &plan, nlat, nlon, is_c_input, out_order, p, temperature, dewpoint, ts, tds,
-                    0, ncols, cape_ptr, cin_ptr, lfc_ptr, el_ptr,
+                    &plan,
+                    nlat,
+                    nlon,
+                    is_c_input,
+                    out_order,
+                    p,
+                    temperature,
+                    dewpoint,
+                    ts,
+                    tds,
+                    0,
+                    ncols,
+                    cape_ptr,
+                    cin_ptr,
+                    lfc_ptr,
+                    el_ptr,
                 );
             }
             return Ok(());
@@ -744,6 +788,7 @@ fn cape_grid_impl(
         } else {
             grid_col_indices(col_f, nlat, nlon)
         };
+        // SAFETY: `idx` is unique to `col_f` and `< ncols`.
         unsafe {
             write_cape_at(idx, res, cape_ptr, cin_ptr, lfc_ptr, el_ptr);
         }
@@ -980,16 +1025,19 @@ fn parcel_profile_grid_impl(
 
     let out_ptr = SyncPtr(out.as_mut_ptr() as *mut f64);
 
-    let write_col_out = |col_f: usize, col_buf: &[MaybeUninit<f64>]| unsafe {
-        if out_order == OutputOrder::Fortran {
-            let base = col_f * nlev;
-            for (k, v) in col_buf.iter().enumerate() {
-                out_ptr.write_at(base + k, v.assume_init());
-            }
-        } else {
-            let col_c = grid_col_indices(col_f, nlat, nlon);
-            for (k, v) in col_buf.iter().enumerate() {
-                out_ptr.write_at(k * ncols + col_c, v.assume_init());
+    let write_col_out = |col_f: usize, col_buf: &[MaybeUninit<f64>]| {
+        // SAFETY: Each `col_f` writes to disjoint column slots within `out_ptr`.
+        unsafe {
+            if out_order == OutputOrder::Fortran {
+                let base = col_f * nlev;
+                for (k, v) in col_buf.iter().enumerate() {
+                    out_ptr.write_at(base + k, v.assume_init());
+                }
+            } else {
+                let col_c = grid_col_indices(col_f, nlat, nlon);
+                for (k, v) in col_buf.iter().enumerate() {
+                    out_ptr.write_at(k * ncols + col_c, v.assume_init());
+                }
             }
         }
     };
@@ -1225,6 +1273,7 @@ fn most_unstable_parcel_grid_impl(
         } else {
             None
         };
+        // SAFETY: Each `col_f` writes to disjoint output slots `< total`.
         unsafe {
             if out_order == OutputOrder::Fortran {
                 let base = col_f * nlev;
@@ -1271,7 +1320,12 @@ fn most_unstable_parcel_grid_impl(
                 let start = chunk_idx * chunk_cols;
                 let end = (start + chunk_cols).min(ncols);
                 for col_f in start..end {
-                    write_col(col_f, &mut p_buf[..nlev], &mut t_buf[..nlev], &mut td_buf[..nlev]);
+                    write_col(
+                        col_f,
+                        &mut p_buf[..nlev],
+                        &mut t_buf[..nlev],
+                        &mut td_buf[..nlev],
+                    );
                 }
             });
         } else {
@@ -1291,7 +1345,12 @@ fn most_unstable_parcel_grid_impl(
         let mut t_buf = [0.0; STACK_LEVELS];
         let mut td_buf = [0.0; STACK_LEVELS];
         for col_f in 0..ncols {
-            write_col(col_f, &mut p_buf[..nlev], &mut t_buf[..nlev], &mut td_buf[..nlev]);
+            write_col(
+                col_f,
+                &mut p_buf[..nlev],
+                &mut t_buf[..nlev],
+                &mut td_buf[..nlev],
+            );
         }
     } else {
         let mut p_buf = vec![0.0; nlev];
@@ -1488,6 +1547,7 @@ fn run_mucape_shared_range(
                 } else {
                     grid_col_indices(col, nlat, nlon)
                 };
+                // SAFETY: `out_idx` is unique to `col` and `< ncols`.
                 unsafe {
                     write_cape_at(
                         out_idx,
@@ -1513,12 +1573,13 @@ fn run_mucape_shared_range(
                     },
                 )
             };
-            let m = clean_and_sort_grid_col_g(
-                nlev, nlat, nlon, col_f, p, t_g, td_g, ws.p, ws.t, ws.td,
-            );
+            let m =
+                clean_and_sort_grid_col_g(nlev, nlat, nlon, col_f, p, t_g, td_g, ws.p, ws.t, ws.td);
             let res = if m < 2 {
                 CapeResult::default()
-            } else if let Some(k0) = most_unstable_search(&ws.p[..m], &ws.t[..m], &ws.td[..m], depth_hpa) {
+            } else if let Some(k0) =
+                most_unstable_search(&ws.p[..m], &ws.t[..m], &ws.td[..m], depth_hpa)
+            {
                 if m - k0 < 2 {
                     CapeResult::default()
                 } else {
@@ -1542,6 +1603,7 @@ fn run_mucape_shared_range(
             } else {
                 CapeResult::default()
             };
+            // SAFETY: `out_idx` is unique to `col` and `< ncols`.
             unsafe {
                 write_cape_at(out_idx, res, cape_ptr, cin_ptr, lfc_ptr, el_ptr);
             }
@@ -1597,6 +1659,7 @@ fn run_mucape_shared_range(
                     } else {
                         grid_col_indices(c, nlat, nlon)
                     };
+                    // SAFETY: `out_idx` is unique to `c` and `< ncols`.
                     unsafe {
                         write_cape_at(out_idx, res8[l], cape_ptr, cin_ptr, lfc_ptr, el_ptr);
                     }
@@ -1624,6 +1687,7 @@ fn run_mucape_shared_range(
             } else {
                 grid_col_indices(c, nlat, nlon)
             };
+            // SAFETY: `out_idx` is unique to `c` and `< ncols`.
             unsafe {
                 write_cape_at(out_idx, res, cape_ptr, cin_ptr, lfc_ptr, el_ptr);
             }
@@ -1693,8 +1757,23 @@ fn mucape_grid_impl(
                     let start = chunk_idx * chunk_cols;
                     let end = (start + chunk_cols).min(ncols);
                     run_mucape_shared_range(
-                        &plan, nlat, nlon, is_c_input, out_order, p, temperature, dewpoint, ts,
-                        tds, depth_hpa, start, end, cape_ptr, cin_ptr, lfc_ptr, el_ptr,
+                        &plan,
+                        nlat,
+                        nlon,
+                        is_c_input,
+                        out_order,
+                        p,
+                        temperature,
+                        dewpoint,
+                        ts,
+                        tds,
+                        depth_hpa,
+                        start,
+                        end,
+                        cape_ptr,
+                        cin_ptr,
+                        lfc_ptr,
+                        el_ptr,
                     );
                 });
             } else {
@@ -1771,6 +1850,7 @@ fn mucape_grid_impl(
         } else {
             grid_col_indices(col_f, nlat, nlon)
         };
+        // SAFETY: `idx` is unique to `col_f` and `< ncols`.
         unsafe {
             write_cape_at(idx, res, cape_ptr, cin_ptr, lfc_ptr, el_ptr);
         }

@@ -116,8 +116,7 @@ fn grid2triple_into_impl<S: F64OutSlot>(
 
     // Fast path when no entries equal `zmsg`: 100% dense contiguous row copies + direct `z_f` copy.
     let has_missing = if ldmax >= GRID2TRIPLE_PAR_THRESHOLD {
-        z_f.par_chunks(4096)
-            .any(|chunk| chunk.contains(&zmsg))
+        z_f.par_chunks(4096).any(|chunk| chunk.contains(&zmsg))
     } else {
         z_f.contains(&zmsg)
     };
@@ -255,7 +254,12 @@ fn grid2triple_into_impl<S: F64OutSlot>(
 /// Returns `(d, ld)` where `d` has length `3 * mx * ny` in column-major order
 /// (`d[0..ldmax]` = `x`, `d[ldmax..2*ldmax]` = `y`, `d[2*ldmax..3*ldmax]` = `z`)
 /// and `ld` is the number of valid triples written.
-pub fn grid2triple(x: &[f64], y: &[f64], z_f: &[f64], zmsg: f64) -> Result<(Vec<f64>, usize), String> {
+pub fn grid2triple(
+    x: &[f64],
+    y: &[f64],
+    z_f: &[f64],
+    zmsg: f64,
+) -> Result<(Vec<f64>, usize), String> {
     let ldmax = x
         .len()
         .checked_mul(y.len())
@@ -662,10 +666,12 @@ fn trip2grd2_core_into<S: F64OutSlot>(
                 }
             });
         // SAFETY: Every element `0..kpts` was initialized above.
-        let cells_init =
-            unsafe { std::slice::from_raw_parts(cand_cells.as_ptr() as *const usize, kpts) };
-        let dists_init =
-            unsafe { std::slice::from_raw_parts(cand_dists.as_ptr() as *const f64, kpts) };
+        let (cells_init, dists_init) = unsafe {
+            (
+                std::slice::from_raw_parts(cand_cells.as_ptr() as *const usize, kpts),
+                std::slice::from_raw_parts(cand_dists.as_ptr() as *const f64, kpts),
+            )
+        };
         for ((&cell, &dd), &zk) in cells_init.iter().zip(dists_init.iter()).zip(z.iter()) {
             if cell != usize::MAX && dd < dout[cell] && dd < ddcrit {
                 gout[cell].put(zk);
@@ -808,11 +814,7 @@ fn trip2grd3_core_into<S: F64OutSlot>(
             .enumerate()
             .for_each(solve_row);
     } else {
-        for pair in gvals
-            .chunks_mut(mx)
-            .zip(dout.chunks_mut(mx))
-            .enumerate()
-        {
+        for pair in gvals.chunks_mut(mx).zip(dout.chunks_mut(mx)).enumerate() {
             solve_row(pair);
         }
     }
@@ -976,7 +978,10 @@ fn triple2grid1_into_impl<S: F64OutSlot>(
     for n in 0..ny {
         let src_off = (n + 1) * mx2 + 1;
         let dst_off = n * mx;
-        write_slice_copy(&mut out_grid[dst_off..dst_off + mx], &gbigxy[src_off..src_off + mx]);
+        write_slice_copy(
+            &mut out_grid[dst_off..dst_off + mx],
+            &gbigxy[src_off..src_off + mx],
+        );
     }
     Ok(ier)
 }
@@ -1040,6 +1045,7 @@ struct TripleGridPlan {
 }
 
 impl TripleGridPlan {
+    #[allow(clippy::too_many_arguments)]
     fn build(
         xi: &[f64],
         yi: &[f64],
@@ -1330,9 +1336,7 @@ pub fn triple2grid1_batch_into_uninit(
         return Ok(());
     }
     if mx < 2 || ny < 2 {
-        let any_valid = zi_batch
-            .iter()
-            .any(|&v| !is_zmsg(v, zmsg, zmsg_is_nan));
+        let any_valid = zi_batch.iter().any(|&v| !is_zmsg(v, zmsg, zmsg_is_nan));
         if any_valid {
             return Err("gx and gy must have at least 2 elements".to_string());
         }
@@ -1423,17 +1427,17 @@ pub fn triple2grid1_batch_into_uninit(
                          (dout, gbigxy): &mut (Vec<f64>, Vec<f64>)| {
             let zi_b = &zi_batch[b * kz..(b + 1) * kz];
             if slice_has_out[b] {
-                let p = plan_out.as_ref().expect("plan_out built");
-                p.apply_slice(zi_b, zmsg, zmsg_is_nan, ddcrit, dout, gbigxy);
-                let mx2 = p.mx;
-                for m in 0..mx {
-                    let dst_off = m * ny;
-                    for n in 0..ny {
-                        out_b[dst_off + n].put(gbigxy[(n + 1) * mx2 + (m + 1)]);
+                if let Some(p) = plan_out.as_ref() {
+                    p.apply_slice(zi_b, zmsg, zmsg_is_nan, ddcrit, dout, gbigxy);
+                    let mx2 = p.mx;
+                    for m in 0..mx {
+                        let dst_off = m * ny;
+                        for n in 0..ny {
+                            out_b[dst_off + n].put(gbigxy[(n + 1) * mx2 + (m + 1)]);
+                        }
                     }
                 }
-            } else {
-                let p = plan_in.as_ref().expect("plan_in built");
+            } else if let Some(p) = plan_in.as_ref() {
                 p.apply_slice(zi_b, zmsg, zmsg_is_nan, ddcrit, dout, out_b);
             }
         };
@@ -1443,13 +1447,10 @@ pub fn triple2grid1_batch_into_uninit(
                 || nbatch * plane >= PAR_WORK_THRESHOLD
                 || (method != 0 && nbatch * kz >= TRIPLE_TRIG_PAR_THRESHOLD));
         if use_par {
-            out_grids
-                .par_chunks_mut(plane)
-                .enumerate()
-                .for_each_init(
-                    || (vec![0.0_f64; scratch_len], vec![zmsg; scratch_len]),
-                    |st, pair| run_slice(pair, st),
-                );
+            out_grids.par_chunks_mut(plane).enumerate().for_each_init(
+                || (vec![0.0_f64; scratch_len], vec![zmsg; scratch_len]),
+                |st, pair| run_slice(pair, st),
+            );
         } else {
             let mut st = (vec![0.0_f64; scratch_len], vec![zmsg; scratch_len]);
             for pair in out_grids.chunks_mut(plane).enumerate() {
@@ -1483,22 +1484,16 @@ pub fn triple2grid1_batch_into_uninit(
         };
         let zmsg_call = if zmsg_is_nan { -99.0 } else { zmsg };
         triple2grid1_into_impl(
-            xs,
-            ys,
-            zs,
-            zmsg_call,
-            gx,
-            gy,
-            domain,
-            loop_mode,
-            method,
-            distmx,
-            &mut f_buf,
+            xs, ys, zs, zmsg_call, gx, gy, domain, loop_mode, method, distmx, &mut f_buf,
         )?;
         for m in 0..mx {
             for n in 0..ny {
                 let v = f_buf[n * mx + m];
-                out_b[m * ny + n].put(if zmsg_is_nan && v == zmsg_call { f64::NAN } else { v });
+                out_b[m * ny + n].put(if zmsg_is_nan && v == zmsg_call {
+                    f64::NAN
+                } else {
+                    v
+                });
             }
         }
     }
@@ -1594,8 +1589,19 @@ mod tests {
         // Exact match at (m=1, n=1) -> 1 + 1*4 = 5
         assert!((grid[5] - 42.0).abs() < 1e-14);
         // All-missing case
-        let (grid_empty, ier_empty) =
-            triple2grid1(&[1.0], &[11.0], &[-99.0], -99.0, &gx, &gy, 1.0, 0, 1, 1.0e20).unwrap();
+        let (grid_empty, ier_empty) = triple2grid1(
+            &[1.0],
+            &[11.0],
+            &[-99.0],
+            -99.0,
+            &gx,
+            &gy,
+            1.0,
+            0,
+            1,
+            1.0e20,
+        )
+        .unwrap();
         assert_eq!(ier_empty, 0);
         assert!(grid_empty.iter().all(|&v| v == -99.0));
         // All-exact-match returns ier == -1
@@ -1621,8 +1627,8 @@ mod tests {
             }
             for has_hole in [false, true] {
                 if has_hole {
-                    z_c[1 * ny + 1] = zmsg;
-                    z_f[1 * mx + 1] = zmsg;
+                    z_c[ny + 1] = zmsg;
+                    z_f[mx + 1] = zmsg;
                 }
                 let mut out_f = vec![MaybeUninit::new(281.0_f64); 3 * mx * ny];
                 let mut out_c = vec![MaybeUninit::new(281.0_f64); 3 * mx * ny];
@@ -1632,15 +1638,20 @@ mod tests {
                 let ldmax = mx * ny;
                 for col in 0..3 {
                     for row in ld_f..ldmax {
-                        let vf = unsafe { out_f[col * ldmax + row].assume_init() };
-                        let vc = unsafe { out_c[col * ldmax + row].assume_init() };
+                        // SAFETY: `grid2triple*_into_uninit` initializes all `3 * ldmax` slots.
+                        let (vf, vc) = unsafe {
+                            (
+                                out_f[col * ldmax + row].assume_init(),
+                                out_c[col * ldmax + row].assume_init(),
+                            )
+                        };
                         assert_eq!(vf, 0.0, "non-zero tail f at ({row},{col})");
                         assert_eq!(vc, 0.0, "non-zero tail c at ({row},{col})");
                     }
                 }
                 for i in 0..3 * mx * ny {
-                    let vf = unsafe { out_f[i].assume_init() };
-                    let vc = unsafe { out_c[i].assume_init() };
+                    // SAFETY: `grid2triple*_into_uninit` initializes all `3 * mx * ny` slots.
+                    let (vf, vc) = unsafe { (out_f[i].assume_init(), out_c[i].assume_init()) };
                     assert_eq!(vf, vc, "mismatch at {i} for {mx}x{ny} hole={has_hole}");
                 }
             }
@@ -1679,6 +1690,7 @@ mod tests {
                     triple2grid1(&xi, &yi, s, zmsg, &gx, &gy, 1.0, 0, method, 1.0e20).unwrap();
                 for m in 0..mx {
                     for n in 0..ny {
+                        // SAFETY: `triple2grid1_batch_into_uninit` initializes all `nbatch * mx * ny` slots.
                         let got = unsafe { out[b * mx * ny + m * ny + n].assume_init() };
                         let want = ref_f[n * mx + m];
                         assert_eq!(got, want, "method={method} b={b} m={m} n={n}");

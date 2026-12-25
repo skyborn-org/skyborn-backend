@@ -380,8 +380,7 @@ pub fn dbarot_growth_rate_1d(lat: &[f64], u: &[f64]) -> Result<(f64, i32), Strin
     let mut b_lower_coeff = vec![0.0_f64; nlat - 1];
     let mut b_upper_coeff = vec![0.0_f64; nlat - 1];
 
-    a_diag_linear[0] = beta_arr[0]
-        + u[0] / y1 * (-1.0 / y1 - 1.0 / dy[0])
+    a_diag_linear[0] = beta_arr[0] + u[0] / y1 * (-1.0 / y1 - 1.0 / dy[0])
         - (1.0 / y1) * (((-u[0]) / y1) - ((u[0] - u[1]) / dy[0]));
     b_diag_base[0] = (1.0 / y1) * (-1.0 / y1 - 1.0 / dy[0]);
     a_upper_coeff[0] = u[0] / (y1 * dy[0]);
@@ -390,10 +389,8 @@ pub fn dbarot_growth_rate_1d(lat: &[f64], u: &[f64]) -> Result<(f64, i32), Strin
     for n in 1..nlat - 1 {
         a_lower_coeff[n - 1] = u[n] / (dy2[n - 1] * dy[n - 1]);
         a_upper_coeff[n] = u[n] / (dy2[n - 1] * dy[n]);
-        a_diag_linear[n] = beta_arr[n]
-            + u[n] / dy2[n - 1] * (-1.0 / dy[n - 1] - 1.0 / dy[n])
-            - (1.0 / dy2[n - 1])
-                * (((u[n - 1] - u[n]) / dy[n - 1]) - ((u[n] - u[n + 1]) / dy[n]));
+        a_diag_linear[n] = beta_arr[n] + u[n] / dy2[n - 1] * (-1.0 / dy[n - 1] - 1.0 / dy[n])
+            - (1.0 / dy2[n - 1]) * (((u[n - 1] - u[n]) / dy[n - 1]) - ((u[n] - u[n + 1]) / dy[n]));
         b_lower_coeff[n - 1] = 1.0 / (dy2[n - 1] * dy[n - 1]);
         b_upper_coeff[n] = 1.0 / (dy2[n - 1] * dy[n]);
         b_diag_base[n] = (1.0 / dy2[n - 1]) * (-1.0 / dy[n - 1] - 1.0 / dy[n]);
@@ -402,8 +399,7 @@ pub fn dbarot_growth_rate_1d(lat: &[f64], u: &[f64]) -> Result<(f64, i32), Strin
     let last = nlat - 1;
     a_lower_coeff[last - 1] = u[last] / (y2 * dy[last - 1]);
     b_lower_coeff[last - 1] = 1.0 / (y2 * dy[last - 1]);
-    a_diag_linear[last] = beta_arr[last]
-        + u[last] / y2 * (-1.0 / dy[last - 1] - 1.0 / y2)
+    a_diag_linear[last] = beta_arr[last] + u[last] / y2 * (-1.0 / dy[last - 1] - 1.0 / y2)
         - (1.0 / y2) * (((u[last - 1] - u[last]) / dy[last - 1]) - u[last] / y2);
     b_diag_base[last] = (1.0 / y2) * (-1.0 / dy[last - 1] - 1.0 / y2);
 

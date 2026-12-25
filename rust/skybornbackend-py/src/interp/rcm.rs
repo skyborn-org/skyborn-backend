@@ -18,7 +18,10 @@ use skyborn_interp::rcm::{
 
 use crate::maybe_detach;
 
-fn to_f64_dyn<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>) -> PyResult<PyReadonlyArrayDyn<'py, f64>> {
+fn to_f64_dyn<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+) -> PyResult<PyReadonlyArrayDyn<'py, f64>> {
     if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
         return Ok(arr);
     }
@@ -41,10 +44,9 @@ fn to_fortran_2d<'a>(arr: &'a PyReadonlyArrayDyn<'_, f64>) -> Cow<'a, [f64]> {
             return Cow::Borrowed(sl);
         }
     }
-    let v2 = arr
-        .as_array()
-        .into_dimensionality::<Ix2>()
-        .expect("caller verified ndim == 2");
+    let Ok(v2) = arr.as_array().into_dimensionality::<Ix2>() else {
+        return Cow::Owned(Vec::new());
+    };
     let (nx, ny) = (v2.shape()[0], v2.shape()[1]);
     if let Some(src) = v2.as_slice() {
         let total = nx * ny;
@@ -94,9 +96,9 @@ fn to_fortran_fi<'a>(
         return Ok(to_fortran_2d(arr));
     }
     if ndim == 3 {
-        let v3 = view
-            .into_dimensionality::<Ix3>()
-            .expect("verified ndim == 3");
+        let Ok(v3) = view.into_dimensionality::<Ix3>() else {
+            return Err(PyValueError::new_err("fi must be a 3D array"));
+        };
         let plane = nxi * nyi;
         let mut out = vec![0.0_f64; plane * ngrd];
         if let Some(src) = v3.as_slice() {
@@ -187,7 +189,7 @@ impl<'py> CContigF64<'py> {
 
     fn as_slice(&self) -> &[f64] {
         match self {
-            Self::Borrowed(a) => a.as_slice().expect("validated C-contiguous"),
+            Self::Borrowed(a) => a.as_slice().unwrap_or(&[]),
             Self::Owned(_, v) => v.as_slice(),
         }
     }
@@ -260,6 +262,7 @@ fn drcm2points_corder<'py>(
         .checked_mul(nxyo)
         .ok_or_else(|| PyValueError::new_err("output size overflow"))?;
 
+    // SAFETY: `out_arr` is uniquely owned with `total_out` elements initialized below when non-empty.
     let out_arr = unsafe { PyArrayDyn::<f64>::new(py, out_shape.as_slice(), false) };
     if total_out == 0 {
         return Ok(out_arr.unbind());
@@ -280,13 +283,13 @@ fn drcm2points_corder<'py>(
             .saturating_mul(nyi.max(1))
             .saturating_add(total_out)
     };
+    // SAFETY: `out_arr` has `total_out` elements and `rs_drcm2points_into_uninit` initializes all of them.
     let fo_slice = unsafe {
         std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, total_out)
     };
     let ier = maybe_detach(py, detach_work, || {
         rs_drcm2points_into_uninit(
-            ngrd, nyi, nxi, yi_sl, xi_sl, fi_sl, nxyo, yo_sl, xo_sl, xmsg_val, opt, 1, 1,
-            fo_slice,
+            ngrd, nyi, nxi, yi_sl, xi_sl, fi_sl, nxyo, yo_sl, xo_sl, xmsg_val, opt, 1, 1, fo_slice,
         )
     })
     .map_err(PyValueError::new_err)?;
@@ -372,6 +375,7 @@ fn drcm2rgrid_corder<'py>(
         .checked_mul(n_pts)
         .ok_or_else(|| PyValueError::new_err("output size overflow"))?;
 
+    // SAFETY: `out_arr` is uniquely owned with `total_out` elements initialized below when non-empty.
     let out_arr = unsafe { PyArrayDyn::<f64>::new(py, out_shape.as_slice(), false) };
     if total_out == 0 {
         return Ok(out_arr.unbind());
@@ -390,6 +394,7 @@ fn drcm2rgrid_corder<'py>(
     } else {
         total_out
     };
+    // SAFETY: `out_arr` has `total_out` elements and `rs_drcm2rgrid_into_uninit` initializes all of them.
     let fo_slice = unsafe {
         std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, total_out)
     };
@@ -477,6 +482,7 @@ fn drgrid2rcm_corder<'py>(
         .checked_mul(n_pts)
         .ok_or_else(|| PyValueError::new_err("output size overflow"))?;
 
+    // SAFETY: `out_arr` is uniquely owned with `total_out` elements initialized below when non-empty.
     let out_arr = unsafe { PyArrayDyn::<f64>::new(py, out_shape.as_slice(), false) };
     if total_out == 0 {
         return Ok(out_arr.unbind());
@@ -495,6 +501,7 @@ fn drgrid2rcm_corder<'py>(
     } else {
         total_out
     };
+    // SAFETY: `out_arr` has `total_out` elements and `rs_drgrid2rcm_into_uninit` initializes all of them.
     let fo_slice = unsafe {
         std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, total_out)
     };
@@ -576,9 +583,9 @@ fn drcm2points<'py>(
     let fi_f = to_fortran_fi(&fi_arr, nxi, nyi, ngrd)?;
     let yo = to_contiguous_1d(&lat1d_arr);
     let xo = to_contiguous_1d(&lon1d_arr);
-    let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl) =
-        (&*yi, &*xi, &*fi_f, &*yo, &*xo);
+    let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl) = (&*yi, &*xi, &*fi_f, &*yo, &*xo);
 
+    // SAFETY: `out_arr` is uniquely owned, F-contiguous with `nxyo * ngrd` elements.
     let out_arr = unsafe { PyArray2::<f64>::new(py, [nxyo, ngrd], true) };
     let detach_work = if nxyo >= RCM_PAR_POINTS_THRESHOLD {
         PAR_WORK_THRESHOLD
@@ -595,8 +602,7 @@ fn drcm2points<'py>(
         };
         maybe_detach(py, detach_work, || {
             rs_drcm2points_into_uninit(
-                ngrd, nyi, nxi, yi_sl, xi_sl, fi_sl, nxyo, yo_sl, xo_sl, xmsg, opt, 1, 1,
-                fo_slice,
+                ngrd, nyi, nxi, yi_sl, xi_sl, fi_sl, nxyo, yo_sl, xo_sl, xmsg, opt, 1, 1, fo_slice,
             )
         })
         .map_err(PyValueError::new_err)?
@@ -675,10 +681,10 @@ fn drcm2rgrid<'py>(
     let fi_f = to_fortran_fi(&fi_arr, nxi, nyi, ngrd)?;
     let yo = to_contiguous_1d(&lat1d_arr);
     let xo = to_contiguous_1d(&lon1d_arr);
-    let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl) =
-        (&*yi, &*xi, &*fi_f, &*yo, &*xo);
+    let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl) = (&*yi, &*xi, &*fi_f, &*yo, &*xo);
 
     let n_pts = nxo.saturating_mul(nyo);
+    // SAFETY: `out_arr` is uniquely owned, F-contiguous with `n_pts * ngrd` elements.
     let out_arr = unsafe { PyArray3::<f64>::new(py, [nxo, nyo, ngrd], true) };
     let detach_work = if n_pts >= RCM_PAR_POINTS_THRESHOLD {
         PAR_WORK_THRESHOLD
@@ -768,10 +774,10 @@ fn drgrid2rcm<'py>(
     let fi_f = to_fortran_fi(&fi_arr, nxi, nyi, ngrd)?;
     let yo = to_fortran_2d(&lat2d_arr);
     let xo = to_fortran_2d(&lon2d_arr);
-    let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl) =
-        (&*yi, &*xi, &*fi_f, &*yo, &*xo);
+    let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl) = (&*yi, &*xi, &*fi_f, &*yo, &*xo);
 
     let n_pts = nxo.saturating_mul(nyo);
+    // SAFETY: `out_arr` is uniquely owned, F-contiguous with `n_pts * ngrd` elements.
     let out_arr = unsafe { PyArray3::<f64>::new(py, [nxo, nyo, ngrd], true) };
     let detach_work = if n_pts >= RCM_PAR_POINTS_THRESHOLD {
         PAR_WORK_THRESHOLD

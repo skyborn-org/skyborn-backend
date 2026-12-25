@@ -5,16 +5,16 @@ use super::*;
 
 fn sample_profile() -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let p = vec![
-        1000.0, 950.0, 900.0, 850.0, 800.0, 750.0, 700.0, 650.0, 600.0, 550.0, 500.0, 450.0,
-        400.0, 350.0, 300.0, 250.0, 200.0, 150.0, 100.0,
+        1000.0, 950.0, 900.0, 850.0, 800.0, 750.0, 700.0, 650.0, 600.0, 550.0, 500.0, 450.0, 400.0,
+        350.0, 300.0, 250.0, 200.0, 150.0, 100.0,
     ];
     let t = vec![
         30.0, 29.0, 28.0, 27.0, 18.0, 15.0, 12.0, 9.0, 6.0, 3.0, 0.0, -4.0, -9.0, -15.0, -23.0,
         -33.0, -46.0, -64.0, -80.0,
     ];
     let td = vec![
-        24.0, 23.0, 22.0, 21.0, 14.0, 11.0, 8.0, 5.0, 2.0, -1.0, -4.0, -8.0, -13.0, -19.0,
-        -27.0, -37.0, -50.0, -68.0, -85.0,
+        24.0, 23.0, 22.0, 21.0, 14.0, 11.0, 8.0, 5.0, 2.0, -1.0, -4.0, -8.0, -13.0, -19.0, -27.0,
+        -37.0, -50.0, -68.0, -85.0,
     ];
     (p, t, td)
 }
@@ -27,8 +27,8 @@ fn metpy_sounding() -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     ];
     let t = vec![
         29.3, 28.1, 23.5, 20.9, 18.4, 15.9, 13.1, 10.1, 6.7, 3.1, -0.5, -4.5, -9.0, -14.8, -21.5,
-        -29.7, -40.0, -52.4, -59.2, -66.5, -74.1, -78.5, -76.0, -71.6, -66.7, -61.3, -56.3,
-        -51.7, -50.7, -47.5,
+        -29.7, -40.0, -52.4, -59.2, -66.5, -74.1, -78.5, -76.0, -71.6, -66.7, -61.3, -56.3, -51.7,
+        -50.7, -47.5,
     ];
     let rh = vec![
         0.85, 0.65, 0.36, 0.39, 0.82, 0.72, 0.75, 0.86, 0.65, 0.22, 0.52, 0.66, 0.64, 0.20, 0.05,
@@ -72,7 +72,11 @@ fn parcel_and_mu_consistency() {
     let nlev = p.len();
     let mut out = vec![MaybeUninit::<f64>::uninit(); nlev];
     parcel_profile_into_uninit(&p, &t, &td, &mut out).unwrap();
-    let prof: Vec<f64> = out.into_iter().map(|v| unsafe { v.assume_init() }).collect();
+    // SAFETY: `parcel_profile_into_uninit` initializes all `nlev` entries of `out`.
+    let prof: Vec<f64> = out
+        .into_iter()
+        .map(|v| unsafe { v.assume_init() })
+        .collect();
     assert!((prof[0] - t[0]).abs() < 1e-12);
     assert!(prof[nlev - 1].is_finite());
 
@@ -149,8 +153,8 @@ fn grid_fortran_corder_and_parallel_parity() {
     .unwrap();
 
     for idx in 0..ncols {
-        let cf = unsafe { cape_f[idx].assume_init() };
-        let cc = unsafe { cape_c[idx].assume_init() };
+        // SAFETY: `cape_grid_into_uninit` initialized all `ncols` elements of both buffers.
+        let (cf, cc) = unsafe { (cape_f[idx].assume_init(), cape_c[idx].assume_init()) };
         assert!((cf - prof.cape).abs() < 1e-12);
         assert!((cc - prof.cape).abs() < 1e-12);
     }
@@ -224,6 +228,7 @@ fn shared_pressure_fast_math_and_layout_parity() {
     let mut parcel_fast = vec![MaybeUninit::<f64>::uninit(); p.len()];
     parcel_profile_into_uninit(&p, &t, &td, &mut parcel_fast).unwrap();
     for (i, slot) in parcel_fast.iter().enumerate() {
+        // SAFETY: `parcel_profile_into_uninit` initialized all elements of `parcel_fast`.
         let got = unsafe { slot.assume_init() } + 273.15;
         assert!(
             (got - parcel_std[i]).abs() < 1e-12,
@@ -381,23 +386,56 @@ fn shared_pressure_fast_math_and_layout_parity() {
         for i in 0..nlon {
             let col_c = j * nlon + i;
             let col_f = i * nlat + j;
-            let cf = unsafe { cape_f[col_f].assume_init() };
-            let cc = unsafe { cape_c[col_c].assume_init() };
-            let mf = unsafe { mu_f[col_f].assume_init() };
-            let mc = unsafe { mu_c[col_c].assume_init() };
-            let df = unsafe { dc_f[col_f].assume_init() };
-            let dc = unsafe { dc_c[col_c].assume_init() };
-            assert!((cf - cc).abs() <= 1e-12 + 1e-12 * cf.abs(), "cf={cf}, cc={cc}, i={i}, j={j}");
-            assert!((mf - mc).abs() <= 1e-12 + 1e-12 * mf.abs(), "mf={mf}, mc={mc}, i={i}, j={j}");
-            assert!((df - dc).abs() <= 1e-12 + 1e-12 * df.abs(), "df={df}, dc={dc}, i={i}, j={j}");
+            // SAFETY: All grid output buffers above were fully initialized.
+            let (cf, cc, mf, mc, df, dc) = unsafe {
+                (
+                    cape_f[col_f].assume_init(),
+                    cape_c[col_c].assume_init(),
+                    mu_f[col_f].assume_init(),
+                    mu_c[col_c].assume_init(),
+                    dc_f[col_f].assume_init(),
+                    dc_c[col_c].assume_init(),
+                )
+            };
+            assert!(
+                (cf - cc).abs() <= 1e-12 + 1e-12 * cf.abs(),
+                "cf={cf}, cc={cc}, i={i}, j={j}"
+            );
+            assert!(
+                (mf - mc).abs() <= 1e-12 + 1e-12 * mf.abs(),
+                "mf={mf}, mc={mc}, i={i}, j={j}"
+            );
+            assert!(
+                (df - dc).abs() <= 1e-12 + 1e-12 * df.abs(),
+                "df={df}, dc={dc}, i={i}, j={j}"
+            );
             if col_c < 25 {
                 let s = col_f * nlev;
-                let cp = cape_profile(&p_f[s..s + nlev], &t_f[s..s + nlev], &td_f[s..s + nlev]).unwrap();
-                let mp = mucape_profile(&p_f[s..s + nlev], &t_f[s..s + nlev], &td_f[s..s + nlev], 300.0).unwrap();
-                let dp = dcape_profile(&p_f[s..s + nlev], &t_f[s..s + nlev], &td_f[s..s + nlev]).unwrap();
-                assert!((cf - cp.cape).abs() <= 1e-12 + 1e-12 * cp.cape.abs(), "cf={cf}, cp={}", cp.cape);
-                assert!((mf - mp.cape).abs() <= 1e-12 + 1e-12 * mp.cape.abs(), "mf={mf}, mp={}", mp.cape);
-                assert!((df - dp).abs() <= 1e-12 + 1e-12 * dp.abs(), "df={df}, dp={dp}");
+                let cp =
+                    cape_profile(&p_f[s..s + nlev], &t_f[s..s + nlev], &td_f[s..s + nlev]).unwrap();
+                let mp = mucape_profile(
+                    &p_f[s..s + nlev],
+                    &t_f[s..s + nlev],
+                    &td_f[s..s + nlev],
+                    300.0,
+                )
+                .unwrap();
+                let dp = dcape_profile(&p_f[s..s + nlev], &t_f[s..s + nlev], &td_f[s..s + nlev])
+                    .unwrap();
+                assert!(
+                    (cf - cp.cape).abs() <= 1e-12 + 1e-12 * cp.cape.abs(),
+                    "cf={cf}, cp={}",
+                    cp.cape
+                );
+                assert!(
+                    (mf - mp.cape).abs() <= 1e-12 + 1e-12 * mp.cape.abs(),
+                    "mf={mf}, mp={}",
+                    mp.cape
+                );
+                assert!(
+                    (df - dp).abs() <= 1e-12 + 1e-12 * dp.abs(),
+                    "df={df}, dp={dp}"
+                );
             }
         }
     }
@@ -426,6 +464,7 @@ fn shared_pressure_fast_math_and_layout_parity() {
     )
     .unwrap();
     let expected_cape = cape_profile(&p, &t, &td).unwrap();
+    // SAFETY: `cape_grid_into_uninit` initialized `cape_f[0]`.
     let rev_cape = unsafe { cape_f[0].assume_init() };
     assert!(
         (rev_cape - expected_cape.cape).abs() <= 1e-12 + 1e-12 * expected_cape.cape.abs(),
@@ -468,6 +507,8 @@ fn shared_pressure_fast_math_and_layout_parity() {
     )
     .unwrap();
     let srh_exp = srh_profile(&h1, &u1, &v1, 2000.0, 250.0, 6.0, 8.0).unwrap();
-    assert!((unsafe { pos_c[100].assume_init() } - srh_exp.pos).abs() < 1e-12);
-    assert!((unsafe { tot_c[100].assume_init() } - srh_exp.total).abs() < 1e-12);
+    // SAFETY: `srh_grid_with_order` initialized `pos_c` and `tot_c`.
+    let (pos_100, tot_100) = unsafe { (pos_c[100].assume_init(), tot_c[100].assume_init()) };
+    assert!((pos_100 - srh_exp.pos).abs() < 1e-12);
+    assert!((tot_100 - srh_exp.total).abs() < 1e-12);
 }

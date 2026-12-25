@@ -673,8 +673,8 @@ fn gather_tile_2d(mat: &Matrix2D<'_>, c0: usize, c1: usize, buf: &mut Vec<f64>) 
     } else {
         for c in 0..width {
             let dst = &mut buf[c * ntime..(c + 1) * ntime];
-            for t in 0..ntime {
-                dst[t] = mat.read(t, c0 + c);
+            for (t, slot) in dst.iter_mut().enumerate() {
+                *slot = mat.read(t, c0 + c);
             }
         }
     }
@@ -815,7 +815,7 @@ fn eval_mk_v2_series(
     let n = y.len();
 
     match test_kind {
-        0 | 1 | 2 | 3 | 4 => {
+        0..=4 => {
             sc.mk.ensure_len(n);
             let (slope, std_error) = if method_kind == 0 {
                 let sl = sen_slope_fast(y, inv_lag, &mut sc.mk.sen);
@@ -828,22 +828,16 @@ fn eval_mk_v2_series(
 
             let (s, var_s, stat_n) = match test_kind {
                 0 => {
-                    let (s, bv) = compute_s_and_base_var(
-                        y,
-                        &mut sc.mk.sorted[..n],
-                        &mut sc.mk.sort_tmp[..n],
-                    );
+                    let (s, bv) =
+                        compute_s_and_base_var(y, &mut sc.mk.sorted[..n], &mut sc.mk.sort_tmp[..n]);
                     (s, bv, n)
                 }
                 1 => {
                     let Some(eff_lag) = resolve_lag_limit(n, lag, is_clean)? else {
                         return Ok((f64::NAN, false, f64::NAN, f64::NAN, f64::NAN, f64::NAN));
                     };
-                    let (s, bv) = compute_s_and_base_var(
-                        y,
-                        &mut sc.mk.sorted[..n],
-                        &mut sc.mk.sort_tmp[..n],
-                    );
+                    let (s, bv) =
+                        compute_s_and_base_var(y, &mut sc.mk.sorted[..n], &mut sc.mk.sort_tmp[..n]);
                     let corr_slope = if method_kind == 0 {
                         slope
                     } else {
@@ -865,11 +859,8 @@ fn eval_mk_v2_series(
                     let Some(eff_lag) = resolve_lag_limit(n, lag, is_clean)? else {
                         return Ok((f64::NAN, false, f64::NAN, f64::NAN, f64::NAN, f64::NAN));
                     };
-                    let (s, bv) = compute_s_and_base_var(
-                        y,
-                        &mut sc.mk.sorted[..n],
-                        &mut sc.mk.sort_tmp[..n],
-                    );
+                    let (s, bv) =
+                        compute_s_and_base_var(y, &mut sc.mk.sorted[..n], &mut sc.mk.sort_tmp[..n]);
                     let corr_slope = if method_kind == 0 {
                         slope
                     } else {
@@ -1039,23 +1030,24 @@ pub fn mk_batch_v2(
         let width = tr.len();
         if data.f64_col_direct(c0).is_some() {
             for c in 0..width {
-                let col = data.f64_col_direct(c0 + c).expect("direct f64 col");
-                let (sl, h_v, p_v, z_v, t_v, se_v) = eval_mk_v2_series(
-                    col,
-                    test_kind,
-                    method_kind,
-                    z_crit,
-                    eff_period,
-                    lag,
-                    &inv_lag,
-                    sc,
-                )?;
-                tr[c] = sl;
-                hh[c] = h_v;
-                pp[c] = p_v;
-                zz[c] = z_v;
-                tt[c] = t_v;
-                se[c] = se_v;
+                if let Some(col) = data.f64_col_direct(c0 + c) {
+                    let (sl, h_v, p_v, z_v, t_v, se_v) = eval_mk_v2_series(
+                        col,
+                        test_kind,
+                        method_kind,
+                        z_crit,
+                        eff_period,
+                        lag,
+                        &inv_lag,
+                        sc,
+                    )?;
+                    tr[c] = sl;
+                    hh[c] = h_v;
+                    pp[c] = p_v;
+                    zz[c] = z_v;
+                    tt[c] = t_v;
+                    se[c] = se_v;
+                }
             }
         } else {
             gather_tile_2d(&data, c0, c0 + width, &mut sc.tile_buf);
@@ -1421,31 +1413,27 @@ pub fn mk_partial_batch_v2(
 
         for c in 0..width {
             let rx: &[f64] = if rx_direct {
-                response.f64_col_direct(c0 + c).expect("direct rx")
+                if let Some(col) = response.f64_col_direct(c0 + c) {
+                    col
+                } else {
+                    &tile_resp[c * ntime..(c + 1) * ntime]
+                }
             } else {
                 &tile_resp[c * ntime..(c + 1) * ntime]
             };
-            let ry: &[f64] = match (&pre_cov, cov_mat) {
-                (Some(pc), None) => &pc.y,
-                (None, Some(m2)) => {
-                    if let Some(col) = m2.f64_col_direct(c0 + c) {
-                        col
-                    } else {
-                        &tile_cov[c * ntime..(c + 1) * ntime]
-                    }
+            let ry: &[f64] = if let Some(pc) = &pre_cov {
+                &pc.y
+            } else if let Some(m2) = cov_mat {
+                if let Some(col) = m2.f64_col_direct(c0 + c) {
+                    col
+                } else {
+                    &tile_cov[c * ntime..(c + 1) * ntime]
                 }
-                _ => unreachable!(),
+            } else {
+                &[]
             };
             let (tr_v, h_v, p_v, z_v, t_v, s_v, v_v, i_v, se_v, n_v, nd_v) =
-                eval_partial_v2_series(
-                    rx,
-                    ry,
-                    pre_cov_clean,
-                    method_kind,
-                    z_crit,
-                    &inv_lag,
-                    sc,
-                );
+                eval_partial_v2_series(rx, ry, pre_cov_clean, method_kind, z_crit, &inv_lag, sc);
             tr[c] = tr_v;
             hh[c] = h_v;
             pp[c] = p_v;

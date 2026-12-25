@@ -7,9 +7,7 @@ use skyborn_core::PAR_WORK_THRESHOLD;
 use super::pcmin::{
     calculate_pi_core_precomputed, finalize_env_es, write_env_raw, PiScratch, PrecomputedLevels,
 };
-use super::{
-    PiDiagnosticsResult, CKCD_SOLVER, GPI_WORK_FACTOR, K_TO_C, PA_TO_MB, UNDEF,
-};
+use super::{PiDiagnosticsResult, CKCD_SOLVER, GPI_WORK_FACTOR, K_TO_C, PA_TO_MB, UNDEF};
 
 /// Container for the five optional 2D/3D diagnostic output buffers.
 struct DiagOutSlices<'a> {

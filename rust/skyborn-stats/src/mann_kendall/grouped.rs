@@ -204,7 +204,12 @@ pub(super) fn eval_grouped_v2_series(
 
     let (slope, std_error) = if method_kind == 0 {
         let sl = if is_clean {
-            grouped_sen_slope_series(&interleaved[..total], ngroups as i32, inv_lag, &mut sc.mk.sen)
+            grouped_sen_slope_series(
+                &interleaved[..total],
+                ngroups as i32,
+                inv_lag,
+                &mut sc.mk.sen,
+            )
         } else {
             sc.slopes_tmp.clear();
             for g in 0..ngroups {

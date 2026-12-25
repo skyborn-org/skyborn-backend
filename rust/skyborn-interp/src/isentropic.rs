@@ -52,7 +52,10 @@ impl<T> DisjointMutPtr<T> {
     /// Caller must ensure `offset` is in bounds and disjoint across concurrent threads.
     #[inline]
     unsafe fn write_at(self, offset: usize, val: T) {
-        *self.0.add(offset) = val;
+        // SAFETY: Caller guarantees `offset` is in bounds and disjoint across threads.
+        unsafe {
+            *self.0.add(offset) = val;
+        }
     }
 }
 
@@ -209,7 +212,14 @@ fn eval_sorted_targets_typed<O: BackendFloat>(
                 continue;
             }
             if target < th_min {
-                emit(out_k, if extrapolate { pairs[0].1 } else { out_fill_f64 });
+                emit(
+                    out_k,
+                    if extrapolate {
+                        pairs[0].1
+                    } else {
+                        out_fill_f64
+                    },
+                );
                 continue;
             }
             if target > th_max {
@@ -293,7 +303,14 @@ fn eval_isentropic_column_legacy(
     }
 
     sort_pairs_stable(&mut scratch.pairs);
-    eval_sorted_targets_legacy(&scratch.pairs, theta_levels, theta_mono, kxtrp, spvl, write_at);
+    eval_sorted_targets_legacy(
+        &scratch.pairs,
+        theta_levels,
+        theta_mono,
+        kxtrp,
+        spvl,
+        write_at,
+    );
 }
 
 /// Evaluates one ND isentropic column with modern `NaN` / custom `spvl` missingness handling.
@@ -384,7 +401,12 @@ fn eval_isentropic_strip_legacy(
         let p_row = &p_slice[base..base + w];
         if let Some(lp0) = ln_p0 {
             let all_ok = if spvl.is_nan() {
-                (0..w).all(|l| d_row[l].is_finite() && t_row[l].is_finite() && p_row[l].is_finite() && p_row[l] > 0.0)
+                (0..w).all(|l| {
+                    d_row[l].is_finite()
+                        && t_row[l].is_finite()
+                        && p_row[l].is_finite()
+                        && p_row[l] > 0.0
+                })
             } else {
                 (0..w).all(|l| {
                     valid_value_legacy(d_row[l], spvl)
@@ -396,8 +418,14 @@ fn eval_isentropic_strip_legacy(
             if all_ok {
                 let mut l0 = 0usize;
                 while l0 + 8 <= w {
-                    let ln0 = fast_ln_f64_hp_x4([p_row[l0], p_row[l0 + 1], p_row[l0 + 2], p_row[l0 + 3]]);
-                    let ln1 = fast_ln_f64_hp_x4([p_row[l0 + 4], p_row[l0 + 5], p_row[l0 + 6], p_row[l0 + 7]]);
+                    let ln0 =
+                        fast_ln_f64_hp_x4([p_row[l0], p_row[l0 + 1], p_row[l0 + 2], p_row[l0 + 3]]);
+                    let ln1 = fast_ln_f64_hp_x4([
+                        p_row[l0 + 4],
+                        p_row[l0 + 5],
+                        p_row[l0 + 6],
+                        p_row[l0 + 7],
+                    ]);
                     let args = [
                         kappa * (lp0 - ln0[0]),
                         kappa * (lp0 - ln0[1]),
@@ -749,7 +777,9 @@ where
         .checked_mul(ntheta)
         .and_then(|v| v.checked_mul(ninner))
         .ok_or_else(|| "output buffer size overflow".to_string())?;
-    if data.len() != in_expected || temperature.len() != in_expected || pressure.len() != in_expected
+    if data.len() != in_expected
+        || temperature.len() != in_expected
+        || pressure.len() != in_expected
     {
         return Err("input arrays must match nouter * nlev * ninner".to_string());
     }
@@ -1142,7 +1172,7 @@ mod tests {
             }
         }
         // Inject one missing level in column (o=0, i=1)
-        data[0 * nlev * ninner + 1 * ninner + 1] = spvl;
+        data[ninner + 1] = spvl;
 
         let mut out_no_extrap = vec![0.0; nouter * theta_levels.len() * ninner];
         dinterp_to_isentropic_corder_into(
@@ -1216,12 +1246,12 @@ mod tests {
         let mut temp = vec![0.0_f32; nouter * nlev * ninner];
         let mut pres_nd = vec![0.0_f32; nouter * nlev * ninner];
         for o in 0..nouter {
-            for k in 0..nlev {
+            for (k, &p_val) in pres_1d.iter().enumerate().take(nlev) {
                 for i in 0..ninner {
                     let idx = o * nlev * ninner + k * ninner + i;
                     data[idx] = (100 + k * 10 + o + i) as f32;
                     temp[idx] = (300.0 - (k as f32) * 24.0) + (i as f32);
-                    pres_nd[idx] = pres_1d[k];
+                    pres_nd[idx] = p_val;
                 }
             }
         }

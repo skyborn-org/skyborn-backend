@@ -3,9 +3,7 @@
 use std::mem::MaybeUninit;
 
 use numpy::ndarray::Ix3;
-use numpy::{
-    PyArray2, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArray, PyUntypedArrayMethods,
-};
+use numpy::{PyArray2, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use skyborn_thermo::dcape::{
@@ -24,7 +22,7 @@ impl<'py> F64Seq<'py> {
     #[inline]
     fn as_slice(&self) -> &[f64] {
         match self {
-            Self::Borrowed(a) => a.as_slice().expect("validated 1D contiguous"),
+            Self::Borrowed(a) => a.as_slice().unwrap_or(&[]),
             Self::Owned(v) => v.as_slice(),
         }
     }
@@ -118,15 +116,10 @@ impl<'py> F64Grid3D<'py> {
     #[inline]
     fn as_grid_input(&self) -> GridInput3D<'_> {
         match self {
-            Self::BorrowedFortran { arr, .. } => GridInput3D::Fortran(
-                arr.as_array()
-                    .reversed_axes()
-                    .to_slice()
-                    .expect("validated F-contiguous"),
-            ),
-            Self::BorrowedCOrder { arr, .. } => {
-                GridInput3D::COrder(arr.as_slice().expect("validated C-contiguous"))
+            Self::BorrowedFortran { arr, .. } => {
+                GridInput3D::Fortran(arr.as_array().reversed_axes().to_slice().unwrap_or(&[]))
             }
+            Self::BorrowedCOrder { arr, .. } => GridInput3D::COrder(arr.as_slice().unwrap_or(&[])),
             Self::Broadcast1D { .. } => GridInput3D::Fortran(&[]),
             Self::OwnedFortran { buf, .. } => GridInput3D::Fortran(buf.as_slice()),
         }
@@ -134,10 +127,9 @@ impl<'py> F64Grid3D<'py> {
 }
 
 fn pack_3d_f_order<T: Copy + Into<f64>>(arr: &numpy::ndarray::ArrayViewD<'_, T>) -> Vec<f64> {
-    let v3 = arr
-        .view()
-        .into_dimensionality::<Ix3>()
-        .expect("caller verified ndim == 3");
+    let Ok(v3) = arr.view().into_dimensionality::<Ix3>() else {
+        return Vec::new();
+    };
     let (nlev, nlat, nlon) = (v3.shape()[0], v3.shape()[1], v3.shape()[2]);
     let mut out = Vec::with_capacity(nlev * nlat * nlon);
     for i in 0..nlon {
@@ -299,7 +291,9 @@ fn dcape_grid<'py>(
     let t_g = t.as_grid_input();
     let td_g = td.as_grid_input();
 
+    // SAFETY: `out_arr` is uniquely owned with `ncols` elements initialized by `rs_dcape_grid_with_order`.
     let out_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out) };
+    // SAFETY: `out_raw` is a disjoint slice of `ncols` slots filled before returning.
     unsafe {
         let out_raw: &mut [MaybeUninit<f64>] = if ncols == 0 {
             &mut []

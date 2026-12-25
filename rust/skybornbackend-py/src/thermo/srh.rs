@@ -3,9 +3,7 @@
 use std::mem::MaybeUninit;
 
 use numpy::ndarray::Ix3;
-use numpy::{
-    PyArray2, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArray, PyUntypedArrayMethods,
-};
+use numpy::{PyArray2, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use skyborn_thermo::srh::{
@@ -25,7 +23,7 @@ impl<'py> F64Seq<'py> {
     #[inline]
     fn as_slice(&self) -> &[f64] {
         match self {
-            Self::Borrowed(a) => a.as_slice().expect("validated 1D contiguous"),
+            Self::Borrowed(a) => a.as_slice().unwrap_or(&[]),
             Self::Owned(v) => v.as_slice(),
         }
     }
@@ -119,15 +117,10 @@ impl<'py> F64Grid3D<'py> {
     #[inline]
     fn as_grid_input(&self) -> GridInput3D<'_> {
         match self {
-            Self::BorrowedFortran { arr, .. } => GridInput3D::Fortran(
-                arr.as_array()
-                    .reversed_axes()
-                    .to_slice()
-                    .expect("validated F-contiguous"),
-            ),
-            Self::BorrowedCOrder { arr, .. } => {
-                GridInput3D::COrder(arr.as_slice().expect("validated C-contiguous"))
+            Self::BorrowedFortran { arr, .. } => {
+                GridInput3D::Fortran(arr.as_array().reversed_axes().to_slice().unwrap_or(&[]))
             }
+            Self::BorrowedCOrder { arr, .. } => GridInput3D::COrder(arr.as_slice().unwrap_or(&[])),
             Self::Broadcast1D { .. } => GridInput3D::Fortran(&[]),
             Self::OwnedFortran { buf, .. } => GridInput3D::Fortran(buf.as_slice()),
         }
@@ -135,10 +128,9 @@ impl<'py> F64Grid3D<'py> {
 }
 
 fn pack_3d_f_order<T: Copy + Into<f64>>(arr: &numpy::ndarray::ArrayViewD<'_, T>) -> Vec<f64> {
-    let v3 = arr
-        .view()
-        .into_dimensionality::<Ix3>()
-        .expect("caller verified ndim == 3");
+    let Ok(v3) = arr.view().into_dimensionality::<Ix3>() else {
+        return Vec::new();
+    };
     let (nlev, nlat, nlon) = (v3.shape()[0], v3.shape()[1], v3.shape()[2]);
     let mut out = Vec::with_capacity(nlev * nlat * nlon);
     for i in 0..nlon {
@@ -239,12 +231,15 @@ fn extract_f64_3d<'py>(
     }
 }
 
+/// # Safety
+/// `ptr` must point to a uniquely owned uninitialized buffer of at least `len` elements.
 #[inline]
 unsafe fn ptr_uninit_mut<'a, T>(ptr: *mut T, len: usize) -> &'a mut [MaybeUninit<T>] {
     if len == 0 {
         &mut []
     } else {
-        std::slice::from_raw_parts_mut(ptr as *mut MaybeUninit<T>, len)
+        // SAFETY: Caller guarantees `ptr` points to a uniquely owned buffer of `len` elements.
+        unsafe { std::slice::from_raw_parts_mut(ptr as *mut MaybeUninit<T>, len) }
     }
 }
 
@@ -321,10 +316,16 @@ fn srh_grid<'py>(
     let u_g = ua.as_grid_input();
     let v_g = va.as_grid_input();
 
-    let pos_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out) };
-    let neg_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out) };
-    let tot_arr = unsafe { PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out) };
+    // SAFETY: All three arrays are uniquely owned `(nlat, nlon)` buffers initialized below.
+    let (pos_arr, neg_arr, tot_arr) = unsafe {
+        (
+            PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out),
+            PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out),
+            PyArray2::<f64>::new(py, [nlat, nlon], !c_order_out),
+        )
+    };
 
+    // SAFETY: `pos_raw`, `neg_raw`, `tot_raw` are disjoint `ncols` buffers initialized by `rs_srh_grid_with_order`.
     unsafe {
         let pos_raw = ptr_uninit_mut(pos_arr.data(), ncols);
         let neg_raw = ptr_uninit_mut(neg_arr.data(), ncols);

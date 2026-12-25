@@ -31,7 +31,7 @@ impl<'py> F64Seq<'py> {
     #[inline]
     fn as_slice(&self) -> &[f64] {
         match self {
-            Self::Borrowed(a) => a.as_slice().expect("validated contiguous"),
+            Self::Borrowed(a) => a.as_slice().unwrap_or(&[]),
             Self::Owned(v) => v.as_slice(),
         }
     }
@@ -279,6 +279,11 @@ enum Mode2D {
     Direct,
 }
 
+type PyArray2Pair = (Py<PyArray2<f64>>, Py<PyArray2<f64>>);
+type PyArray3Pair = (Py<PyArray3<f64>>, Py<PyArray3<f64>>);
+type PyArray4Pair = (Py<PyArray4<f64>>, Py<PyArray4<f64>>);
+
+#[allow(clippy::too_many_arguments)]
 fn eval_2d_strided<T: BackendFloat>(
     py: Python<'_>,
     view: ArrayView2<'_, T>,
@@ -293,7 +298,9 @@ fn eval_2d_strided<T: BackendFloat>(
     let nlat = view.shape()[0];
     let mlon = view.shape()[1];
     let flip = match mode {
-        Mode2D::Auto => nlat >= 2 && !(glat[1] > glat[0]),
+        Mode2D::Auto => {
+            nlat >= 2 && glat[1].partial_cmp(&glat[0]) != Some(std::cmp::Ordering::Greater)
+        }
         Mode2D::Flip => true,
         Mode2D::Direct => false,
     };
@@ -309,7 +316,7 @@ fn run_2d<'py>(
     args: &Bound<'py, PyTuple>,
     kwargs: Option<&Bound<'py, PyDict>>,
     mode: Mode2D,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray2<f64>>)> {
+) -> PyResult<PyArray2Pair> {
     let parsed = parse_call(args, kwargs, 2)?;
     let z_in = FloatInput::extract(py, &parsed.z_obj, 2)?;
     let glon_seq = extract_1d_f64(py, &parsed.glon_obj, "glon must be a 1D array")?;
@@ -323,10 +330,14 @@ fn run_2d<'py>(
     let glon_s = glon_seq.as_slice();
     let glat_s = glat_seq.as_slice();
     if glon_s.len() != mlon {
-        return Err(PyValueError::new_err("glon length does not match z.shape[1]"));
+        return Err(PyValueError::new_err(
+            "glon length does not match z.shape[1]",
+        ));
     }
     if glat_s.len() != nlat {
-        return Err(PyValueError::new_err("glat length does not match z.shape[0]"));
+        return Err(PyValueError::new_err(
+            "glat length does not match z.shape[0]",
+        ));
     }
 
     let len = nlat
@@ -345,32 +356,64 @@ fn run_2d<'py>(
     }
 
     // SAFETY: `ug_arr` and `vg_arr` are freshly allocated F-order arrays of length `len`.
-    let ug_raw = unsafe { std::slice::from_raw_parts_mut(ug_arr.data() as *mut MaybeUninit<f64>, len) };
-    let vg_raw = unsafe { std::slice::from_raw_parts_mut(vg_arr.data() as *mut MaybeUninit<f64>, len) };
+    let (ug_raw, vg_raw) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(ug_arr.data() as *mut MaybeUninit<f64>, len),
+            std::slice::from_raw_parts_mut(vg_arr.data() as *mut MaybeUninit<f64>, len),
+        )
+    };
 
     match &z_in {
         FloatInput::F64(arr) => {
             if arr.is_fortran_contiguous() {
                 if let Some(z_s) = arr.as_array().reversed_axes().to_slice() {
                     maybe_detach(py, len, || match mode {
-                        Mode2D::Auto => {
-                            rs_z2geouv_uninit(z_s, nlat, mlon, parsed.zmsg, glon_s, glat_s, ug_raw, vg_raw, parsed.iopt)
-                        }
-                        Mode2D::Flip => {
-                            rs_zuvnew_uninit(z_s, nlat, mlon, parsed.zmsg, glon_s, glat_s, ug_raw, vg_raw, parsed.iopt)
-                        }
-                        Mode2D::Direct => {
-                            rs_z2guv_uninit(z_s, nlat, mlon, parsed.zmsg, glon_s, glat_s, ug_raw, vg_raw, parsed.iopt)
-                        }
+                        Mode2D::Auto => rs_z2geouv_uninit(
+                            z_s,
+                            nlat,
+                            mlon,
+                            parsed.zmsg,
+                            glon_s,
+                            glat_s,
+                            ug_raw,
+                            vg_raw,
+                            parsed.iopt,
+                        ),
+                        Mode2D::Flip => rs_zuvnew_uninit(
+                            z_s,
+                            nlat,
+                            mlon,
+                            parsed.zmsg,
+                            glon_s,
+                            glat_s,
+                            ug_raw,
+                            vg_raw,
+                            parsed.iopt,
+                        ),
+                        Mode2D::Direct => rs_z2guv_uninit(
+                            z_s,
+                            nlat,
+                            mlon,
+                            parsed.zmsg,
+                            glon_s,
+                            glat_s,
+                            ug_raw,
+                            vg_raw,
+                            parsed.iopt,
+                        ),
                     })
                     .map_err(PyValueError::new_err)?;
                     return Ok((ug_arr.unbind(), vg_arr.unbind()));
                 }
             }
             if arr.is_c_contiguous() {
-                if let Some(z_c) = arr.as_slice().ok() {
+                if let Ok(z_c) = arr.as_slice() {
                     let flip = match mode {
-                        Mode2D::Auto => nlat >= 2 && !(glat_s[1] > glat_s[0]),
+                        Mode2D::Auto => {
+                            nlat >= 2
+                                && glat_s[1].partial_cmp(&glat_s[0])
+                                    != Some(std::cmp::Ordering::Greater)
+                        }
                         Mode2D::Flip => true,
                         Mode2D::Direct => false,
                     };
@@ -386,20 +429,41 @@ fn run_2d<'py>(
                 .as_array()
                 .into_dimensionality::<Ix2>()
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
-            eval_2d_strided(py, view, glon_s, glat_s, parsed.zmsg, parsed.iopt, mode, ug_raw, vg_raw)?;
+            eval_2d_strided(
+                py,
+                view,
+                glon_s,
+                glat_s,
+                parsed.zmsg,
+                parsed.iopt,
+                mode,
+                ug_raw,
+                vg_raw,
+            )?;
         }
         FloatInput::F32(arr) => {
             let view = arr
                 .as_array()
                 .into_dimensionality::<Ix2>()
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
-            eval_2d_strided(py, view, glon_s, glat_s, parsed.zmsg, parsed.iopt, mode, ug_raw, vg_raw)?;
+            eval_2d_strided(
+                py,
+                view,
+                glon_s,
+                glat_s,
+                parsed.zmsg,
+                parsed.iopt,
+                mode,
+                ug_raw,
+                vg_raw,
+            )?;
         }
     }
 
     Ok((ug_arr.unbind(), vg_arr.unbind()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_3d_strided<T: BackendFloat>(
     py: Python<'_>,
     view: ArrayView3<'_, T>,
@@ -413,7 +477,7 @@ fn eval_3d_strided<T: BackendFloat>(
     let (nlat, mlon, n3rd) = (view.shape()[0], view.shape()[1], view.shape()[2]);
     let slice_len = nlat * mlon;
     let total = slice_len * n3rd;
-    let flip = nlat >= 2 && !(glat[1] > glat[0]);
+    let flip = nlat >= 2 && glat[1].partial_cmp(&glat[0]) != Some(std::cmp::Ordering::Greater);
     let grid = GeostrophicGrid::new(glon, glat, iopt, flip).map_err(PyValueError::new_err)?;
 
     maybe_detach(py, total, || {
@@ -461,6 +525,7 @@ fn eval_3d_strided<T: BackendFloat>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_4d_strided<T: BackendFloat>(
     py: Python<'_>,
     view: ArrayView4<'_, T>,
@@ -480,7 +545,7 @@ fn eval_4d_strided<T: BackendFloat>(
     let slice_len = nlat * mlon;
     let n_slices = n3rd * n4th;
     let total = slice_len * n_slices;
-    let flip = nlat >= 2 && !(glat[1] > glat[0]);
+    let flip = nlat >= 2 && glat[1].partial_cmp(&glat[0]) != Some(std::cmp::Ordering::Greater);
     let grid = GeostrophicGrid::new(glon, glat, iopt, flip).map_err(PyValueError::new_err)?;
 
     maybe_detach(py, total, || {
@@ -539,7 +604,7 @@ fn z2geouv<'py>(
     py: Python<'py>,
     args: &Bound<'py, PyTuple>,
     kwargs: Option<&Bound<'py, PyDict>>,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray2<f64>>)> {
+) -> PyResult<PyArray2Pair> {
     run_2d(py, args, kwargs, Mode2D::Auto)
 }
 
@@ -550,7 +615,7 @@ fn z2geouv_3d<'py>(
     py: Python<'py>,
     args: &Bound<'py, PyTuple>,
     kwargs: Option<&Bound<'py, PyDict>>,
-) -> PyResult<(Py<PyArray3<f64>>, Py<PyArray3<f64>>)> {
+) -> PyResult<PyArray3Pair> {
     let parsed = parse_call(args, kwargs, 3)?;
     let z_in = FloatInput::extract(py, &parsed.z_obj, 3)?;
     let glon_seq = extract_1d_f64(py, &parsed.glon_obj, "glon must be a 1D array")?;
@@ -565,10 +630,14 @@ fn z2geouv_3d<'py>(
     let glon_s = glon_seq.as_slice();
     let glat_s = glat_seq.as_slice();
     if glon_s.len() != mlon {
-        return Err(PyValueError::new_err("glon length does not match z.shape[1]"));
+        return Err(PyValueError::new_err(
+            "glon length does not match z.shape[1]",
+        ));
     }
     if glat_s.len() != nlat {
-        return Err(PyValueError::new_err("glat length does not match z.shape[0]"));
+        return Err(PyValueError::new_err(
+            "glat length does not match z.shape[0]",
+        ));
     }
 
     let len = nlat
@@ -587,8 +656,13 @@ fn z2geouv_3d<'py>(
         return Ok((ug_arr.unbind(), vg_arr.unbind()));
     }
 
-    let ug_raw = unsafe { std::slice::from_raw_parts_mut(ug_arr.data() as *mut MaybeUninit<f64>, len) };
-    let vg_raw = unsafe { std::slice::from_raw_parts_mut(vg_arr.data() as *mut MaybeUninit<f64>, len) };
+    // SAFETY: `ug_arr` and `vg_arr` are freshly allocated F-order 3D arrays of length `len`.
+    let (ug_raw, vg_raw) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(ug_arr.data() as *mut MaybeUninit<f64>, len),
+            std::slice::from_raw_parts_mut(vg_arr.data() as *mut MaybeUninit<f64>, len),
+        )
+    };
 
     match &z_in {
         FloatInput::F64(arr) => {
@@ -596,7 +670,15 @@ fn z2geouv_3d<'py>(
                 if let Some(z_s) = arr.as_array().reversed_axes().to_slice() {
                     maybe_detach(py, len, || {
                         rs_z2geouv_3d_uninit(
-                            z_s, nlat, mlon, n3rd, parsed.zmsg, glon_s, glat_s, ug_raw, vg_raw,
+                            z_s,
+                            nlat,
+                            mlon,
+                            n3rd,
+                            parsed.zmsg,
+                            glon_s,
+                            glat_s,
+                            ug_raw,
+                            vg_raw,
                             parsed.iopt,
                         )
                     })
@@ -606,7 +688,8 @@ fn z2geouv_3d<'py>(
             }
             if arr.is_c_contiguous() {
                 if let Ok(z_c) = arr.as_slice() {
-                    let flip = nlat >= 2 && !(glat_s[1] > glat_s[0]);
+                    let flip = nlat >= 2
+                        && glat_s[1].partial_cmp(&glat_s[0]) != Some(std::cmp::Ordering::Greater);
                     let grid = GeostrophicGrid::new(glon_s, glat_s, parsed.iopt, flip)
                         .map_err(PyValueError::new_err)?;
                     maybe_detach(py, len, || {
@@ -619,14 +702,32 @@ fn z2geouv_3d<'py>(
                 .as_array()
                 .into_dimensionality::<Ix3>()
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
-            eval_3d_strided(py, view, glon_s, glat_s, parsed.zmsg, parsed.iopt, ug_raw, vg_raw)?;
+            eval_3d_strided(
+                py,
+                view,
+                glon_s,
+                glat_s,
+                parsed.zmsg,
+                parsed.iopt,
+                ug_raw,
+                vg_raw,
+            )?;
         }
         FloatInput::F32(arr) => {
             let view = arr
                 .as_array()
                 .into_dimensionality::<Ix3>()
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
-            eval_3d_strided(py, view, glon_s, glat_s, parsed.zmsg, parsed.iopt, ug_raw, vg_raw)?;
+            eval_3d_strided(
+                py,
+                view,
+                glon_s,
+                glat_s,
+                parsed.zmsg,
+                parsed.iopt,
+                ug_raw,
+                vg_raw,
+            )?;
         }
     }
 
@@ -640,7 +741,7 @@ fn z2geouv_4d<'py>(
     py: Python<'py>,
     args: &Bound<'py, PyTuple>,
     kwargs: Option<&Bound<'py, PyDict>>,
-) -> PyResult<(Py<PyArray4<f64>>, Py<PyArray4<f64>>)> {
+) -> PyResult<PyArray4Pair> {
     let parsed = parse_call(args, kwargs, 4)?;
     let z_in = FloatInput::extract(py, &parsed.z_obj, 4)?;
     let glon_seq = extract_1d_f64(py, &parsed.glon_obj, "glon must be a 1D array")?;
@@ -656,10 +757,14 @@ fn z2geouv_4d<'py>(
     let glon_s = glon_seq.as_slice();
     let glat_s = glat_seq.as_slice();
     if glon_s.len() != mlon {
-        return Err(PyValueError::new_err("glon length does not match z.shape[1]"));
+        return Err(PyValueError::new_err(
+            "glon length does not match z.shape[1]",
+        ));
     }
     if glat_s.len() != nlat {
-        return Err(PyValueError::new_err("glat length does not match z.shape[0]"));
+        return Err(PyValueError::new_err(
+            "glat length does not match z.shape[0]",
+        ));
     }
 
     let len = nlat
@@ -679,8 +784,13 @@ fn z2geouv_4d<'py>(
         return Ok((ug_arr.unbind(), vg_arr.unbind()));
     }
 
-    let ug_raw = unsafe { std::slice::from_raw_parts_mut(ug_arr.data() as *mut MaybeUninit<f64>, len) };
-    let vg_raw = unsafe { std::slice::from_raw_parts_mut(vg_arr.data() as *mut MaybeUninit<f64>, len) };
+    // SAFETY: `ug_arr` and `vg_arr` are freshly allocated F-order 4D arrays of length `len`.
+    let (ug_raw, vg_raw) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(ug_arr.data() as *mut MaybeUninit<f64>, len),
+            std::slice::from_raw_parts_mut(vg_arr.data() as *mut MaybeUninit<f64>, len),
+        )
+    };
 
     match &z_in {
         FloatInput::F64(arr) => {
@@ -688,8 +798,17 @@ fn z2geouv_4d<'py>(
                 if let Some(z_s) = arr.as_array().reversed_axes().to_slice() {
                     maybe_detach(py, len, || {
                         rs_z2geouv_4d_uninit(
-                            z_s, nlat, mlon, n3rd, n4th, parsed.zmsg, glon_s, glat_s, ug_raw,
-                            vg_raw, parsed.iopt,
+                            z_s,
+                            nlat,
+                            mlon,
+                            n3rd,
+                            n4th,
+                            parsed.zmsg,
+                            glon_s,
+                            glat_s,
+                            ug_raw,
+                            vg_raw,
+                            parsed.iopt,
                         )
                     })
                     .map_err(PyValueError::new_err)?;
@@ -698,18 +817,12 @@ fn z2geouv_4d<'py>(
             }
             if arr.is_c_contiguous() {
                 if let Ok(z_c) = arr.as_slice() {
-                    let flip = nlat >= 2 && !(glat_s[1] > glat_s[0]);
+                    let flip = nlat >= 2
+                        && glat_s[1].partial_cmp(&glat_s[0]) != Some(std::cmp::Ordering::Greater);
                     let grid = GeostrophicGrid::new(glon_s, glat_s, parsed.iopt, flip)
                         .map_err(PyValueError::new_err)?;
                     maybe_detach(py, len, || {
-                        grid.eval_4d_c_order_uninit(
-                            z_c,
-                            n3rd,
-                            n4th,
-                            parsed.zmsg,
-                            ug_raw,
-                            vg_raw,
-                        );
+                        grid.eval_4d_c_order_uninit(z_c, n3rd, n4th, parsed.zmsg, ug_raw, vg_raw);
                     });
                     return Ok((ug_arr.unbind(), vg_arr.unbind()));
                 }
@@ -718,14 +831,32 @@ fn z2geouv_4d<'py>(
                 .as_array()
                 .into_dimensionality::<Ix4>()
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
-            eval_4d_strided(py, view, glon_s, glat_s, parsed.zmsg, parsed.iopt, ug_raw, vg_raw)?;
+            eval_4d_strided(
+                py,
+                view,
+                glon_s,
+                glat_s,
+                parsed.zmsg,
+                parsed.iopt,
+                ug_raw,
+                vg_raw,
+            )?;
         }
         FloatInput::F32(arr) => {
             let view = arr
                 .as_array()
                 .into_dimensionality::<Ix4>()
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
-            eval_4d_strided(py, view, glon_s, glat_s, parsed.zmsg, parsed.iopt, ug_raw, vg_raw)?;
+            eval_4d_strided(
+                py,
+                view,
+                glon_s,
+                glat_s,
+                parsed.zmsg,
+                parsed.iopt,
+                ug_raw,
+                vg_raw,
+            )?;
         }
     }
 
@@ -739,7 +870,7 @@ fn zuvnew<'py>(
     py: Python<'py>,
     args: &Bound<'py, PyTuple>,
     kwargs: Option<&Bound<'py, PyDict>>,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray2<f64>>)> {
+) -> PyResult<PyArray2Pair> {
     run_2d(py, args, kwargs, Mode2D::Flip)
 }
 
@@ -750,7 +881,7 @@ fn z2guv<'py>(
     py: Python<'py>,
     args: &Bound<'py, PyTuple>,
     kwargs: Option<&Bound<'py, PyDict>>,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray2<f64>>)> {
+) -> PyResult<PyArray2Pair> {
     run_2d(py, args, kwargs, Mode2D::Direct)
 }
 

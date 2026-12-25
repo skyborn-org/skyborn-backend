@@ -371,8 +371,7 @@ fn hqr_max_imag(n: usize, h: &mut [f64], wi: &mut [f64]) -> Option<f64> {
             loop {
                 let mut l = en;
                 while l > 0 {
-                    let mut s =
-                        (*hp.add((l - 1) * n + (l - 1))).abs() + (*hp.add(l * n + l)).abs();
+                    let mut s = (*hp.add((l - 1) * n + (l - 1))).abs() + (*hp.add(l * n + l)).abs();
                     if s == 0.0 {
                         s = norm;
                     }
@@ -459,8 +458,7 @@ fn hqr_max_imag(n: usize, h: &mut [f64], wi: &mut [f64]) -> Option<f64> {
                         * ((*hp.add((m - 1) * n + (m - 1))).abs()
                             + z.abs()
                             + (*hp.add((m + 1) * n + (m + 1))).abs());
-                    if (*hp.add((m - 1) * n + m)).abs() * (q.abs() + r.abs())
-                        <= f64::EPSILON * tst1
+                    if (*hp.add((m - 1) * n + m)).abs() * (q.abs() + r.abs()) <= f64::EPSILON * tst1
                     {
                         break;
                     }
@@ -480,7 +478,11 @@ fn hqr_max_imag(n: usize, h: &mut [f64], wi: &mut [f64]) -> Option<f64> {
                         let km1_off = (k - 1) * n;
                         p = *hp.add(km1_off + k);
                         q = *hp.add(km1_off + k + 1);
-                        r = if notlas { *hp.add(km1_off + k + 2) } else { 0.0 };
+                        r = if notlas {
+                            *hp.add(km1_off + k + 2)
+                        } else {
+                            0.0
+                        };
                         x = p.abs() + q.abs() + r.abs();
                         if x == 0.0 {
                             continue;
@@ -646,8 +648,7 @@ pub(super) fn solve_tridiag_mode_fast(
         b[upper] = b_upper_coeff[n];
     }
 
-    let (max_imag, info) =
-        generalized_eig_max_imag(n_order, a, b, alfr, alfi, beta).ok()?;
+    let (max_imag, info) = generalized_eig_max_imag(n_order, a, b, alfr, alfi, beta).ok()?;
     if info == 0 {
         Some(max_imag)
     } else {

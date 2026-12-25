@@ -120,8 +120,7 @@ fn dbaroc_growth_rate_1d_impl(
 
     let f2_d0 = f2 / dz2[0];
     let inv_nz0 = inv_nz[0];
-    scratch.a_diag_linear[0] =
-        beta + u[0] * f2_d0 * (-inv_nz0) - f2_d0 * ((u[1] - u[0]) * inv_nz0);
+    scratch.a_diag_linear[0] = beta + u[0] * f2_d0 * (-inv_nz0) - f2_d0 * ((u[1] - u[0]) * inv_nz0);
     scratch.b_diag_base[0] = f2_d0 * (-inv_nz0);
     scratch.a_upper_coeff[0] = u[0] * f2_d0 * inv_nz0;
     scratch.b_upper_coeff[0] = f2_d0 * inv_nz0;
@@ -132,8 +131,7 @@ fn dbaroc_growth_rate_1d_impl(
         let inv_nzp = inv_nz[n];
         scratch.a_lower_coeff[n - 1] = u[n] * f2_dn * inv_nzm;
         scratch.a_upper_coeff[n] = u[n] * f2_dn * inv_nzp;
-        scratch.a_diag_linear[n] = beta
-            + u[n] * f2_dn * (-inv_nzm - inv_nzp)
+        scratch.a_diag_linear[n] = beta + u[n] * f2_dn * (-inv_nzm - inv_nzp)
             - f2_dn * (((u[n - 1] - u[n]) * inv_nzm) - ((u[n] - u[n + 1]) * inv_nzp));
         scratch.b_lower_coeff[n - 1] = f2_dn * inv_nzm;
         scratch.b_upper_coeff[n] = f2_dn * inv_nzp;
@@ -144,9 +142,8 @@ fn dbaroc_growth_rate_1d_impl(
     let inv_nzlast = inv_nz[off - 1];
     scratch.a_lower_coeff[off - 1] = u[off] * f2_dlast * inv_nzlast;
     scratch.b_lower_coeff[off - 1] = f2_dlast * inv_nzlast;
-    scratch.a_diag_linear[off] = beta
-        + u[off] * f2_dlast * (-inv_nzlast)
-        - f2_dlast * ((u[off - 1] - u[off]) * inv_nzlast);
+    scratch.a_diag_linear[off] =
+        beta + u[off] * f2_dlast * (-inv_nzlast) - f2_dlast * ((u[off - 1] - u[off]) * inv_nzlast);
     scratch.b_diag_base[off] = f2_dlast * (-inv_nzlast);
 
     let wavenumber_factor = if wavenumber_mode == 1 {
@@ -279,8 +276,8 @@ fn solve_one_profile(
 
     scratch.theta_solver.resize(nlev_out, 0.0);
     for idx in 0..nlev_out {
-        scratch.theta_solver[idx] = scratch.temperature_solver[idx]
-            * (REFERENCE_PRESSURE_PA / p_target[idx]).powf(KAPPA);
+        scratch.theta_solver[idx] =
+            scratch.temperature_solver[idx] * (REFERENCE_PRESSURE_PA / p_target[idx]).powf(KAPPA);
     }
 
     dbaroc_growth_rate_1d_impl(

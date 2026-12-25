@@ -7,16 +7,14 @@ use numpy::{
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use skyborn_stats::mann_kendall::{
-    compute_grouped_slope_count, grouped_correlated_stats_batch as rs_grouped_correlated_stats_batch,
+    compute_grouped_slope_count,
+    grouped_correlated_stats_batch as rs_grouped_correlated_stats_batch,
     grouped_sen_slope_batch as rs_grouped_sen_slope_batch, mk_batch_v2 as rs_mk_batch_v2,
-    mk_grouped_batch_v2 as rs_mk_grouped_batch_v2,
-    mk_grouped_v2_work_estimate,
+    mk_grouped_batch_v2 as rs_mk_grouped_batch_v2, mk_grouped_v2_work_estimate,
     mk_hamed_rao_score_var_sen_batch as rs_mk_hamed_rao_score_var_sen_batch,
-    mk_partial_batch_v2 as rs_mk_partial_batch_v2,
-    mk_partial_v2_work_estimate,
+    mk_partial_batch_v2 as rs_mk_partial_batch_v2, mk_partial_v2_work_estimate,
     mk_score_var_batch as rs_mk_score_var_batch,
-    mk_score_var_sen_batch as rs_mk_score_var_sen_batch,
-    mk_v2_work_estimate,
+    mk_score_var_sen_batch as rs_mk_score_var_sen_batch, mk_v2_work_estimate,
     mk_yue_wang_score_var_sen_batch as rs_mk_yue_wang_score_var_sen_batch,
     partial_stats_batch as rs_partial_stats_batch,
     partial_stats_sen_batch as rs_partial_stats_sen_batch, sen_slope_batch as rs_sen_slope_batch,
@@ -55,11 +53,7 @@ impl<'py> F64MatF<'py> {
     #[inline]
     fn as_slice(&self) -> &[f64] {
         match self {
-            Self::Borrowed { arr, .. } => arr
-                .as_array()
-                .reversed_axes()
-                .to_slice()
-                .expect("validated F-contiguous"),
+            Self::Borrowed { arr, .. } => arr.as_array().reversed_axes().to_slice().unwrap_or(&[]),
             Self::Owned { buf, .. } => buf.as_slice(),
         }
     }
@@ -163,6 +157,16 @@ fn extract_f64_2d_f<'py>(
     })
 }
 
+type PyF64Pair = (Py<PyArray1<f64>>, Py<PyArray1<f64>>);
+type PyF64Triple = (Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>);
+type PyF64Quad = (
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+);
+type CorrelatedStatsOut = (Py<PyArray1<f64>>, Py<PyArray1<f64>>, f64);
+
 #[inline]
 fn sen_work_estimate(ntime: usize, nseries: usize) -> usize {
     nseries.saturating_mul(ntime).saturating_mul(ntime.min(512)) / 2
@@ -173,7 +177,7 @@ fn mk_score_var_batch<'py>(
     py: Python<'py>,
     data: &Bound<'py, PyAny>,
     modified: i32,
-) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
+) -> PyResult<PyF64Pair> {
     let mat = extract_f64_2d_f(py, data, "data")?;
     let (ntime, nseries) = mat.shape();
     let data_sl = mat.as_slice();
@@ -204,10 +208,7 @@ fn mk_score_var_batch<'py>(
 }
 
 #[pyfunction]
-fn sen_slope_batch<'py>(
-    py: Python<'py>,
-    data: &Bound<'py, PyAny>,
-) -> PyResult<Py<PyArray1<f64>>> {
+fn sen_slope_batch<'py>(py: Python<'py>, data: &Bound<'py, PyAny>) -> PyResult<Py<PyArray1<f64>>> {
     let mat = extract_f64_2d_f(py, data, "data")?;
     let (ntime, nseries) = mat.shape();
     let data_sl = mat.as_slice();
@@ -258,7 +259,7 @@ fn grouped_correlated_stats_batch<'py>(
     py: Python<'py>,
     data: &Bound<'py, PyAny>,
     period: i32,
-) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, f64)> {
+) -> PyResult<CorrelatedStatsOut> {
     let mat = extract_f64_2d_f(py, data, "data")?;
     let (ntime, nseries) = mat.shape();
     let data_sl = mat.as_slice();
@@ -288,7 +289,7 @@ fn partial_stats_batch<'py>(
     py: Python<'py>,
     response: &Bound<'py, PyAny>,
     covariate: &Bound<'py, PyAny>,
-) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
+) -> PyResult<PyF64Triple> {
     let resp_mat = extract_f64_2d_f(py, response, "response")?;
     let cov_mat = extract_f64_2d_f(py, covariate, "covariate")?;
     if resp_mat.shape() != cov_mat.shape() {
@@ -328,12 +329,7 @@ fn partial_stats_sen_batch<'py>(
     py: Python<'py>,
     response: &Bound<'py, PyAny>,
     covariate: &Bound<'py, PyAny>,
-) -> PyResult<(
-    Py<PyArray1<f64>>,
-    Py<PyArray1<f64>>,
-    Py<PyArray1<f64>>,
-    Py<PyArray1<f64>>,
-)> {
+) -> PyResult<PyF64Quad> {
     let resp_mat = extract_f64_2d_f(py, response, "response")?;
     let cov_mat = extract_f64_2d_f(py, covariate, "covariate")?;
     if resp_mat.shape() != cov_mat.shape() {
@@ -380,9 +376,16 @@ fn run_3_out_batch<'py, F>(
     py: Python<'py>,
     data: &Bound<'py, PyAny>,
     op: F,
-) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>)>
+) -> PyResult<PyF64Triple>
 where
-    F: FnOnce(&[f64], usize, usize, &mut [f64], &mut [f64], &mut [f64]) -> Result<(), MannKendallError>
+    F: FnOnce(
+            &[f64],
+            usize,
+            usize,
+            &mut [f64],
+            &mut [f64],
+            &mut [f64],
+        ) -> Result<(), MannKendallError>
         + Send,
 {
     let mat = extract_f64_2d_f(py, data, "data")?;
@@ -401,8 +404,10 @@ where
         let s_sl = s_rw.as_slice_mut()?;
         let var_sl = var_rw.as_slice_mut()?;
         let slopes_sl = slopes_rw.as_slice_mut()?;
-        maybe_detach(py, work, || op(data_sl, ntime, nseries, s_sl, var_sl, slopes_sl))
-            .map_err(mk_err)?;
+        maybe_detach(py, work, || {
+            op(data_sl, ntime, nseries, s_sl, var_sl, slopes_sl)
+        })
+        .map_err(mk_err)?;
     }
 
     Ok((s_arr.unbind(), var_arr.unbind(), slopes_arr.unbind()))
@@ -413,18 +418,22 @@ fn mk_score_var_sen_batch<'py>(
     py: Python<'py>,
     data: &Bound<'py, PyAny>,
     modified: i32,
-) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
-    run_3_out_batch(py, data, |data_sl, ntime, nseries, s_sl, var_sl, slopes_sl| {
-        rs_mk_score_var_sen_batch(
-            data_sl,
-            ntime,
-            nseries,
-            modified != 0,
-            s_sl,
-            var_sl,
-            slopes_sl,
-        )
-    })
+) -> PyResult<PyF64Triple> {
+    run_3_out_batch(
+        py,
+        data,
+        |data_sl, ntime, nseries, s_sl, var_sl, slopes_sl| {
+            rs_mk_score_var_sen_batch(
+                data_sl,
+                ntime,
+                nseries,
+                modified != 0,
+                s_sl,
+                var_sl,
+                slopes_sl,
+            )
+        },
+    )
 }
 
 #[pyfunction]
@@ -432,10 +441,16 @@ fn mk_yue_wang_score_var_sen_batch<'py>(
     py: Python<'py>,
     data: &Bound<'py, PyAny>,
     lag: i32,
-) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
-    run_3_out_batch(py, data, |data_sl, ntime, nseries, s_sl, var_sl, slopes_sl| {
-        rs_mk_yue_wang_score_var_sen_batch(data_sl, ntime, nseries, lag, s_sl, var_sl, slopes_sl)
-    })
+) -> PyResult<PyF64Triple> {
+    run_3_out_batch(
+        py,
+        data,
+        |data_sl, ntime, nseries, s_sl, var_sl, slopes_sl| {
+            rs_mk_yue_wang_score_var_sen_batch(
+                data_sl, ntime, nseries, lag, s_sl, var_sl, slopes_sl,
+            )
+        },
+    )
 }
 
 #[pyfunction]
@@ -444,12 +459,16 @@ fn mk_hamed_rao_score_var_sen_batch<'py>(
     data: &Bound<'py, PyAny>,
     interval: f64,
     lag: i32,
-) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
-    run_3_out_batch(py, data, |data_sl, ntime, nseries, s_sl, var_sl, slopes_sl| {
-        rs_mk_hamed_rao_score_var_sen_batch(
-            data_sl, ntime, nseries, interval, lag, s_sl, var_sl, slopes_sl,
-        )
-    })
+) -> PyResult<PyF64Triple> {
+    run_3_out_batch(
+        py,
+        data,
+        |data_sl, ntime, nseries, s_sl, var_sl, slopes_sl| {
+            rs_mk_hamed_rao_score_var_sen_batch(
+                data_sl, ntime, nseries, interval, lag, s_sl, var_sl, slopes_sl,
+            )
+        },
+    )
 }
 
 enum ExtractedFloatArray<'py> {
@@ -503,7 +522,7 @@ fn borrow_typed_span<'a, 'py, T: numpy::Element>(
         .and_then(|v| usize::try_from(v).ok())
         .ok_or_else(|| PyValueError::new_err("array span length overflow"))?;
     let data_ptr = arr.data();
-    if (data_ptr as usize) % std::mem::align_of::<T>() != 0 {
+    if !(data_ptr as usize).is_multiple_of(std::mem::align_of::<T>()) {
         return Err(PyValueError::new_err("array data pointer is unaligned"));
     }
     // SAFETY:

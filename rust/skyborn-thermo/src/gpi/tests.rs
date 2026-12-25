@@ -1,24 +1,51 @@
+#![allow(clippy::excessive_precision)]
+
 use std::mem::MaybeUninit;
 
 use super::*;
 
 const REF_PRESSURE: [f32; 31] = [
     1000.0, 975.0, 950.0, 925.0, 900.0, 875.0, 850.0, 825.0, 800.0, 775.0, 750.0, 725.0, 700.0,
-    650.0, 600.0, 550.0, 500.0, 450.0, 400.0, 350.0, 300.0, 250.0, 200.0, 150.0, 100.0, 70.0,
-    50.0, 40.0, 30.0, 20.0, 10.0,
+    650.0, 600.0, 550.0, 500.0, 450.0, 400.0, 350.0, 300.0, 250.0, 200.0, 150.0, 100.0, 70.0, 50.0,
+    40.0, 30.0, 20.0, 10.0,
 ];
 const REF_TEMPERATURE: [f32; 31] = [
-    293.88763, 291.75888, 291.1573, 293.55966, 294.65005, 294.286, 293.2548, 291.79144,
-    290.23657, 288.49313, 286.61826, 284.711, 282.7347, 278.97507, 275.20212, 271.2525,
-    267.10474, 262.72827, 257.18222, 250.52026, 242.07008, 231.6812, 218.98672, 205.27437,
-    194.63583, 198.26859, 206.55276, 210.16296, 214.18282, 220.24586, 230.28867,
+    293.88763, 291.75888, 291.1573, 293.55966, 294.65005, 294.286, 293.2548, 291.79144, 290.23657,
+    288.49313, 286.61826, 284.711, 282.7347, 278.97507, 275.20212, 271.2525, 267.10474, 262.72827,
+    257.18222, 250.52026, 242.07008, 231.6812, 218.98672, 205.27437, 194.63583, 198.26859,
+    206.55276, 210.16296, 214.18282, 220.24586, 230.28867,
 ];
 const REF_MIXING_RATIO: [f32; 31] = [
-    1.3553351e-02, 1.3145609e-02, 1.1686340e-02, 9.6715530e-03, 9.8413313e-03, 9.4759287e-03,
-    9.3629621e-03, 9.3664555e-03, 9.0157352e-03, 8.8141104e-03, 8.6447019e-03, 8.1797363e-03,
-    7.4918712e-03, 6.0313386e-03, 4.6655103e-03, 3.5558715e-03, 2.3869141e-03, 1.4301763e-03,
-    8.4419337e-04, 4.0377824e-04, 2.0452886e-04, 1.0052809e-04, 4.0650654e-05, 9.5531608e-06,
-    3.0853794e-06, 2.7602934e-06, 2.5137867e-06, 2.5053700e-06, 2.5645911e-06, 2.6952043e-06,
+    1.3553351e-02,
+    1.3145609e-02,
+    1.1686340e-02,
+    9.6715530e-03,
+    9.8413313e-03,
+    9.4759287e-03,
+    9.3629621e-03,
+    9.3664555e-03,
+    9.0157352e-03,
+    8.8141104e-03,
+    8.6447019e-03,
+    8.1797363e-03,
+    7.4918712e-03,
+    6.0313386e-03,
+    4.6655103e-03,
+    3.5558715e-03,
+    2.3869141e-03,
+    1.4301763e-03,
+    8.4419337e-04,
+    4.0377824e-04,
+    2.0452886e-04,
+    1.0052809e-04,
+    4.0650654e-05,
+    9.5531608e-06,
+    3.0853794e-06,
+    2.7602934e-06,
+    2.5137867e-06,
+    2.5053700e-06,
+    2.5645911e-06,
+    2.6952043e-06,
     2.8689381e-06,
 ];
 
@@ -106,16 +133,7 @@ fn test_gridded_3d_cold_and_missing_parity() {
     let mut min_p = vec![0.0_f32; nlat * nlon];
     let mut max_w = vec![0.0_f32; nlat * nlon];
     let err = calculate_pi_gridded_with_missing_into(
-        &sst,
-        &psl,
-        &p,
-        &temp,
-        &mixr,
-        nlat,
-        nlon,
-        num_levels,
-        &mut min_p,
-        &mut max_w,
+        &sst, &psl, &p, &temp, &mixr, nlat, nlon, num_levels, &mut min_p, &mut max_w,
     )
     .unwrap();
     assert_eq!(err, 1);
@@ -129,16 +147,7 @@ fn test_gridded_3d_cold_and_missing_parity() {
     // All-cold grid still reports error_flag == 1
     let cold_sst = vec![270.0_f32; nlat * nlon];
     let cold_err = calculate_pi_gridded_data_into(
-        &cold_sst,
-        &psl,
-        &p,
-        &temp,
-        &mixr,
-        nlat,
-        nlon,
-        num_levels,
-        &mut min_p,
-        &mut max_w,
+        &cold_sst, &psl, &p, &temp, &mixr, nlat, nlon, num_levels, &mut min_p, &mut max_w,
     )
     .unwrap();
     assert_eq!(cold_err, 1);
@@ -213,7 +222,9 @@ fn test_4d_parallel_matches_single_profile() {
 fn test_cape_jmin_ignores_levels_below_parcel() {
     let p = [1000.0_f32, 950.0, 925.0, 850.0, 700.0, 500.0, 300.0, 150.0];
     let t_base = [298.0_f32, 294.0, 291.5, 286.0, 275.0, 256.0, 230.0, 204.0];
-    let q_base = [0.016_f32, 0.014, 0.013, 0.010, 0.006, 0.002, 0.0003, 0.00002];
+    let q_base = [
+        0.016_f32, 0.014, 0.013, 0.010, 0.006, 0.002, 0.0003, 0.00002,
+    ];
 
     let mut t_pert = t_base;
     let mut q_pert = q_base;
@@ -316,6 +327,7 @@ fn test_c_order_matches_f_order_3d_and_4d() {
         for i in 0..nlat {
             let col_f = j * nlat + i;
             let pt_c = i * nlon + j;
+            // SAFETY: Both 3D GPI buffers were initialized by the preceding calls.
             unsafe {
                 assert_eq!(mp_3f[col_f].assume_init(), mp_3c[pt_c].assume_init());
                 assert_eq!(mw_3f[col_f].assume_init(), mw_3c[pt_c].assume_init());
@@ -424,6 +436,7 @@ fn test_c_order_matches_f_order_3d_and_4d() {
             for t in 0..num_times {
                 let idx_f = col_f * num_times + t;
                 let idx_c = t * n_plane + pt_c;
+                // SAFETY: Both 4D GPI buffers were initialized by the preceding calls.
                 unsafe {
                     assert_eq!(mp_4f[idx_f].assume_init(), mp_4c[idx_c].assume_init());
                     assert_eq!(mw_4f[idx_f].assume_init(), mw_4c[idx_c].assume_init());

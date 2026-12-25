@@ -15,9 +15,7 @@ pub use grid::{
     most_unstable_parcel_grid_with_order, mucape_grid_into_uninit, mucape_grid_with_order,
     parcel_profile_grid_into_uninit, parcel_profile_grid_with_order,
 };
-pub use profile::{
-    cape_profile, most_unstable_parcel, mucape_profile, parcel_profile_into_uninit,
-};
+pub use profile::{cape_profile, most_unstable_parcel, mucape_profile, parcel_profile_into_uninit};
 
 pub(super) const STACK_LEVELS: usize = crate::common::INLINE_LEVELS;
 

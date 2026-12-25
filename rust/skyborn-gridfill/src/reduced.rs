@@ -164,10 +164,7 @@ impl ReducedGridFillPlan {
                 mask.len()
             ));
         }
-        let norm_mask: Vec<i32> = mask[..npoints]
-            .iter()
-            .map(|&m| i32::from(m != 0))
-            .collect();
+        let norm_mask: Vec<i32> = mask[..npoints].iter().map(|&m| i32::from(m != 0)).collect();
         let gap_radius = compute_gap_radius_reduced(&norm_mask, pl);
 
         let mut area_full = Vec::with_capacity(nlat);
@@ -203,28 +200,25 @@ impl ReducedGridFillPlan {
         let mut sym_edges: Vec<HashMap<usize, f64>> = vec![HashMap::new(); n_missing];
         let mut ring_of = vec![0usize; npoints];
         for j in 0..nlat {
-            for idx in offsets[j]..offsets[j + 1] {
-                ring_of[idx] = j;
-            }
+            ring_of[offsets[j]..offsets[j + 1]].fill(j);
         }
 
-        let add_half_edge =
-            |u_m: usize,
-             v_idx: usize,
-             w_uv: f64,
-             sym_edges: &mut [HashMap<usize, f64>],
-             sor_adj: &mut [Vec<usize>]| {
-                if w_uv <= 0.0 || v_idx == missing_cells[u_m] {
-                    return;
-                }
-                *sym_edges[u_m].entry(v_idx).or_insert(0.0) += 0.5 * w_uv;
-                let v_m = cell_to_missing[v_idx];
-                if v_m < n_missing {
-                    sor_adj[u_m].push(v_m);
-                    sor_adj[v_m].push(u_m);
-                    *sym_edges[v_m].entry(missing_cells[u_m]).or_insert(0.0) += 0.5 * w_uv;
-                }
-            };
+        let add_half_edge = |u_m: usize,
+                             v_idx: usize,
+                             w_uv: f64,
+                             sym_edges: &mut [HashMap<usize, f64>],
+                             sor_adj: &mut [Vec<usize>]| {
+            if w_uv <= 0.0 || v_idx == missing_cells[u_m] {
+                return;
+            }
+            *sym_edges[u_m].entry(v_idx).or_insert(0.0) += 0.5 * w_uv;
+            let v_m = cell_to_missing[v_idx];
+            if v_m < n_missing {
+                sor_adj[u_m].push(v_m);
+                sor_adj[v_m].push(u_m);
+                *sym_edges[v_m].entry(missing_cells[u_m]).or_insert(0.0) += 0.5 * w_uv;
+            }
+        };
 
         for (u_m, node) in nodes.iter().enumerate() {
             let ks = k_scale[node.row];
@@ -321,10 +315,8 @@ impl ReducedGridFillPlan {
         let mut ksym_nbr_w = Vec::new();
         ksym_row_ptr.push(0usize);
         for m_id in 0..n_missing {
-            let mut entries: Vec<(usize, f64)> = sym_edges[m_id]
-                .iter()
-                .map(|(&idx, &w)| (idx, w))
-                .collect();
+            let mut entries: Vec<(usize, f64)> =
+                sym_edges[m_id].iter().map(|(&idx, &w)| (idx, w)).collect();
             entries.sort_unstable_by_key(|&(idx, _)| idx);
             let mut diag = 0.0_f64;
             for (nbr_idx, w) in entries {
@@ -467,7 +459,9 @@ impl ReducedGridFillPlan {
         opts.method.validate()?;
         if let Some(om) = opts.omega {
             if !om.is_finite() || om <= 0.0 || om >= 2.0 {
-                return Err(format!("relaxation parameter omega must lie in (0, 2), got {om}"));
+                return Err(format!(
+                    "relaxation parameter omega must lie in (0, 2), got {om}"
+                ));
             }
         }
         Ok(())
@@ -718,14 +712,12 @@ impl ReducedGridFillPlan {
         }
 
         let u_bg = match opts.method {
-            FillMethod::Screened { .. } => {
-                Some(compute_zonal_background_reduced(
-                    work,
-                    &self.mask,
-                    &self.offsets,
-                    global_mean,
-                ))
-            }
+            FillMethod::Screened { .. } => Some(compute_zonal_background_reduced(
+                work,
+                &self.mask,
+                &self.offsets,
+                global_mean,
+            )),
             _ => None,
         };
 
@@ -763,7 +755,13 @@ impl ReducedGridFillPlan {
     }
 
     #[inline]
-    fn node_target(&self, node: &ReducedNode, work: &[f64], inv_l2: f64, u_bg: Option<&[f64]>) -> f64 {
+    fn node_target(
+        &self,
+        node: &ReducedNode,
+        work: &[f64],
+        inv_l2: f64,
+        u_bg: Option<&[f64]>,
+    ) -> f64 {
         let base_target = node.wew * (work[node.w_idx] + work[node.e_idx])
             + node.wn0 * work[node.n0]
             + node.wn1 * work[node.n1]
@@ -919,13 +917,12 @@ impl ReducedGridFillPlan {
             }
             FillMethod::Screened { length_scale_rad } => {
                 let inv_l2 = 1.0 / (length_scale_rad * length_scale_rad);
-                let bg = u_bg.expect("screened u_bg");
                 for m_id in 0..nm {
                     let row = self.nodes[m_id].row;
                     let s_j = self.area_full[row] * inv_l2;
                     s_diag[m_id] = s_j;
                     diag_m[m_id] = (self.ksym_diag[m_id] + s_j).max(1e-30);
-                    b_scr[m_id] = s_j * bg[row];
+                    b_scr[m_id] = u_bg.map_or(0.0, |bg| s_j * bg[row]);
                 }
             }
             FillMethod::Biharmonic => {
@@ -952,7 +949,10 @@ impl ReducedGridFillPlan {
         let mut p_m = vec![0.0_f64; nm];
         let mut ap_m = vec![0.0_f64; nm];
 
-        let eval_op = |grid: &[f64], out_m: &mut [f64], aw_buf: &mut [f64], ksym_tmp: &mut [f64]| {
+        let eval_op = |grid: &[f64],
+                       out_m: &mut [f64],
+                       aw_buf: &mut [f64],
+                       ksym_tmp: &mut [f64]| {
             match method {
                 FillMethod::Harmonic => {
                     self.apply_ksym(grid, out_m);
@@ -981,28 +981,22 @@ impl ReducedGridFillPlan {
             }
         };
 
-        let compute_res = |work: &[f64],
-                           r_m: &mut [f64],
-                           aw_buf: &mut [f64],
-                           ksym_tmp: &mut [f64]|
-         -> f64 {
-            eval_op(work, r_m, aw_buf, ksym_tmp);
-            let mut abs_res = 0.0_f64;
-            for m_id in 0..nm {
-                let r = b_scr[m_id] - r_m[m_id];
-                r_m[m_id] = r;
-                let nr = (r / diag_m[m_id]).abs();
-                if nr > abs_res {
-                    abs_res = nr;
+        let compute_res =
+            |work: &[f64], r_m: &mut [f64], aw_buf: &mut [f64], ksym_tmp: &mut [f64]| -> f64 {
+                eval_op(work, r_m, aw_buf, ksym_tmp);
+                let mut abs_res = 0.0_f64;
+                for m_id in 0..nm {
+                    let r = b_scr[m_id] - r_m[m_id];
+                    r_m[m_id] = r;
+                    let nr = (r / diag_m[m_id]).abs();
+                    if nr > abs_res {
+                        abs_res = nr;
+                    }
                 }
-            }
-            abs_res
-        };
+                abs_res
+            };
 
-        let use_ssor = matches!(
-            method,
-            FillMethod::Harmonic | FillMethod::Screened { .. }
-        );
+        let use_ssor = matches!(method, FillMethod::Harmonic | FillMethod::Screened { .. });
         let apply_precond = |r_m: &[f64], z_m: &mut [f64]| {
             if !use_ssor {
                 for m_id in 0..nm {
@@ -1115,7 +1109,7 @@ impl ReducedGridFillPlan {
             du_inf = alpha_cg.abs() * max_p;
             abs_residual = max_nr;
 
-            let refreshed = if iter % 50 == 0 || abs_residual <= tol_target {
+            let refreshed = if iter.is_multiple_of(50) || abs_residual <= tol_target {
                 abs_residual = compute_res(work, &mut r_m, &mut aw_buf, &mut ksym_tmp);
                 true
             } else {
@@ -1202,7 +1196,9 @@ pub fn reduced_gaussian_fill_batch<T: GridFillFloat>(
     opts.method.validate()?;
     if let Some(om) = opts.omega {
         if !om.is_finite() || om <= 0.0 || om >= 2.0 {
-            return Err(format!("relaxation parameter omega must lie in (0, 2), got {om}"));
+            return Err(format!(
+                "relaxation parameter omega must lie in (0, 2), got {om}"
+            ));
         }
     }
     let nlat = pl.len();
@@ -1227,8 +1223,7 @@ pub fn reduced_gaussian_fill_batch<T: GridFillFloat>(
             return Err("masks buffer shorter than nt * sum(pl)".to_string());
         }
         let first_m = &m[..npoints];
-        let all_shared =
-            nt == 1 || (1..nt).all(|k| &m[k * npoints..(k + 1) * npoints] == first_m);
+        let all_shared = nt == 1 || (1..nt).all(|k| &m[k * npoints..(k + 1) * npoints] == first_m);
         if all_shared {
             let plan = ReducedGridFillPlan::new(pl, colat_rad, first_m)?;
             return plan.fill_batch(grids, nt, opts);
@@ -1257,11 +1252,8 @@ pub fn reduced_gaussian_fill_batch<T: GridFillFloat>(
                 .zip(infos.iter_mut())
                 .enumerate()
             {
-                let plan = ReducedGridFillPlan::new(
-                    pl,
-                    colat_rad,
-                    &m[k * npoints..(k + 1) * npoints],
-                )?;
+                let plan =
+                    ReducedGridFillPlan::new(pl, colat_rad, &m[k * npoints..(k + 1) * npoints])?;
                 *dst = plan.fill_slice(g_slice, opts)?;
             }
         }

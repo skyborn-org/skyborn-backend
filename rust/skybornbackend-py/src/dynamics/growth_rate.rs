@@ -26,7 +26,7 @@ impl<'py> F64Seq<'py> {
     #[inline]
     fn as_slice(&self) -> &[f64] {
         match self {
-            Self::Borrowed(a) => a.as_slice().expect("validated 1D C-contiguous"),
+            Self::Borrowed(a) => a.as_slice().unwrap_or(&[]),
             Self::Owned(v) => v.as_slice(),
         }
     }
@@ -90,17 +90,13 @@ impl<'py> F64Mat2D<'py> {
     fn as_view(&self) -> ProfileMatrixView<'_> {
         match self {
             Self::BorrowedF { arr, shape } => ProfileMatrixView {
-                data: arr
-                    .as_array()
-                    .reversed_axes()
-                    .to_slice()
-                    .expect("validated F-contiguous"),
+                data: arr.as_array().reversed_axes().to_slice().unwrap_or(&[]),
                 nlev: shape.0,
                 nprofile: shape.1,
                 is_f_order: true,
             },
             Self::BorrowedC { arr, shape } => ProfileMatrixView {
-                data: arr.as_slice().expect("validated C-contiguous"),
+                data: arr.as_slice().unwrap_or(&[]),
                 nlev: shape.0,
                 nprofile: shape.1,
                 is_f_order: false,
@@ -246,6 +242,8 @@ fn dbaroc_growth_rate_1d<'py>(
     .map_err(PyValueError::new_err)
 }
 
+type GrowthRateOut = (Py<PyArray1<f64>>, Py<PyArray1<i32>>);
+
 /// Compute batched Chemke-style baroclinic growth rates across multiple profiles
 /// and return `(growth, ier)` NumPy arrays.
 #[pyfunction]
@@ -263,7 +261,7 @@ fn dbaroc_growth_rate_profiles<'py>(
     wavenumber_mode: i32,
     wavenumber_count: i32,
     zonal_length: &Bound<'py, PyAny>,
-) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<i32>>)> {
+) -> PyResult<GrowthRateOut> {
     let u_mat = extract_f64_2d(py, u_input, "u_input")?;
     let temp_mat = extract_f64_2d(py, temperature_input, "temperature_input")?;
     let source_p_v = extract_f64_1d(py, source_pressure, "source_pressure")?;
@@ -304,18 +302,23 @@ fn dbaroc_growth_rate_profiles<'py>(
 
     // SAFETY: `rs_dbaroc_growth_rate_profiles_layout_uninit` initializes every element in
     // `0..nprofile` on `Ok(())`.
-    let growth_arr = unsafe { PyArray1::<f64>::new(py, [nprofile], false) };
-    let ier_arr = unsafe { PyArray1::<i32>::new(py, [nprofile], false) };
+    let (growth_arr, ier_arr) = unsafe {
+        (
+            PyArray1::<f64>::new(py, [nprofile], false),
+            PyArray1::<i32>::new(py, [nprofile], false),
+        )
+    };
 
     if nprofile > 0 {
-        let growth_raw = unsafe {
-            std::slice::from_raw_parts_mut(
-                growth_arr.data() as *mut MaybeUninit<f64>,
-                nprofile,
+        // SAFETY: `growth_arr` and `ier_arr` were just allocated with `nprofile` elements.
+        let (growth_raw, ier_raw) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(
+                    growth_arr.data() as *mut MaybeUninit<f64>,
+                    nprofile,
+                ),
+                std::slice::from_raw_parts_mut(ier_arr.data() as *mut MaybeUninit<i32>, nprofile),
             )
-        };
-        let ier_raw = unsafe {
-            std::slice::from_raw_parts_mut(ier_arr.data() as *mut MaybeUninit<i32>, nprofile)
         };
         let nw = usize::try_from(wavenumber_count).unwrap_or(0).max(1);
         let work_elems = nprofile

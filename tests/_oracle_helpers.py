@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 
 import numpy as np
@@ -11,13 +12,17 @@ import pytest
 
 def find_legacy_so(rel_glob: str) -> Path | None:
     """Locate pre-migration v0.1.0 extension in installed site-packages, if present."""
-    for base in [
-        Path("/Users/suqianye/Python/envs/skyborn/lib"),
-    ]:
-        matches = sorted(base.glob(f"python*/site-packages/skybornbackend/{rel_glob}"))
-        if matches:
-            return matches[0]
-    return None
+    oracle_lib = os.environ.get("SKYBORN_LEGACY_ORACLE_LIB", "").strip()
+    if not oracle_lib:
+        return None
+    base = Path(oracle_lib)
+    if not base.is_dir():
+        return None
+    matches = sorted(base.glob(f"python*/site-packages/skybornbackend/{rel_glob}"))
+    if matches:
+        return matches[0]
+    direct = sorted(base.glob(rel_glob))
+    return direct[0] if direct else None
 
 
 def load_oracle(rel_glob: str):

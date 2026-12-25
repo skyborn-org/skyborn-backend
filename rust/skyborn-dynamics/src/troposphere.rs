@@ -33,7 +33,9 @@ const STD_G: f64 = 980.665;
 const STD_R: f64 = 83_143_200.0 / 28.9644;
 const HBASE: [f64; 8] = [0.0, 1.1e4, 2.0e4, 3.2e4, 4.7e4, 5.1e4, 7.1e4, 84_852.0];
 const GRAD: [f64; 8] = [-0.0065, 0.0, 0.001, 0.0028, 0.0, -0.0028, -0.002, 0.0];
-const ABST: [f64; 8] = [288.15, 216.65, 216.65, 228.65, 270.65, 270.65, 214.65, 186.95];
+const ABST: [f64; 8] = [
+    288.15, 216.65, 216.65, 228.65, 270.65, 270.65, 214.65, 186.95,
+];
 const PB: [f64; 9] = [
     1013.25,
     0.226_320_64e3,
@@ -1011,8 +1013,8 @@ pub fn tropopause_grid_2d(
     success: &mut [bool],
 ) -> Result<(), String> {
     tropopause_grid_2d_impl(
-        nspatial, nlev, pfull, tfull_f, tmsg, lapsec, punit, ptrop_hpa, htrop_m, itrop,
-        lapse_rate, success,
+        nspatial, nlev, pfull, tfull_f, tmsg, lapsec, punit, ptrop_hpa, htrop_m, itrop, lapse_rate,
+        success,
     )
 }
 
@@ -1034,8 +1036,8 @@ pub fn tropopause_grid_2d_uninit(
     success: &mut [MaybeUninit<bool>],
 ) -> Result<(), String> {
     tropopause_grid_2d_impl(
-        nspatial, nlev, pfull, tfull_f, tmsg, lapsec, punit, ptrop_hpa, htrop_m, itrop,
-        lapse_rate, success,
+        nspatial, nlev, pfull, tfull_f, tmsg, lapsec, punit, ptrop_hpa, htrop_m, itrop, lapse_rate,
+        success,
     )
 }
 
@@ -1060,8 +1062,8 @@ pub fn tropopause_grid_3d(
         .checked_mul(nlon)
         .ok_or_else(|| "grid size overflow".to_string())?;
     tropopause_grid_2d_impl(
-        nspatial, nlev, pfull, tfull_f, tmsg, lapsec, punit, ptrop_hpa, htrop_m, itrop,
-        lapse_rate, success,
+        nspatial, nlev, pfull, tfull_f, tmsg, lapsec, punit, ptrop_hpa, htrop_m, itrop, lapse_rate,
+        success,
     )
 }
 
@@ -1087,8 +1089,8 @@ pub fn tropopause_grid_3d_uninit(
         .checked_mul(nlon)
         .ok_or_else(|| "grid size overflow".to_string())?;
     tropopause_grid_2d_impl(
-        nspatial, nlev, pfull, tfull_f, tmsg, lapsec, punit, ptrop_hpa, htrop_m, itrop,
-        lapse_rate, success,
+        nspatial, nlev, pfull, tfull_f, tmsg, lapsec, punit, ptrop_hpa, htrop_m, itrop, lapse_rate,
+        success,
     )
 }
 
@@ -1170,13 +1172,8 @@ pub fn tropopause_grid_2d_c_order_uninit(
         let mut scratch = TropopauseScratch::with_capacity(nlev);
         for idx in 0..nspatial {
             let off = idx * nlev;
-            let res = prep.eval_profile(
-                &tfull_c[off..off + nlev],
-                tmsg,
-                lapsec,
-                punit,
-                &mut scratch,
-            );
+            let res =
+                prep.eval_profile(&tfull_c[off..off + nlev], tmsg, lapsec, punit, &mut scratch);
             ptrop_hpa[idx].write(res.ptrop_hpa);
             htrop_m[idx].write(res.htrop_m);
             itrop[idx].write(res.itrop);
@@ -1733,12 +1730,16 @@ mod tests {
 
         let mut t4 = vec![0.0; nspatial * nlev * ntime];
         for t_idx in 0..ntime {
-            for k in 0..nlev {
+            for (k, &t1_val) in t1.iter().enumerate() {
                 for j in 0..nlon {
                     for i in 0..nlat {
                         let idx = i + j * nlat;
                         let off = t_idx * nspatial * nlev + k * nspatial + idx;
-                        t4[off] = if idx % 7 == 0 && k == 3 { -999.0 } else { t1[k] };
+                        t4[off] = if idx % 7 == 0 && k == 3 {
+                            -999.0
+                        } else {
+                            t1_val
+                        };
                     }
                 }
             }
@@ -1751,8 +1752,8 @@ mod tests {
         let mut s4 = vec![false; nspatial * ntime];
 
         tropopause_grid_4d(
-            nlat, nlon, nlev, ntime, &p, &t4, -999.0, 2.0, 0, &mut p4, &mut h4, &mut i4,
-            &mut l4, &mut s4,
+            nlat, nlon, nlev, ntime, &p, &t4, -999.0, 2.0, 0, &mut p4, &mut h4, &mut i4, &mut l4,
+            &mut s4,
         )
         .unwrap();
 
@@ -1810,10 +1811,10 @@ mod tests {
         let mut t_f64 = vec![0.0_f64; outer * nlev * inner];
         let mut t_f32 = vec![0.0_f32; outer * nlev * inner];
         for o in 0..outer {
-            for k in 0..nlev {
+            for (k, &t1_val) in t1.iter().enumerate() {
                 for j in 0..inner {
                     let off = (o * nlev + k) * inner + j;
-                    let v = if j % 9 == 0 && k == 2 { -999.0 } else { t1[k] };
+                    let v = if j % 9 == 0 && k == 2 { -999.0 } else { t1_val };
                     t_f64[off] = v;
                     t_f32[off] = v as f32;
                 }
@@ -1826,8 +1827,8 @@ mod tests {
         let mut l64 = vec![MaybeUninit::uninit(); n_out];
         let mut s64 = vec![MaybeUninit::uninit(); n_out];
         tropopause_grid_c_order_uninit(
-            outer, nlev, inner, &p, &t_f64, -999.0, 2.0, 0, &mut p64, &mut h64, &mut i64,
-            &mut l64, &mut s64,
+            outer, nlev, inner, &p, &t_f64, -999.0, 2.0, 0, &mut p64, &mut h64, &mut i64, &mut l64,
+            &mut s64,
         )
         .unwrap();
 
@@ -1844,8 +1845,9 @@ mod tests {
 
         for idx in 0..n_out {
             let j = idx % inner;
+            // SAFETY: `tropopause_grid_c_order_uninit` initialized all `n_out` output elements.
             unsafe {
-                if j % 9 == 0 {
+                if j.is_multiple_of(9) {
                     assert!(!s64[idx].assume_init());
                     assert!(!s32[idx].assume_init());
                     assert_eq!(i64[idx].assume_init(), -999);
@@ -1874,11 +1876,23 @@ mod tests {
         let mut l_last = vec![MaybeUninit::uninit(); outer2];
         let mut s_last = vec![MaybeUninit::uninit(); outer2];
         tropopause_grid_c_order_uninit(
-            outer2, nlev, 1, &p, &t_last, -999.0, 2.0, 0, &mut p_last, &mut h_last, &mut i_last,
-            &mut l_last, &mut s_last,
+            outer2,
+            nlev,
+            1,
+            &p,
+            &t_last,
+            -999.0,
+            2.0,
+            0,
+            &mut p_last,
+            &mut h_last,
+            &mut i_last,
+            &mut l_last,
+            &mut s_last,
         )
         .unwrap();
         for o in 0..outer2 {
+            // SAFETY: `tropopause_grid_c_order_uninit` initialized all `outer2` output elements.
             unsafe {
                 assert!(s_last[o].assume_init());
                 assert!((p_last[o].assume_init() - ref_res.ptrop_hpa).abs() < 1e-4);

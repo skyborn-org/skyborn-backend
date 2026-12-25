@@ -56,7 +56,9 @@ pub fn conservative_latitude_weights(src_lat: &[f64], tgt_lat: &[f64]) -> Result
         return Err("latitude coordinate arrays must not be empty".to_string());
     }
     if !is_strictly_increasing(src_lat) || !is_strictly_increasing(tgt_lat) {
-        return Err("conservative_latitude_weights requires strictly increasing coordinates".to_string());
+        return Err(
+            "conservative_latitude_weights requires strictly increasing coordinates".to_string(),
+        );
     }
 
     let mut src_bounds = Vec::with_capacity(nsrc + 1);
@@ -617,13 +619,26 @@ fn pass2_nonan<S: F64OutSlot>(
                         let d1 = ls1 * lat_s;
                         let d2 = ls2 * lat_s;
                         let d3 = ls3 * lat_s;
-                        out_rows[d_base + lane].put(if d0 > 0.0 { c0[lane] / d0 } else { f64::NAN });
-                        out_rows[d_base + ntgt_lat + lane]
-                            .put(if d1 > 0.0 { c1[lane] / d1 } else { f64::NAN });
-                        out_rows[d_base + 2 * ntgt_lat + lane]
-                            .put(if d2 > 0.0 { c2[lane] / d2 } else { f64::NAN });
-                        out_rows[d_base + 3 * ntgt_lat + lane]
-                            .put(if d3 > 0.0 { c3[lane] / d3 } else { f64::NAN });
+                        out_rows[d_base + lane].put(if d0 > 0.0 {
+                            c0[lane] / d0
+                        } else {
+                            f64::NAN
+                        });
+                        out_rows[d_base + ntgt_lat + lane].put(if d1 > 0.0 {
+                            c1[lane] / d1
+                        } else {
+                            f64::NAN
+                        });
+                        out_rows[d_base + 2 * ntgt_lat + lane].put(if d2 > 0.0 {
+                            c2[lane] / d2
+                        } else {
+                            f64::NAN
+                        });
+                        out_rows[d_base + 3 * ntgt_lat + lane].put(if d3 > 0.0 {
+                            c3[lane] / d3
+                        } else {
+                            f64::NAN
+                        });
                     }
                     j += NR;
                 }
@@ -641,14 +656,26 @@ fn pass2_nonan<S: F64OutSlot>(
                     }
                     let lat_s = lat_sums[j];
                     let d_base = local_i * ntgt_lat + j;
-                    out_rows[d_base]
-                        .put(if ls0 * lat_s > 0.0 { c0 / (ls0 * lat_s) } else { f64::NAN });
-                    out_rows[d_base + ntgt_lat]
-                        .put(if ls1 * lat_s > 0.0 { c1 / (ls1 * lat_s) } else { f64::NAN });
-                    out_rows[d_base + 2 * ntgt_lat]
-                        .put(if ls2 * lat_s > 0.0 { c2 / (ls2 * lat_s) } else { f64::NAN });
-                    out_rows[d_base + 3 * ntgt_lat]
-                        .put(if ls3 * lat_s > 0.0 { c3 / (ls3 * lat_s) } else { f64::NAN });
+                    out_rows[d_base].put(if ls0 * lat_s > 0.0 {
+                        c0 / (ls0 * lat_s)
+                    } else {
+                        f64::NAN
+                    });
+                    out_rows[d_base + ntgt_lat].put(if ls1 * lat_s > 0.0 {
+                        c1 / (ls1 * lat_s)
+                    } else {
+                        f64::NAN
+                    });
+                    out_rows[d_base + 2 * ntgt_lat].put(if ls2 * lat_s > 0.0 {
+                        c2 / (ls2 * lat_s)
+                    } else {
+                        f64::NAN
+                    });
+                    out_rows[d_base + 3 * ntgt_lat].put(if ls3 * lat_s > 0.0 {
+                        c3 / (ls3 * lat_s)
+                    } else {
+                        f64::NAN
+                    });
                     j += 1;
                 }
                 local_i += 4;
@@ -1095,7 +1122,8 @@ fn bilinear_regrid_nd_impl<S: F64OutSlot>(
         || !is_strictly_increasing(tgt_lat)
     {
         return Err(
-            "bilinear_regrid requires strictly increasing source and target coordinates".to_string(),
+            "bilinear_regrid requires strictly increasing source and target coordinates"
+                .to_string(),
         );
     }
 
@@ -1402,7 +1430,10 @@ mod tests {
             out
         };
 
-        for (name, (wx, wl)) in [("sparse", (wx_sparse, wl_sparse)), ("dense", (wx_dense, wl_dense))] {
+        for (name, (wx, wl)) in [
+            ("sparse", (wx_sparse, wl_sparse)),
+            ("dense", (wx_dense, wl_dense)),
+        ] {
             let expected = naive(&field, &wx, &wl);
             let mut got = vec![0.0_f64; expected.len()];
             conservative_regrid(

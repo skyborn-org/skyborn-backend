@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import importlib.util
 import math
-from pathlib import Path
 
 import numpy as np
 import pytest
+from _oracle_helpers import load_oracle as _load_oracle
 from skybornbackend._backend_rs import mann_kendall as rs_mk
 
 from skybornbackend.calc.mann_kendall import mann_kendall_core as mk_core
@@ -18,29 +17,6 @@ from skybornbackend.calc.mann_kendall.mann_kendall_core import (
 )
 
 Z_CRIT_05 = 1.959963984540054
-
-
-def _find_legacy_so(rel_glob: str) -> Path | None:
-    """Locate pre-migration v0.1.0 extension in installed site-packages, if present."""
-    for base in [
-        Path("/Users/suqianye/Python/envs/skyborn/lib"),
-    ]:
-        matches = sorted(base.glob(f"python*/site-packages/skybornbackend/{rel_glob}"))
-        if matches:
-            return matches[0]
-    return None
-
-
-def _load_oracle(rel_glob: str):
-    so_path = _find_legacy_so(rel_glob)
-    if so_path is None:
-        pytest.skip(f"Legacy oracle '{rel_glob}' not installed locally (CI environment)")
-    init_name = so_path.name.split(".", 1)[0]
-    spec = importlib.util.spec_from_file_location(init_name, str(so_path))
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def _assert_mk_tuple_close(got, expected, *, atol: float = 1e-13, rtol: float = 1e-13):

@@ -34,11 +34,7 @@ pub(super) fn population_std(vals: &[f64]) -> f64 {
 }
 
 #[inline]
-pub(super) fn linregress_uniform_x(
-    y: &[f64],
-    x_scale: f64,
-    std_x_scale: f64,
-) -> (f64, f64, f64) {
+pub(super) fn linregress_uniform_x(y: &[f64], x_scale: f64, std_x_scale: f64) -> (f64, f64, f64) {
     let n = y.len();
     let nf = n as f64;
     let x_mean = 0.5 * ((n - 1) as f64) * x_scale;
@@ -120,8 +116,9 @@ pub(super) fn median_from_slope_buf(slopes: &mut [f64], all_finite: bool) -> f64
     }
     let mid = nslopes / 2;
     if all_finite {
-        if nslopes % 2 == 0 {
-            let (left, upper_ref, _) = slopes.select_nth_unstable_by(mid, |&a, &b| cmp_no_nan(a, b));
+        if nslopes.is_multiple_of(2) {
+            let (left, upper_ref, _) =
+                slopes.select_nth_unstable_by(mid, |&a, &b| cmp_no_nan(a, b));
             let upper = *upper_ref;
             let mut lower = left[0];
             for &v in &left[1..] {
@@ -134,7 +131,7 @@ pub(super) fn median_from_slope_buf(slopes: &mut [f64], all_finite: bool) -> f64
             let (_, med_ref, _) = slopes.select_nth_unstable_by(mid, |&a, &b| cmp_no_nan(a, b));
             *med_ref
         }
-    } else if nslopes % 2 == 0 {
+    } else if nslopes.is_multiple_of(2) {
         let (left, upper_ref, _) = slopes.select_nth_unstable_by(mid, f64::total_cmp);
         let upper = *upper_ref;
         let mut lower = left[0];
@@ -336,25 +333,11 @@ pub(super) fn merge_sort_pairs_sample(
         return;
     }
     let mid = len / 2;
-    merge_sort_pairs_sample(
-        &mut seq[..mid],
-        &mut tmp[..mid],
-        targets,
-        cursor,
-        seen,
-        out,
-    );
+    merge_sort_pairs_sample(&mut seq[..mid], &mut tmp[..mid], targets, cursor, seen, out);
     if *cursor >= targets.len() {
         return;
     }
-    merge_sort_pairs_sample(
-        &mut seq[mid..],
-        &mut tmp[mid..],
-        targets,
-        cursor,
-        seen,
-        out,
-    );
+    merge_sort_pairs_sample(&mut seq[mid..], &mut tmp[mid..], targets, cursor, seen, out);
     if *cursor >= targets.len() {
         return;
     }
@@ -600,7 +583,14 @@ fn solve_single_rank_fresh(
     sub.ensure_fast(n, ngroups, max_len);
     sub.ys[..n].copy_from_slice(&parent.ys[..n]);
     sub.offsets[..ngroups + 1].copy_from_slice(&parent.offsets[..ngroups + 1]);
-    select_rank_range_fast(y_flat, ngroups, total_pairs, target_rank, target_rank, &mut sub)
+    select_rank_range_fast(
+        y_flat,
+        ngroups,
+        total_pairs,
+        target_rank,
+        target_rank,
+        &mut sub,
+    )
 }
 
 fn select_rank_range_fast(
@@ -838,7 +828,9 @@ fn select_rank_range_fast(
             }
             0.0
         } else {
-            scratch.cand_slopes.sort_unstable_by(|&a, &b| cmp_no_nan(a, b));
+            scratch
+                .cand_slopes
+                .sort_unstable_by(|&a, &b| cmp_no_nan(a, b));
             let slow_shrink = flips.saturating_mul(5) >= prev_flips.saturating_mul(4);
             let pick = if slow_shrink {
                 scratch.cand_slopes.len() / 2
@@ -984,8 +976,7 @@ pub(super) fn grouped_sen_slope_series(
             for lag in 1..group_count {
                 let factor = inv_lag[lag - 1];
                 for i in 0..(group_count - lag) {
-                    scratch.slope_work[idx] =
-                        (y[g + (i + lag) * p] - y[g + i * p]) * factor;
+                    scratch.slope_work[idx] = (y[g + (i + lag) * p] - y[g + i * p]) * factor;
                     idx += 1;
                 }
             }

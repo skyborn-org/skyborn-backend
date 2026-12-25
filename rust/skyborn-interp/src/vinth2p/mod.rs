@@ -138,7 +138,11 @@ fn lowest_bracketing_level_index(plevi: &[f64], is_ascending: bool) -> usize {
 }
 
 #[inline]
-fn locate_bracketing_level_ordered(plev_out: f64, plevi: &[f64], is_ascending: bool) -> Option<usize> {
+fn locate_bracketing_level_ordered(
+    plev_out: f64,
+    plevi: &[f64],
+    is_ascending: bool,
+) -> Option<usize> {
     let nlev = plevi.len();
     if nlev < 2 {
         return None;
@@ -600,7 +604,8 @@ fn interp_hybrid_column_with_bufs<S: ColumnSource, D: ColumnSink>(
         return;
     }
 
-    if ecmwf.is_none() && prep.order != OutputOrder::Unordered && intyp == 2 && !plevi_ln.is_empty() {
+    if ecmwf.is_none() && prep.order != OutputOrder::Unordered && intyp == 2 && !plevi_ln.is_empty()
+    {
         for k in 0..nlevo {
             let p_out = plevo_mb[k];
             let kp = if p_out > bottom_pressure {
@@ -666,13 +671,9 @@ fn interp_hybrid_column_with_bufs<S: ColumnSource, D: ColumnSink>(
                         psfc_mb,
                         ep.phis,
                     ),
-                    -1 => extrapolate_geopotential(
-                        ep.tbot,
-                        bottom_pressure,
-                        p_out,
-                        psfc_mb,
-                        ep.phis,
-                    ),
+                    -1 => {
+                        extrapolate_geopotential(ep.tbot, bottom_pressure, p_out, psfc_mb, ep.phis)
+                    }
                     _ => src.get_f64(bottom_idx),
                 };
                 sink.set_f64(k, val);
@@ -769,7 +770,13 @@ fn prepare_hybrid_pressure_vectors(
     let pure_top_count = hbcofb.iter().take_while(|&&b| b == 0.0).count();
     let pure_pressure_ln: Vec<f64> = scaled_a_mb[..pure_top_count]
         .iter()
-        .map(|&a_mb| if a_mb > 0.0 { fast_ln_f64_hp(a_mb) } else { 0.0 })
+        .map(|&a_mb| {
+            if a_mb > 0.0 {
+                fast_ln_f64_hp(a_mb)
+            } else {
+                0.0
+            }
+        })
         .collect();
     let plevo_mb: Vec<f64> = plevo.iter().map(|&p| p * 0.01).collect();
     let order = if plevo_mb.len() <= 1 || plevo_mb.windows(2).all(|w| w[0] <= w[1]) {

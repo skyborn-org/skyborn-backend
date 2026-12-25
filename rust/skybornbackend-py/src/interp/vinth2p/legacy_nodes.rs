@@ -20,8 +20,7 @@ use skyborn_interp::vinth2p::{
     vinth2p_ecmwf_nodes_corder_pa as rs_vinth2p_ecmwf_nodes_corder_pa,
     vinth2p_ecmwf_nodes_pa as rs_vinth2p_ecmwf_nodes_pa,
     vinth2p_ecmwf_nodes_pa_uninit as rs_vinth2p_ecmwf_nodes_pa_uninit,
-    vinth2p_nodes_corder_pa as rs_vinth2p_nodes_corder_pa,
-    vinth2p_nodes_pa as rs_vinth2p_nodes_pa,
+    vinth2p_nodes_corder_pa as rs_vinth2p_nodes_corder_pa, vinth2p_nodes_pa as rs_vinth2p_nodes_pa,
     vinth2p_nodes_pa_c_in_uninit as rs_vinth2p_nodes_pa_c_in_uninit,
     vinth2p_nodes_pa_uninit as rs_vinth2p_nodes_pa_uninit,
 };
@@ -53,11 +52,7 @@ impl<'py> F64MatF<'py> {
 
     fn as_slice(&self) -> &[f64] {
         match self {
-            Self::Borrowed { arr, .. } => arr
-                .as_array()
-                .reversed_axes()
-                .to_slice()
-                .expect("validated F-contiguous"),
+            Self::Borrowed { arr, .. } => arr.as_array().reversed_axes().to_slice().unwrap_or(&[]),
             Self::Owned { buf, .. } => buf.as_slice(),
         }
     }
@@ -177,15 +172,18 @@ where
     let len = rows
         .checked_mul(cols)
         .ok_or_else(|| PyValueError::new_err("array size overflow"))?;
-    let out_arr = PyArray2::<f64>::new(py, [rows, cols], true);
-    if len > 0 {
-        let raw = std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, len);
-        f(raw).map_err(PyValueError::new_err)?;
-    } else {
-        let mut empty: [MaybeUninit<f64>; 0] = [];
-        f(&mut empty).map_err(PyValueError::new_err)?;
+    // SAFETY: Caller guarantees `f` initializes all `len = rows * cols` slots before returning `Ok`.
+    unsafe {
+        let out_arr = PyArray2::<f64>::new(py, [rows, cols], true);
+        if len > 0 {
+            let raw = std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, len);
+            f(raw).map_err(PyValueError::new_err)?;
+        } else {
+            let mut empty: [MaybeUninit<f64>; 0] = [];
+            f(&mut empty).map_err(PyValueError::new_err)?;
+        }
+        Ok(out_arr.unbind())
     }
-    Ok(out_arr.unbind())
 }
 
 fn nonneg_dim(val: isize, name: &str) -> PyResult<usize> {
@@ -317,8 +315,16 @@ fn dvinth2p_nodes_pa_into<'py>(
     let plevo_s = plevo_v.as_slice();
     let psfc_s = psfc_v.as_slice();
     let dato_shape = dato.shape().to_vec();
-    let nlevi_u = if nlevi == 0 { d0 } else { nonneg_dim(nlevi, "nlevi")? };
-    let ncol_u = if ncol == 0 { d1 } else { nonneg_dim(ncol, "ncol")? };
+    let nlevi_u = if nlevi == 0 {
+        d0
+    } else {
+        nonneg_dim(nlevi, "nlevi")?
+    };
+    let ncol_u = if ncol == 0 {
+        d1
+    } else {
+        nonneg_dim(ncol, "ncol")?
+    };
     let nlevo_u = if nlevo == 0 {
         plevo_s.len()
     } else {
@@ -448,8 +454,16 @@ fn dvinth2p_ecmwf_nodes_pa_into<'py>(
     let tbot_s = tbot_v.as_slice();
     let phis_s = phis_v.as_slice();
     let dato_shape = dato.shape().to_vec();
-    let nlevi_u = if nlevi == 0 { d0 } else { nonneg_dim(nlevi, "nlevi")? };
-    let ncol_u = if ncol == 0 { d1 } else { nonneg_dim(ncol, "ncol")? };
+    let nlevi_u = if nlevi == 0 {
+        d0
+    } else {
+        nonneg_dim(nlevi, "nlevi")?
+    };
+    let ncol_u = if ncol == 0 {
+        d1
+    } else {
+        nonneg_dim(ncol, "ncol")?
+    };
     let nlevo_u = if nlevo == 0 {
         plevo_s.len()
     } else {
@@ -519,10 +533,7 @@ fn ddelta_pressure_hybrid_pa<'py>(
         nonneg_dim(nlevo, "nlevo")?
     };
 
-    if nlev_u == 0
-        || psfc_s.len() != ncol_u
-        || hbcofa_s.len() != nlev_u
-        || hbcofb_s.len() != nlev_u
+    if nlev_u == 0 || psfc_s.len() != ncol_u || hbcofa_s.len() != nlev_u || hbcofb_s.len() != nlev_u
     {
         return Err(PyValueError::new_err(
             "delta_pressure_hybrid input shapes are inconsistent",
@@ -694,9 +705,7 @@ fn dpressure_at_hybrid_levels_pa_into<'py>(
 
     with_rw_2d_f_order(pressure, nlev_u, ncol_u, |p_slice| {
         maybe_detach(py, nlev_u * ncol_u, || {
-            rs_pressure_at_hybrid_levels_pa(
-                psfc_s, p_slice, hbcofa_s, hbcofb_s, p0, ncol_u, nlev_u,
-            )
+            rs_pressure_at_hybrid_levels_pa(psfc_s, p_slice, hbcofa_s, hbcofb_s, p0, ncol_u, nlev_u)
         })
     })
 }
@@ -754,8 +763,7 @@ fn dgeopotential_height_hybrid_corder_pa_into<'py>(
     with_rw_1d_c_order(z3_flat, total, |z3_slice| {
         maybe_detach(py, total, || {
             rs_geopotential_height_hybrid_corder_pa(
-                t_s, q_s, z3_slice, psfc_s, phis_s, hyai_s, hybi_s, p0, nouter_u, nlev_u,
-                ninner_u,
+                t_s, q_s, z3_slice, psfc_s, phis_s, hyai_s, hybi_s, p0, nouter_u, nlev_u, ninner_u,
             )
         })
     })
@@ -785,16 +793,23 @@ fn dsigma2hybrid_nodes<'py>(
     let dati_s = dati_f.as_slice();
     let sigmai_s = sigmai_v.as_slice();
     let sigmao_s = sigmao_f.as_slice();
-    let nlevi_u = if nlevi == 0 { d0 } else { nonneg_dim(nlevi, "nlevi")? };
-    let ncol_u = if ncol == 0 { d1 } else { nonneg_dim(ncol, "ncol")? };
-    let nlevo_u = if nlevo == 0 { s0 } else { nonneg_dim(nlevo, "nlevo")? };
+    let nlevi_u = if nlevi == 0 {
+        d0
+    } else {
+        nonneg_dim(nlevi, "nlevi")?
+    };
+    let ncol_u = if ncol == 0 {
+        d1
+    } else {
+        nonneg_dim(ncol, "ncol")?
+    };
+    let nlevo_u = if nlevo == 0 {
+        s0
+    } else {
+        nonneg_dim(nlevo, "nlevo")?
+    };
 
-    if d0 != nlevi_u
-        || d1 != ncol_u
-        || sigmai_s.len() != nlevi_u
-        || s0 != nlevo_u
-        || s1 != ncol_u
-    {
+    if d0 != nlevi_u || d1 != ncol_u || sigmai_s.len() != nlevi_u || s0 != nlevo_u || s1 != ncol_u {
         return Err(PyValueError::new_err(
             "sigma2hybrid input shapes are inconsistent",
         ));
@@ -838,8 +853,16 @@ fn dsigma2hybrid_nodes_into<'py>(
     let sigmai_s = sigmai_v.as_slice();
     let sigmao_s = sigmao_f.as_slice();
     let dato_shape = dato.shape().to_vec();
-    let nlevi_u = if nlevi == 0 { d0 } else { nonneg_dim(nlevi, "nlevi")? };
-    let ncol_u = if ncol == 0 { d1 } else { nonneg_dim(ncol, "ncol")? };
+    let nlevi_u = if nlevi == 0 {
+        d0
+    } else {
+        nonneg_dim(nlevi, "nlevi")?
+    };
+    let ncol_u = if ncol == 0 {
+        d1
+    } else {
+        nonneg_dim(ncol, "ncol")?
+    };
     let nlevo_u = if nlevo == 0 {
         dato_shape[0]
     } else {
@@ -1063,7 +1086,10 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ddelta_pressure_hybrid_pa_into, m)?)?;
     m.add_function(wrap_pyfunction!(dpressure_at_hybrid_levels_pa, m)?)?;
     m.add_function(wrap_pyfunction!(dpressure_at_hybrid_levels_pa_into, m)?)?;
-    m.add_function(wrap_pyfunction!(dgeopotential_height_hybrid_corder_pa_into, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        dgeopotential_height_hybrid_corder_pa_into,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(dsigma2hybrid_nodes, m)?)?;
     m.add_function(wrap_pyfunction!(dsigma2hybrid_nodes_into, m)?)?;
     m.add_function(wrap_pyfunction!(dsigma2hybrid_nodes_corder_into, m)?)?;

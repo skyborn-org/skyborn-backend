@@ -44,7 +44,7 @@ enum F32Seq<'py> {
 impl<'py> F32Seq<'py> {
     fn as_slice(&self) -> &[f32] {
         match self {
-            Self::Borrowed(a) => a.as_slice().expect("validated contiguous"),
+            Self::Borrowed(a) => a.as_slice().unwrap_or(&[]),
             Self::Owned(v) => v.as_slice(),
         }
     }
@@ -105,12 +105,8 @@ impl<'py> F32Grid2d<'py> {
 
     fn as_slice(&self) -> &[f32] {
         match self {
-            Self::BorrowedF { arr, .. } => arr
-                .as_array()
-                .reversed_axes()
-                .to_slice()
-                .expect("validated F-contiguous"),
-            Self::BorrowedC { arr, .. } => arr.as_slice().expect("validated C-contiguous"),
+            Self::BorrowedF { arr, .. } => arr.as_array().reversed_axes().to_slice().unwrap_or(&[]),
+            Self::BorrowedC { arr, .. } => arr.as_slice().unwrap_or(&[]),
             Self::Owned { buf, .. } => buf.as_slice(),
         }
     }
@@ -195,12 +191,8 @@ impl<'py> F32Grid3d<'py> {
 
     fn as_slice(&self) -> &[f32] {
         match self {
-            Self::BorrowedF { arr, .. } => arr
-                .as_array()
-                .reversed_axes()
-                .to_slice()
-                .expect("validated F-contiguous"),
-            Self::BorrowedC { arr, .. } => arr.as_slice().expect("validated C-contiguous"),
+            Self::BorrowedF { arr, .. } => arr.as_array().reversed_axes().to_slice().unwrap_or(&[]),
+            Self::BorrowedC { arr, .. } => arr.as_slice().unwrap_or(&[]),
             Self::Owned { buf, .. } => buf.as_slice(),
         }
     }
@@ -287,12 +279,8 @@ impl<'py> F32Grid4d<'py> {
 
     fn as_slice(&self) -> &[f32] {
         match self {
-            Self::BorrowedF { arr, .. } => arr
-                .as_array()
-                .reversed_axes()
-                .to_slice()
-                .expect("validated F-contiguous"),
-            Self::BorrowedC { arr, .. } => arr.as_slice().expect("validated C-contiguous"),
+            Self::BorrowedF { arr, .. } => arr.as_array().reversed_axes().to_slice().unwrap_or(&[]),
+            Self::BorrowedC { arr, .. } => arr.as_slice().unwrap_or(&[]),
             Self::Owned { buf, .. } => buf.as_slice(),
         }
     }
@@ -479,7 +467,15 @@ where
                 raw_uninit!(lndiseq_arr, len),
             )
         } else {
-            f(&mut [], &mut [], &mut [], &mut [], &mut [], &mut [], &mut [])
+            f(
+                &mut [],
+                &mut [],
+                &mut [],
+                &mut [],
+                &mut [],
+                &mut [],
+                &mut [],
+            )
         }
         .map_err(PyValueError::new_err)?;
         Ok((
@@ -568,7 +564,15 @@ where
                 raw_uninit!(lndiseq_arr, len),
             )
         } else {
-            f(&mut [], &mut [], &mut [], &mut [], &mut [], &mut [], &mut [])
+            f(
+                &mut [],
+                &mut [],
+                &mut [],
+                &mut [],
+                &mut [],
+                &mut [],
+                &mut [],
+            )
         }
         .map_err(PyValueError::new_err)?;
         Ok((
@@ -634,9 +638,18 @@ fn try_borrow_3d_same_order<'py>(
 
     if all_f {
         return Some((
-            F32Grid2d::BorrowedF { arr: sst, shape: s2 },
-            F32Grid2d::BorrowedF { arr: psl, shape: p2 },
-            F32Grid3d::BorrowedF { arr: temp, shape: t3 },
+            F32Grid2d::BorrowedF {
+                arr: sst,
+                shape: s2,
+            },
+            F32Grid2d::BorrowedF {
+                arr: psl,
+                shape: p2,
+            },
+            F32Grid3d::BorrowedF {
+                arr: temp,
+                shape: t3,
+            },
             F32Grid3d::BorrowedF {
                 arr: mixing,
                 shape: q3,
@@ -656,9 +669,18 @@ fn try_borrow_3d_same_order<'py>(
 
     if all_c {
         return Some((
-            F32Grid2d::BorrowedC { arr: sst, shape: s2 },
-            F32Grid2d::BorrowedC { arr: psl, shape: p2 },
-            F32Grid3d::BorrowedC { arr: temp, shape: t3 },
+            F32Grid2d::BorrowedC {
+                arr: sst,
+                shape: s2,
+            },
+            F32Grid2d::BorrowedC {
+                arr: psl,
+                shape: p2,
+            },
+            F32Grid3d::BorrowedC {
+                arr: temp,
+                shape: t3,
+            },
             F32Grid3d::BorrowedC {
                 arr: mixing,
                 shape: q3,
@@ -780,9 +802,18 @@ fn try_borrow_4d_same_order<'py>(
 
     if all_f {
         return Some((
-            F32Grid3d::BorrowedF { arr: sst, shape: s3 },
-            F32Grid3d::BorrowedF { arr: psl, shape: p3 },
-            F32Grid4d::BorrowedF { arr: temp, shape: t4 },
+            F32Grid3d::BorrowedF {
+                arr: sst,
+                shape: s3,
+            },
+            F32Grid3d::BorrowedF {
+                arr: psl,
+                shape: p3,
+            },
+            F32Grid4d::BorrowedF {
+                arr: temp,
+                shape: t4,
+            },
             F32Grid4d::BorrowedF {
                 arr: mixing,
                 shape: q4,
@@ -802,9 +833,18 @@ fn try_borrow_4d_same_order<'py>(
 
     if all_c {
         return Some((
-            F32Grid3d::BorrowedC { arr: sst, shape: s3 },
-            F32Grid3d::BorrowedC { arr: psl, shape: p3 },
-            F32Grid4d::BorrowedC { arr: temp, shape: t4 },
+            F32Grid3d::BorrowedC {
+                arr: sst,
+                shape: s3,
+            },
+            F32Grid3d::BorrowedC {
+                arr: psl,
+                shape: p3,
+            },
+            F32Grid4d::BorrowedC {
+                arr: temp,
+                shape: t4,
+            },
             F32Grid4d::BorrowedC {
                 arr: mixing,
                 shape: q4,
@@ -886,7 +926,14 @@ fn calculate_pi_gridded_data<'py>(
     temp_in: &Bound<'py, PyAny>,
     mixing_ratio_in: &Bound<'py, PyAny>,
 ) -> PyResult<PyGrid2Pair> {
-    let inp = prepare_3d(py, sst_in, psl_in, pressure_levels, temp_in, mixing_ratio_in)?;
+    let inp = prepare_3d(
+        py,
+        sst_in,
+        psl_in,
+        pressure_levels,
+        temp_in,
+        mixing_ratio_in,
+    )?;
     let (sst_s, psl_s, p_s, t_s, q_s) = (
         inp.sst.as_slice(),
         inp.psl.as_slice(),
@@ -943,7 +990,14 @@ fn calculate_pi_gridded_with_missing<'py>(
     temp_in: &Bound<'py, PyAny>,
     mixing_ratio_in: &Bound<'py, PyAny>,
 ) -> PyResult<PyGrid2Pair> {
-    let inp = prepare_3d(py, sst_in, psl_in, pressure_levels, temp_in, mixing_ratio_in)?;
+    let inp = prepare_3d(
+        py,
+        sst_in,
+        psl_in,
+        pressure_levels,
+        temp_in,
+        mixing_ratio_in,
+    )?;
     let (sst_s, psl_s, p_s, t_s, q_s) = (
         inp.sst.as_slice(),
         inp.psl.as_slice(),
@@ -1003,7 +1057,14 @@ fn calculate_pi_gridded_diagnostics<'py>(
     outflow_source_flag: i32,
     ckcd_in: f32,
 ) -> PyResult<PyGrid2Diag> {
-    let inp = prepare_3d(py, sst_in, psl_in, pressure_levels, temp_in, mixing_ratio_in)?;
+    let inp = prepare_3d(
+        py,
+        sst_in,
+        psl_in,
+        pressure_levels,
+        temp_in,
+        mixing_ratio_in,
+    )?;
     let (sst_s, psl_s, p_s, t_s, q_s) = (
         inp.sst.as_slice(),
         inp.psl.as_slice(),
@@ -1083,7 +1144,14 @@ fn calculate_pi_gridded_diagnostics_with_missing<'py>(
     outflow_source_flag: i32,
     ckcd_in: f32,
 ) -> PyResult<PyGrid2Diag> {
-    let inp = prepare_3d(py, sst_in, psl_in, pressure_levels, temp_in, mixing_ratio_in)?;
+    let inp = prepare_3d(
+        py,
+        sst_in,
+        psl_in,
+        pressure_levels,
+        temp_in,
+        mixing_ratio_in,
+    )?;
     let (sst_s, psl_s, p_s, t_s, q_s) = (
         inp.sst.as_slice(),
         inp.psl.as_slice(),
@@ -1187,6 +1255,8 @@ fn calculate_pi_single_profile<'py>(
     Ok((res.min_pressure, res.max_wind, res.error_flag))
 }
 
+type PiProfileDiagnostics = (f32, f32, i32, f32, f32, f32, f32, f32, f32);
+
 /// Compute potential intensity and diagnostics for one vertical profile.
 #[pyfunction]
 #[pyo3(signature = (sst_in, psl_in, pressure_levels, temp_in, mixing_ratio_in, actual_levels, outflow_source_flag=0, ckcd_in=0.9))]
@@ -1201,7 +1271,7 @@ fn calculate_pi_profile_diagnostics<'py>(
     actual_levels: isize,
     outflow_source_flag: i32,
     ckcd_in: f32,
-) -> PyResult<(f32, f32, i32, f32, f32, f32, f32, f32, f32)> {
+) -> PyResult<PiProfileDiagnostics> {
     let pressure = extract_f32_1d(py, pressure_levels, "pressure_levels")?;
     let temp = extract_f32_1d(py, temp_in, "temp_in")?;
     let mixing = extract_f32_1d(py, mixing_ratio_in, "mixing_ratio_in")?;
@@ -1258,7 +1328,14 @@ fn calculate_pi_4d_data<'py>(
     temp_in: &Bound<'py, PyAny>,
     mixing_ratio_in: &Bound<'py, PyAny>,
 ) -> PyResult<PyGrid3Pair> {
-    let inp = prepare_4d(py, sst_in, psl_in, pressure_levels, temp_in, mixing_ratio_in)?;
+    let inp = prepare_4d(
+        py,
+        sst_in,
+        psl_in,
+        pressure_levels,
+        temp_in,
+        mixing_ratio_in,
+    )?;
     let (sst_s, psl_s, p_s, t_s, q_s) = (
         inp.sst.as_slice(),
         inp.psl.as_slice(),
@@ -1325,7 +1402,14 @@ fn calculate_pi_4d_with_missing<'py>(
     temp_in: &Bound<'py, PyAny>,
     mixing_ratio_in: &Bound<'py, PyAny>,
 ) -> PyResult<PyGrid3Pair> {
-    let inp = prepare_4d(py, sst_in, psl_in, pressure_levels, temp_in, mixing_ratio_in)?;
+    let inp = prepare_4d(
+        py,
+        sst_in,
+        psl_in,
+        pressure_levels,
+        temp_in,
+        mixing_ratio_in,
+    )?;
     let (sst_s, psl_s, p_s, t_s, q_s) = (
         inp.sst.as_slice(),
         inp.psl.as_slice(),
@@ -1395,7 +1479,14 @@ fn calculate_pi_4d_diagnostics<'py>(
     outflow_source_flag: i32,
     ckcd_in: f32,
 ) -> PyResult<PyGrid3Diag> {
-    let inp = prepare_4d(py, sst_in, psl_in, pressure_levels, temp_in, mixing_ratio_in)?;
+    let inp = prepare_4d(
+        py,
+        sst_in,
+        psl_in,
+        pressure_levels,
+        temp_in,
+        mixing_ratio_in,
+    )?;
     let (sst_s, psl_s, p_s, t_s, q_s) = (
         inp.sst.as_slice(),
         inp.psl.as_slice(),
@@ -1479,7 +1570,14 @@ fn calculate_pi_4d_diagnostics_with_missing<'py>(
     outflow_source_flag: i32,
     ckcd_in: f32,
 ) -> PyResult<PyGrid3Diag> {
-    let inp = prepare_4d(py, sst_in, psl_in, pressure_levels, temp_in, mixing_ratio_in)?;
+    let inp = prepare_4d(
+        py,
+        sst_in,
+        psl_in,
+        pressure_levels,
+        temp_in,
+        mixing_ratio_in,
+    )?;
     let (sst_s, psl_s, p_s, t_s, q_s) = (
         inp.sst.as_slice(),
         inp.psl.as_slice(),
@@ -1596,7 +1694,12 @@ fn cape<'py>(
         )
     })
     .map_err(PyValueError::new_err)?;
-    Ok((res.cape, res.outflow_temp, res.outflow_level, res.error_flag))
+    Ok((
+        res.cape,
+        res.outflow_temp,
+        res.outflow_level,
+        res.error_flag,
+    ))
 }
 
 /// Register the `gpi` submodule on `_backend_rs`.
