@@ -557,39 +557,42 @@ unsafe fn fast_exp_f64_hp_x2_neon(
     x: core::arch::aarch64::float64x2_t,
 ) -> core::arch::aarch64::float64x2_t {
     use core::arch::aarch64::*;
-    let inv_ln2_64 = vdupq_n_f64(INV_LN2_64);
-    let neg_hi = vdupq_n_f64(-LN2_64_HI);
-    let neg_lo = vdupq_n_f64(-LN2_64_LO);
+    // SAFETY: `aarch64` mandates NEON; `vandq_s64(..., 63)` bounds `idx0`/`idx1` to `0..64` inside `EXP64_BITS`.
+    unsafe {
+        let inv_ln2_64 = vdupq_n_f64(INV_LN2_64);
+        let neg_hi = vdupq_n_f64(-LN2_64_HI);
+        let neg_lo = vdupq_n_f64(-LN2_64_LO);
 
-    let j = vrndaq_f64(vmulq_f64(x, inv_ln2_64));
-    let j_i = vcvtq_s64_f64(j);
-    let r = vfmaq_f64(vfmaq_f64(x, j, neg_hi), j, neg_lo);
+        let j = vrndaq_f64(vmulq_f64(x, inv_ln2_64));
+        let j_i = vcvtq_s64_f64(j);
+        let r = vfmaq_f64(vfmaq_f64(x, j, neg_hi), j, neg_lo);
 
-    let c6 = vdupq_n_f64(1.0 / 720.0);
-    let c5 = vdupq_n_f64(1.0 / 120.0);
-    let c4 = vdupq_n_f64(1.0 / 24.0);
-    let c3 = vdupq_n_f64(1.0 / 6.0);
-    let c2 = vdupq_n_f64(0.5);
-    let one = vdupq_n_f64(1.0);
+        let c6 = vdupq_n_f64(1.0 / 720.0);
+        let c5 = vdupq_n_f64(1.0 / 120.0);
+        let c4 = vdupq_n_f64(1.0 / 24.0);
+        let c3 = vdupq_n_f64(1.0 / 6.0);
+        let c2 = vdupq_n_f64(0.5);
+        let one = vdupq_n_f64(1.0);
 
-    let mut poly = vfmaq_f64(c5, r, c6);
-    poly = vfmaq_f64(c4, r, poly);
-    poly = vfmaq_f64(c3, r, poly);
-    poly = vfmaq_f64(c2, r, poly);
-    poly = vfmaq_f64(one, r, poly);
-    poly = vfmaq_f64(one, r, poly);
+        let mut poly = vfmaq_f64(c5, r, c6);
+        poly = vfmaq_f64(c4, r, poly);
+        poly = vfmaq_f64(c3, r, poly);
+        poly = vfmaq_f64(c2, r, poly);
+        poly = vfmaq_f64(one, r, poly);
+        poly = vfmaq_f64(one, r, poly);
 
-    let idx_v = vandq_s64(j_i, vdupq_n_s64(63));
-    let k_v = vshrq_n_s64::<6>(j_i);
-    let idx0 = vgetq_lane_s64::<0>(idx_v) as usize;
-    let idx1 = vgetq_lane_s64::<1>(idx_v) as usize;
-    let tbl = vsetq_lane_u64::<1>(
-        *EXP64_BITS.get_unchecked(idx1),
-        vdupq_n_u64(*EXP64_BITS.get_unchecked(idx0)),
-    );
-    let exp_add = vshlq_n_u64::<52>(vreinterpretq_u64_s64(k_v));
-    let scale = vreinterpretq_f64_u64(vaddq_u64(tbl, exp_add));
-    vmulq_f64(scale, poly)
+        let idx_v = vandq_s64(j_i, vdupq_n_s64(63));
+        let k_v = vshrq_n_s64::<6>(j_i);
+        let idx0 = vgetq_lane_s64::<0>(idx_v) as usize;
+        let idx1 = vgetq_lane_s64::<1>(idx_v) as usize;
+        let tbl = vsetq_lane_u64::<1>(
+            *EXP64_BITS.get_unchecked(idx1),
+            vdupq_n_u64(*EXP64_BITS.get_unchecked(idx0)),
+        );
+        let exp_add = vshlq_n_u64::<52>(vreinterpretq_u64_s64(k_v));
+        let scale = vreinterpretq_f64_u64(vaddq_u64(tbl, exp_add));
+        vmulq_f64(scale, poly)
+    }
 }
 
 /// Batch 8-lane full-precision `exp` enabling SIMD / instruction-level parallelism.
@@ -613,6 +616,7 @@ pub(crate) fn fast_exp_f64_hp_x8(xs: [f64; 8]) -> [f64; 8] {
         && xs[7] < 708.0
     {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: `aarch64` mandates NEON, and `xs`/`out` are 8-element `f64` arrays (4 valid 2-lane loads/stores).
         unsafe {
             use core::arch::aarch64::*;
             let v0 = fast_exp_f64_hp_x2_neon(vld1q_f64(xs.as_ptr()));
