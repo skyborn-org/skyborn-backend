@@ -16,8 +16,8 @@ mod qz;
 mod tests;
 
 pub use baroc::{
-    dbaroc_growth_rate_1d, dbaroc_growth_rate_profiles,
-    dbaroc_growth_rate_profiles_layout_uninit, finalize_baroc_growth,
+    dbaroc_growth_rate_1d, dbaroc_growth_rate_profiles, dbaroc_growth_rate_profiles_layout_uninit,
+    finalize_baroc_growth,
 };
 pub use barot::{
     apply_centered_running_mean, dbarot_growth_rate_1d, finalize_barot_growth,
@@ -254,10 +254,7 @@ pub(in crate::growth_rate) fn solve_wavenumber_spectrum(
 
     let use_par = qz_seq.is_none()
         && nw >= 2
-        && nw
-            .saturating_mul(n_order)
-            .saturating_mul(n_order)
-            >= PAR_WORK_THRESHOLD;
+        && nw.saturating_mul(n_order).saturating_mul(n_order) >= PAR_WORK_THRESHOLD;
 
     if use_par {
         let rest = &mut growth[1..];

@@ -15,12 +15,44 @@ version = "0.2.4"
 edition = "2021"
 license = "BSD-3-Clause"
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.fast-test]
+inherits = "dev"
+opt-level = 0
+debug = 0
+incremental = true
+lto = false
+codegen-units = 256
+
+[profile.fast-test.package."*"]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 16
-incremental = true
+codegen-units = 4
+incremental = false
 strip = "symbols"
+
+[profile.release.package.pyo3]
+opt-level = "s"
+
+[profile.release.package.pyo3-ffi]
+opt-level = "s"
+
+[profile.release.package.numpy]
+opt-level = "s"
+
+[profile.release.package.libc]
+opt-level = "s"
+
+[profile.release.package.once_cell]
+opt-level = "s"
 
 [profile.dist]
 inherits = "release"
@@ -28,3 +60,18 @@ lto = "fat"
 codegen-units = 1
 incremental = false
 strip = "symbols"
+
+[profile.dist.package.pyo3]
+opt-level = "s"
+
+[profile.dist.package.pyo3-ffi]
+opt-level = "s"
+
+[profile.dist.package.numpy]
+opt-level = "s"
+
+[profile.dist.package.libc]
+opt-level = "s"
+
+[profile.dist.package.once_cell]
+opt-level = "s"

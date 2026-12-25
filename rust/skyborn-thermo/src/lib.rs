@@ -24,7 +24,9 @@ impl<'a> GridInput3D<'a> {
 }
 
 pub(crate) mod common {
-    use crate::gpi::fast_math::{fast_exp_f64_hp, fast_exp_f64_hp_x8, fast_ln_f64_hp, fast_pow_f64_hp};
+    use crate::gpi::fast_math::{
+        fast_exp_f64_hp, fast_exp_f64_hp_x8, fast_ln_f64_hp, fast_pow_f64_hp,
+    };
     use crate::GridInput3D;
 
     pub(crate) const EPS: f64 = 0.622;
@@ -46,25 +48,39 @@ pub(crate) mod common {
 
     #[derive(Clone, Copy)]
     pub(crate) struct SyncPtr(pub(crate) *mut f64);
+    // SAFETY: Callers partition output indices disjointly across parallel tasks.
     unsafe impl Send for SyncPtr {}
+    // SAFETY: Same disjoint-index invariant as `Send`.
     unsafe impl Sync for SyncPtr {}
 
     impl SyncPtr {
+        /// # Safety
+        /// Caller guarantees `idx` is in bounds and disjoint across concurrent threads.
         #[inline(always)]
         pub(crate) unsafe fn write_at(self, idx: usize, val: f64) {
-            *self.0.add(idx) = val;
+            // SAFETY: Caller guarantees `idx` is in bounds and disjoint across threads.
+            unsafe {
+                *self.0.add(idx) = val;
+            }
         }
     }
 
     #[derive(Clone, Copy)]
     pub(crate) struct SyncPtrI32(pub(crate) *mut i32);
+    // SAFETY: Callers partition output indices disjointly across parallel tasks.
     unsafe impl Send for SyncPtrI32 {}
+    // SAFETY: Same disjoint-index invariant as `Send`.
     unsafe impl Sync for SyncPtrI32 {}
 
     impl SyncPtrI32 {
+        /// # Safety
+        /// Caller guarantees `idx` is in bounds and disjoint across concurrent threads.
         #[inline(always)]
         pub(crate) unsafe fn write_at(self, idx: usize, val: i32) {
-            *self.0.add(idx) = val;
+            // SAFETY: Caller guarantees `idx` is in bounds and disjoint across threads.
+            unsafe {
+                *self.0.add(idx) = val;
+            }
         }
     }
 
@@ -348,8 +364,8 @@ pub(crate) mod common {
             let dp_e = p_pa - e;
             let eps_e = EPS * e;
             let t2 = t[l] * t[l];
-            out[l] = ((RD * t[l] * dp_e + LV * eps_e) * t2)
-                / ((CP * t2 * dp_e + C_DEN * eps_e) * p_pa);
+            out[l] =
+                ((RD * t[l] * dp_e + LV * eps_e) * t2) / ((CP * t2 * dp_e + C_DEN * eps_e) * p_pa);
         }
         out
     }
@@ -645,7 +661,10 @@ pub(crate) mod common {
             .checked_mul(nlat)
             .and_then(|v| v.checked_mul(nlon))
             .ok_or_else(|| "grid dimensions overflow".to_string())?;
-        if !p.validate_len(expected, nlev) || t.slice_len() != expected || td.slice_len() != expected {
+        if !p.validate_len(expected, nlev)
+            || t.slice_len() != expected
+            || td.slice_len() != expected
+        {
             return Err("pressure, temperature, and dewpoint must share a shape".to_string());
         }
         Ok(nlat * nlon)

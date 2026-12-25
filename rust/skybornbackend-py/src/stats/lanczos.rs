@@ -3,7 +3,7 @@
 use std::mem::MaybeUninit;
 
 use numpy::{
-    PyArray, PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
     PyReadonlyArray3,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -18,15 +18,15 @@ use skyborn_stats::lanczos::{
 
 use crate::maybe_detach;
 
+/// # Safety
+/// `ptr` must point to a uniquely owned uninitialized buffer of at least `len` elements.
 #[inline]
-unsafe fn raw_uninit_mut<'a, T: numpy::Element, D: numpy::ndarray::Dimension>(
-    arr: &'a Bound<'_, PyArray<T, D>>,
-    len: usize,
-) -> &'a mut [MaybeUninit<T>] {
+unsafe fn ptr_uninit_mut<'a, T>(ptr: *mut T, len: usize) -> &'a mut [MaybeUninit<T>] {
     if len == 0 {
         &mut []
     } else {
-        std::slice::from_raw_parts_mut(arr.data() as *mut MaybeUninit<T>, len)
+        // SAFETY: Caller guarantees `ptr` points to a uniquely owned buffer of `len` elements.
+        unsafe { std::slice::from_raw_parts_mut(ptr as *mut MaybeUninit<T>, len) }
     }
 }
 
@@ -73,8 +73,12 @@ fn apply_filter_1d<'py>(
         &w_owned
     };
     let n = d.len();
-    let py_out = unsafe { PyArray1::<f64>::new(py, [n], false) };
-    let out_uninit = unsafe { raw_uninit_mut(&py_out, n) };
+    // SAFETY: `py_out` is uniquely owned with `n` elements initialized by `rs_apply_1d_uninit`.
+    let (py_out, out_uninit) = unsafe {
+        let out = PyArray1::<f64>::new(py, [n], false);
+        let u = ptr_uninit_mut(out.data(), n);
+        (out, u)
+    };
     maybe_detach(py, n * w.len(), || rs_apply_1d_uninit(d, w, out_uninit));
     Ok(py_out.unbind())
 }
@@ -100,8 +104,12 @@ fn apply_filter_1d_periodic<'py>(
         &w_owned
     };
     let n = d.len();
-    let py_out = unsafe { PyArray1::<f64>::new(py, [n], false) };
-    let out_uninit = unsafe { raw_uninit_mut(&py_out, n) };
+    // SAFETY: `py_out` is uniquely owned with `n` elements initialized by `rs_apply_1d_periodic_uninit`.
+    let (py_out, out_uninit) = unsafe {
+        let out = PyArray1::<f64>::new(py, [n], false);
+        let u = ptr_uninit_mut(out.data(), n);
+        (out, u)
+    };
     maybe_detach(py, n * w.len(), || {
         rs_apply_1d_periodic_uninit(d, w, out_uninit)
     });
@@ -127,8 +135,12 @@ fn apply_filter_1d_batch<'py>(
         &w_owned
     };
     let total = nseries * n;
-    let py_out = unsafe { PyArray2::<f64>::new(py, [nseries, n], false) };
-    let out_uninit = unsafe { raw_uninit_mut(&py_out, total) };
+    // SAFETY: `py_out` is uniquely owned with `total` elements initialized by `rs_apply_1d_batch_uninit`.
+    let (py_out, out_uninit) = unsafe {
+        let out = PyArray2::<f64>::new(py, [nseries, n], false);
+        let u = ptr_uninit_mut(out.data(), total);
+        (out, u)
+    };
     if let Some(d_slice) = view.as_slice() {
         maybe_detach(py, total * w.len(), || {
             rs_apply_1d_batch_uninit(d_slice, nseries, n, w, periodic, out_uninit);
@@ -162,15 +174,23 @@ fn apply_filter_2d<'py>(
     let work = total * (wy.len() + wx.len());
 
     if let Some(c_sl) = v.as_slice() {
-        let py_out = unsafe { PyArray2::<f64>::new(py, [ny, nx], false) };
-        let out_uninit = unsafe { raw_uninit_mut(&py_out, total) };
+        // SAFETY: `py_out` is uniquely owned with `total` elements initialized by `apply_filter_2d_c_uninit`.
+        let (py_out, out_uninit) = unsafe {
+            let out = PyArray2::<f64>::new(py, [ny, nx], false);
+            let u = ptr_uninit_mut(out.data(), total);
+            (out, u)
+        };
         maybe_detach(py, work, || {
             apply_filter_2d_c_uninit(c_sl, ny, nx, wy, wx, out_uninit)
         });
         Ok(py_out.unbind())
     } else if let Some(f_sl) = v.t().as_slice() {
-        let py_out = unsafe { PyArray2::<f64>::new(py, [ny, nx], true) };
-        let out_uninit = unsafe { raw_uninit_mut(&py_out, total) };
+        // SAFETY: `py_out` is uniquely owned with `total` elements initialized by `apply_filter_2d_f_uninit`.
+        let (py_out, out_uninit) = unsafe {
+            let out = PyArray2::<f64>::new(py, [ny, nx], true);
+            let u = ptr_uninit_mut(out.data(), total);
+            (out, u)
+        };
         maybe_detach(py, work, || {
             apply_filter_2d_f_uninit(f_sl, ny, nx, wy, wx, out_uninit)
         });
@@ -182,8 +202,12 @@ fn apply_filter_2d<'py>(
                 packed.push(v[[i, j]]);
             }
         }
-        let py_out = unsafe { PyArray2::<f64>::new(py, [ny, nx], false) };
-        let out_uninit = unsafe { raw_uninit_mut(&py_out, total) };
+        // SAFETY: `py_out` is uniquely owned with `total` elements initialized by `apply_filter_2d_c_uninit`.
+        let (py_out, out_uninit) = unsafe {
+            let out = PyArray2::<f64>::new(py, [ny, nx], false);
+            let u = ptr_uninit_mut(out.data(), total);
+            (out, u)
+        };
         maybe_detach(py, work, || {
             apply_filter_2d_c_uninit(&packed, ny, nx, wy, wx, out_uninit)
         });
@@ -208,15 +232,23 @@ fn apply_filter_3d<'py>(
     let work = total * (wz.len() + wy.len() + wx.len());
 
     if let Some(c_sl) = v.as_slice() {
-        let py_out = unsafe { PyArray3::<f64>::new(py, [nz, ny, nx], false) };
-        let out_uninit = unsafe { raw_uninit_mut(&py_out, total) };
+        // SAFETY: `py_out` is uniquely owned with `total` elements initialized by `apply_filter_3d_c_uninit`.
+        let (py_out, out_uninit) = unsafe {
+            let out = PyArray3::<f64>::new(py, [nz, ny, nx], false);
+            let u = ptr_uninit_mut(out.data(), total);
+            (out, u)
+        };
         maybe_detach(py, work, || {
             apply_filter_3d_c_uninit(c_sl, nz, ny, nx, wz, wy, wx, out_uninit)
         });
         Ok(py_out.unbind())
     } else if let Some(f_sl) = v.permuted_axes([2, 1, 0]).as_slice() {
-        let py_out = unsafe { PyArray3::<f64>::new(py, [nz, ny, nx], true) };
-        let out_uninit = unsafe { raw_uninit_mut(&py_out, total) };
+        // SAFETY: `py_out` is uniquely owned with `total` elements initialized by `apply_filter_3d_f_uninit`.
+        let (py_out, out_uninit) = unsafe {
+            let out = PyArray3::<f64>::new(py, [nz, ny, nx], true);
+            let u = ptr_uninit_mut(out.data(), total);
+            (out, u)
+        };
         maybe_detach(py, work, || {
             apply_filter_3d_f_uninit(f_sl, nz, ny, nx, wz, wy, wx, out_uninit)
         });
@@ -230,8 +262,12 @@ fn apply_filter_3d<'py>(
                 }
             }
         }
-        let py_out = unsafe { PyArray3::<f64>::new(py, [nz, ny, nx], false) };
-        let out_uninit = unsafe { raw_uninit_mut(&py_out, total) };
+        // SAFETY: `py_out` is uniquely owned with `total` elements initialized by `apply_filter_3d_c_uninit`.
+        let (py_out, out_uninit) = unsafe {
+            let out = PyArray3::<f64>::new(py, [nz, ny, nx], false);
+            let u = ptr_uninit_mut(out.data(), total);
+            (out, u)
+        };
         maybe_detach(py, work, || {
             apply_filter_3d_c_uninit(&packed, nz, ny, nx, wz, wy, wx, out_uninit)
         });

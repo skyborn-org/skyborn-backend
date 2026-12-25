@@ -11,6 +11,7 @@ use super::{normal_two_tailed_p, z_from_s_var};
 
 /// Evaluate standard seasonal Mann-Kendall (`test_kind == 5`) on a single series.
 /// Preserves original `0..ntime` indices for intra-season pairing and `x_finite`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn eval_seasonal_v2_series(
     raw_col: &[f64],
     y_clean: &[f64],
@@ -98,11 +99,7 @@ pub(super) fn eval_seasonal_v2_series(
         };
         let intercept = med_y - (med_x / pf) * sl;
         for i in 0..n_valid {
-            let xf = if is_clean {
-                i as f64
-            } else {
-                sc.clean_idx[i]
-            };
+            let xf = if is_clean { i as f64 } else { sc.clean_idx[i] };
             sc.ws[i] = y_clean[i] - ((xf / pf) * sl + intercept);
         }
         let se = population_std(&sc.ws[..n_valid]) / (n_valid as f64).sqrt();
@@ -144,11 +141,7 @@ pub(super) fn eval_correlated_seasonal_v2_series(
     let (s_total, var_total, denom) = if ncycles == 0 {
         (0.0, 0.0, 0.0)
     } else {
-        correlated_grouped_stats_series(
-            &y[..ncycles * p_len],
-            p_len as i32,
-            &mut sc.grouped_corr,
-        )
+        correlated_grouped_stats_series(&y[..ncycles * p_len], p_len as i32, &mut sc.grouped_corr)
     };
 
     let (slope, std_error) = if method_kind == 0 {

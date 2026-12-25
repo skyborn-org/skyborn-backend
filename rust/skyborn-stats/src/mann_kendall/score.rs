@@ -336,7 +336,7 @@ pub(super) fn compute_k_stat_presorted(
             while sub_start <= run_end {
                 let rv = right[idx_work[sub_start]];
                 let mut sub_end = sub_start;
-                while sub_end + 1 <= run_end && right[idx_work[sub_end + 1]] == rv {
+                while sub_end < run_end && right[idx_work[sub_end + 1]] == rv {
                     sub_end += 1;
                 }
                 let sr = (sub_end - sub_start + 1) as i64;

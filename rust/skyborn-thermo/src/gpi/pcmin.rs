@@ -2,7 +2,9 @@ use super::fast_math::{
     fast_exp_f64, fast_exp_f64x2, fast_exp_f64x4, fast_ln_f64, fast_ln_f64x2, fast_ln_f64x4,
     fast_pow_f64,
 };
-use super::{CapeResult, PiDiagnosticsResult, PiProfileResult, CKCD_SOLVER, K_TO_C, PA_TO_MB, UNDEF};
+use super::{
+    CapeResult, PiDiagnosticsResult, PiProfileResult, CKCD_SOLVER, K_TO_C, PA_TO_MB, UNDEF,
+};
 
 const SIG: f32 = 0.0_f32;
 const B_EXPONENT: f32 = 2.0_f32;
@@ -365,8 +367,7 @@ fn solve_moist_x2(
     }
 
     for k in 0..2 {
-        let mean_q =
-            buoyancy_param_dp * r[k] + (1.0 - buoyancy_param_dp) * parcel_mixing_ratio_dp;
+        let mean_q = buoyancy_param_dp * r[k] + (1.0 - buoyancy_param_dp) * parcel_mixing_ratio_dp;
         let tv_p = t[k] * (1.0 + r[k] * INV_EPS) / (1.0 + mean_q);
         vtdiff[idx + k] = tv_p - env_tv[idx + k];
     }
@@ -470,8 +471,7 @@ fn solve_moist_x4(
     }
 
     for k in 0..4 {
-        let mean_q =
-            buoyancy_param_dp * r[k] + (1.0 - buoyancy_param_dp) * parcel_mixing_ratio_dp;
+        let mean_q = buoyancy_param_dp * r[k] + (1.0 - buoyancy_param_dp) * parcel_mixing_ratio_dp;
         let tv_p = t[k] * (1.0 + r[k] * INV_EPS) / (1.0 + mean_q);
         vtdiff[idx + k] = tv_p - env_tv[idx + k];
     }
@@ -512,8 +512,8 @@ fn cape_from_cached_environment(
     }
 
     let parcel_temp_celsius = parcel_temp_dp - KELVIN_OFFSET;
-    let saturation_pressure =
-        MAG_BASE * fast_exp_f64(MAG_CONST_A * parcel_temp_celsius / (MAG_CONST_B + parcel_temp_celsius));
+    let saturation_pressure = MAG_BASE
+        * fast_exp_f64(MAG_CONST_A * parcel_temp_celsius / (MAG_CONST_B + parcel_temp_celsius));
     let vapor_pressure =
         parcel_mixing_ratio_dp * parcel_pressure_dp / (EPS + parcel_mixing_ratio_dp);
     let rh_raw = vapor_pressure / saturation_pressure;

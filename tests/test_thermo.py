@@ -11,14 +11,8 @@ from _oracle_helpers import (
     sample_sounding_3d,
 )
 from skybornbackend.calc.GPI.tropical_cyclone_potential_intensity import (
-    calculate_pi_4d_data,
-    calculate_pi_4d_diagnostics,
     calculate_pi_4d_diagnostics_with_missing,
-    calculate_pi_4d_with_missing,
     calculate_pi_gridded_data,
-    calculate_pi_gridded_diagnostics,
-    calculate_pi_gridded_diagnostics_with_missing,
-    calculate_pi_gridded_with_missing,
     calculate_pi_profile_diagnostics,
     calculate_pi_single_profile,
     cape as gpi_cape,

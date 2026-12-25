@@ -83,9 +83,15 @@ fn conservative_regrid<'py>(
     let aw_view = lat_weights.as_array();
     let lw_contig = lw_view.as_standard_layout();
     let aw_contig = aw_view.as_standard_layout();
-    let f_slice = f_contig.as_slice().expect("standard layout");
-    let lw_slice = lw_contig.as_slice().expect("standard layout");
-    let aw_slice = aw_contig.as_slice().expect("standard layout");
+    let f_slice = f_contig
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err("field must be contiguous"))?;
+    let lw_slice = lw_contig
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err("lon_weights must be contiguous"))?;
+    let aw_slice = aw_contig
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err("lat_weights must be contiguous"))?;
 
     let out_len = outer_size * ntgt_lon * ntgt_lat;
     // SAFETY: `rs_cons_regrid_uninit` initializes all `out_len` elements.
@@ -96,15 +102,8 @@ fn conservative_regrid<'py>(
                 std::slice::from_raw_parts_mut(py_out.data() as *mut MaybeUninit<f64>, out_len);
             maybe_detach(py, out_len, || {
                 rs_cons_regrid_uninit(
-                    f_slice,
-                    lw_slice,
-                    aw_slice,
-                    outer_size,
-                    nsrc_lon,
-                    nsrc_lat,
-                    ntgt_lon,
-                    ntgt_lat,
-                    out_uninit,
+                    f_slice, lw_slice, aw_slice, outer_size, nsrc_lon, nsrc_lat, ntgt_lon,
+                    ntgt_lat, out_uninit,
                 );
             });
         }
@@ -132,7 +131,9 @@ fn bilinear_regrid<'py>(
         ));
     }
     let f_contig = f_arr.as_standard_layout();
-    let f_slice = f_contig.as_slice().expect("standard layout");
+    let f_slice = f_contig
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err("field must be contiguous"))?;
     let out_len = tlon.len() * tlat.len();
     // SAFETY: `rs_bilinear_regrid_nd_uninit` initializes all `out_len` elements when `Ok(())`.
     unsafe {
@@ -181,7 +182,9 @@ fn bilinear_regrid_nd<'py>(
     out_shape.push(tlat.len());
 
     let f_contig = f_arr.as_standard_layout();
-    let f_slice = f_contig.as_slice().expect("standard layout");
+    let f_slice = f_contig
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err("field must be contiguous"))?;
     let out_len = outer_size * tlon.len() * tlat.len();
     // SAFETY: `rs_bilinear_regrid_nd_uninit` initializes all `out_len` elements when `Ok(())`.
     unsafe {
@@ -190,7 +193,9 @@ fn bilinear_regrid_nd<'py>(
             let out_uninit =
                 std::slice::from_raw_parts_mut(py_out.data() as *mut MaybeUninit<f64>, out_len);
             maybe_detach(py, out_len, || {
-                rs_bilinear_regrid_nd_uninit(f_slice, slon, slat, tlon, tlat, outer_size, out_uninit)
+                rs_bilinear_regrid_nd_uninit(
+                    f_slice, slon, slat, tlon, tlat, outer_size, out_uninit,
+                )
             })
             .map_err(PyValueError::new_err)?;
         }
@@ -276,7 +281,14 @@ fn nearest_regrid_apply<'py>(
     };
 
     maybe_detach(py, outer_size * target_size, || {
-        nearest_regrid_apply_bytes(src_bytes, idx_slice, outer_size, source_size, itemsize, out_bytes)
+        nearest_regrid_apply_bytes(
+            src_bytes,
+            idx_slice,
+            outer_size,
+            source_size,
+            itemsize,
+            out_bytes,
+        )
     })
     .map_err(PyValueError::new_err)?;
 

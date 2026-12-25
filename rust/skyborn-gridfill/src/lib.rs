@@ -108,26 +108,22 @@ impl GridFillFloat for f64 {
 }
 
 /// Initial guess strategy for masked / missing grid cells prior to iterative solving.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum InitMode {
     /// Fill missing cells with a constant (default `0.0`).
     Constant(f64),
     /// Fill missing cells on each latitude ring with that ring's valid mean.
+    #[default]
     ZonalMean,
     /// Fill missing segments on each latitude ring by cyclic/bounded linear interpolation.
     ZonalLinear,
 }
 
-impl Default for InitMode {
-    fn default() -> Self {
-        Self::ZonalMean
-    }
-}
-
 /// PDE / variational operator used to fill masked grid regions.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum FillMethod {
     /// Harmonic Laplace equation (`-L u = 0`); satisfies the discrete maximum principle (`overshoot == 0`).
+    #[default]
     Harmonic,
     /// Variational biharmonic (`L^T A L u = 0`); enforces `C^1` slope continuity across gap boundaries.
     Biharmonic,
@@ -144,12 +140,6 @@ pub enum FillMethod {
         /// Screening length scale in radians (`> 0.0`).
         length_scale_rad: f64,
     },
-}
-
-impl Default for FillMethod {
-    fn default() -> Self {
-        Self::Harmonic
-    }
 }
 
 impl FillMethod {
@@ -184,9 +174,10 @@ impl FillMethod {
 }
 
 /// Scale-invariant stopping tolerance specification.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum ToleranceSpec {
     /// Automatic scale-invariant relative tolerance (`1e-5`).
+    #[default]
     Auto,
     /// Relative tolerance against normalized discrete PDE residual and Young error estimate.
     Relative(f64),
@@ -194,25 +185,14 @@ pub enum ToleranceSpec {
     Absolute(f64),
 }
 
-impl Default for ToleranceSpec {
-    fn default() -> Self {
-        Self::Auto
-    }
-}
-
 /// Iteration budget specification.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MaxIterSpec {
     /// Scale iteration cap dynamically from BFS gap radius `D_max` and tolerance.
+    #[default]
     Auto,
     /// Fixed maximum iteration count.
     Fixed(u32),
-}
-
-impl Default for MaxIterSpec {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 /// Unified solver configuration for spherical and reduced Gaussian grid filling.
@@ -380,12 +360,12 @@ pub(crate) fn initialize_ring_values(
                     let base = seg_s_val[ns - 1];
                     let slope = (seg_e_val[0] - base) / denom;
                     let mut njj = 0usize;
-                    for jj in start..nlon {
-                        ring[jj] = (njj as f64) * slope + base;
+                    for cell in &mut ring[start..nlon] {
+                        *cell = (njj as f64) * slope + base;
                         njj += 1;
                     }
-                    for jj in 0..end {
-                        ring[jj] = (njj as f64) * slope + base;
+                    for cell in &mut ring[..end] {
+                        *cell = (njj as f64) * slope + base;
                         njj += 1;
                     }
                 }
@@ -688,14 +668,10 @@ mod tests {
         let npts: usize = pl.iter().sum();
         let mut rmask = vec![0_i32; npts];
         // Mask entire ring 0 (12 pts) -> adjacent to ring 1 -> D_max = 1
-        for i in 0..pl[0] {
-            rmask[i] = 1;
-        }
+        rmask[..pl[0]].fill(1);
         assert_eq!(compute_gap_radius_reduced(&rmask, &pl), 1);
         // Also mask ring 1 -> ring 0 now at distance 2 from ring 2 -> D_max = 2
-        for i in pl[0]..pl[0] + pl[1] {
-            rmask[i] = 1;
-        }
+        rmask[pl[0]..pl[0] + pl[1]].fill(1);
         assert_eq!(compute_gap_radius_reduced(&rmask, &pl), 2);
 
         assert!(optimal_sor_omega(1) > 1.0 && optimal_sor_omega(1) < 1.2);
@@ -890,7 +866,7 @@ mod tests {
             for j in 0..nlon {
                 let lon = 2.0 * PI * (j as f64) / (nlon as f64);
                 let val = 280.0 + 15.0 * lat.cos() * lon.cos() + 5.0 * lat.sin();
-                let masked = (i >= 5 && i <= 11 && j >= 10 && j <= 20) || i == 0;
+                let masked = ((5..=11).contains(&i) && (10..=20).contains(&j)) || i == 0;
                 if masked {
                     m_n2s[i * nlon + j] = 1;
                     m_s2n[si * nlon + j] = 1;
@@ -1091,12 +1067,12 @@ mod tests {
         let mut v_true = vec![0.0_f64; nlat * nlon];
         let mut mask_u = vec![0_i32; nlat * nlon];
         let mut mask_v = vec![0_i32; nlat * nlon];
-        for j in 0..nlat {
-            let ct = colat[j].cos();
-            for i in 0..nlon {
+        for (j, &colat_j) in colat.iter().enumerate() {
+            let ct = colat_j.cos();
+            for (i, &lon_i) in lon.iter().enumerate() {
                 let idx = j * nlon + i;
-                u_true[idx] = -u0 * lon[i].sin();
-                v_true[idx] = -u0 * ct * lon[i].cos();
+                u_true[idx] = -u0 * lon_i.sin();
+                v_true[idx] = -u0 * ct * lon_i.cos();
                 if j <= 3 {
                     mask_u[idx] = 1;
                     mask_v[idx] = 1;
@@ -1171,7 +1147,7 @@ mod tests {
                 let lam = 2.0 * PI * (i as f64) / (p as f64);
                 ru_true[off + i] = -u0 * lam.sin();
                 rv_true[off + i] = -u0 * ct * lam.cos();
-                if j <= 2 || (j >= 10 && j <= 18 && i >= p / 4 && i <= p / 2) {
+                if j <= 2 || ((10..=18).contains(&j) && i >= p / 4 && i <= p / 2) {
                     rmask[off + i] = 1;
                 }
             }
@@ -1287,4 +1263,3 @@ mod tests {
         assert!(binfos.iter().all(|i| i.converged));
     }
 }
-

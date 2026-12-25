@@ -111,11 +111,7 @@ fn normalize_axis(axis: isize, ndim: usize) -> PyResult<usize> {
             "interp_to_isentropic_nd requires arrays with ndim >= 1",
         ));
     }
-    let norm = if axis < 0 {
-        ndim as isize + axis
-    } else {
-        axis
-    };
+    let norm = if axis < 0 { ndim as isize + axis } else { axis };
     if norm < 0 || norm >= ndim as isize {
         return Err(PyValueError::new_err(format!(
             "lev_axis {axis} is out of bounds for array of dimension {ndim}"
@@ -830,17 +826,7 @@ fn dinterp_to_isentropic_corder_into<'py>(
     let work = nouter_u * ninner_u * (nlev_u + theta_vec.len());
     maybe_detach(py, work, || {
         rs_dinterp_to_isentropic_corder_into(
-            d_sl,
-            t_sl,
-            p_sl,
-            &theta_vec,
-            out_sl,
-            p0,
-            kappa,
-            spvl,
-            kxtrp,
-            nouter_u,
-            nlev_u,
+            d_sl, t_sl, p_sl, &theta_vec, out_sl, p0, kappa, spvl, kxtrp, nouter_u, nlev_u,
             ninner_u,
         )
     })

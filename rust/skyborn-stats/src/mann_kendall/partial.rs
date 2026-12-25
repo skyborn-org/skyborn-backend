@@ -105,7 +105,11 @@ fn partial_stats_series_with_cov(
 }
 
 #[inline]
-pub(super) fn partial_stats_series(x: &[f64], y: &[f64], sc: &mut PartialScratch) -> (f64, f64, f64) {
+pub(super) fn partial_stats_series(
+    x: &[f64],
+    y: &[f64],
+    sc: &mut PartialScratch,
+) -> (f64, f64, f64) {
     partial_stats_series_with_cov(x, y, None, sc)
 }
 

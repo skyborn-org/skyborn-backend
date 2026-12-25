@@ -72,8 +72,8 @@ fn parse_method(
         },
         other => {
             return Err(PyValueError::new_err(format!(
-                "unknown method '{other}', expected 'harmonic', 'biharmonic', 'blend', or 'screened'"
-            )))
+            "unknown method '{other}', expected 'harmonic', 'biharmonic', 'blend', or 'screened'"
+        )))
         }
     };
     m.validate().map_err(PyValueError::new_err)?;
@@ -262,6 +262,8 @@ fn return_fill_result(
     Ok(tup.into_any().unbind())
 }
 
+type GridfillStatsOut = (Py<PyArray1<u32>>, Py<PyArray1<f64>>);
+
 /// Exact drop-in replacement for Cython `poisson_fill_grids`:
 /// `poisson_fill_grids(grids, masks, relaxc, tolerance, itermax, cyclic, initialize_zonal, initialize_zonal_linear, initial_value)`
 #[pyfunction]
@@ -277,7 +279,7 @@ fn poisson_fill_grids<'py>(
     initialize_zonal: i32,
     initialize_zonal_linear: i32,
     initial_value: f64,
-) -> PyResult<(Py<PyArray1<u32>>, Py<PyArray1<f64>>)> {
+) -> PyResult<GridfillStatsOut> {
     let g_shape = grids.shape().to_vec();
     let m_shape = masks.shape().to_vec();
     let (nlat, nlon, ngrid) = (g_shape[0], g_shape[1], g_shape[2]);
@@ -363,7 +365,7 @@ fn poisson_fill_grids<'py>(
                     .zip(packed_m.par_chunks(plane))
                     .zip(ni.par_iter_mut())
                     .zip(rm.par_iter_mut())
-                    .for_each(|(((gp, mp), n_out), r_out)| {
+                    .try_for_each(|(((gp, mp), n_out), r_out)| {
                         let (it, rs) = poisson_fill_slice_inplace_with_const(
                             gp,
                             mp,
@@ -372,10 +374,11 @@ fn poisson_fill_grids<'py>(
                             &opts,
                             initial_value,
                         )
-                        .expect("validated shape");
+                        .map_err(PyValueError::new_err)?;
                         *n_out = it;
                         *r_out = rs;
-                    });
+                        Ok::<_, PyErr>(())
+                    })?;
             } else {
                 for k in 0..ngrid {
                     let gp = &mut packed_g[k * plane..(k + 1) * plane];
@@ -453,7 +456,7 @@ fn poisson_fill_corder<'py>(
     cyclic: bool,
     init_mode: &str,
     initial_value: f64,
-) -> PyResult<(Py<PyArray1<u32>>, Py<PyArray1<f64>>)> {
+) -> PyResult<GridfillStatsOut> {
     let opts = PoissonOptions {
         relaxc,
         tolerance,
@@ -1004,7 +1007,10 @@ struct SphericalPlan {
 #[pymethods]
 impl SphericalPlan {
     #[new]
-    fn new(colat_rad: PyReadonlyArray1<'_, f64>, mask: PyReadonlyArray2<'_, i32>) -> PyResult<Self> {
+    fn new(
+        colat_rad: PyReadonlyArray1<'_, f64>,
+        mask: PyReadonlyArray2<'_, i32>,
+    ) -> PyResult<Self> {
         let shape = mask.shape();
         let (nlat, nlon) = (shape[0], shape[1]);
         let colat = borrow_1d_f64(&colat_rad)?;
@@ -1263,8 +1269,8 @@ impl ReducedPlan {
         } else {
             Cow::Owned(mask.as_array().iter().copied().collect())
         };
-        let inner = ReducedGridFillPlan::new(&pl_vec, &colat, &mask_cow)
-            .map_err(PyValueError::new_err)?;
+        let inner =
+            ReducedGridFillPlan::new(&pl_vec, &colat, &mask_cow).map_err(PyValueError::new_err)?;
         Ok(Self { inner })
     }
 

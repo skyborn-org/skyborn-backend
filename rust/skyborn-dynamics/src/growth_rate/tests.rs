@@ -188,9 +188,20 @@ fn test_dbaroc_growth_rate_1d_ier_codes_and_modes() {
 
     // Error codes 1..=5
     assert_eq!(
-        dbaroc_growth_rate_1d(&u[..2], &theta[..2], &p[..2], &t[..2], f_cor, beta, 1, 1, 200, 1.0)
-            .unwrap()
-            .1,
+        dbaroc_growth_rate_1d(
+            &u[..2],
+            &theta[..2],
+            &p[..2],
+            &t[..2],
+            f_cor,
+            beta,
+            1,
+            1,
+            200,
+            1.0
+        )
+        .unwrap()
+        .1,
         1
     );
     assert_eq!(
@@ -237,9 +248,19 @@ fn test_dbaroc_growth_rate_1d_ier_codes_and_modes() {
     assert!(g_low > 0.0 && g_low.is_finite());
 
     // Equator with no turning point -> ier = 300
-    let (_, ier_300) =
-        dbaroc_growth_rate_1d(&u, &theta, &p, &t, 0.0, 2.0 * OMEGA / RADIUS, 1, 1, 200, 1.0)
-            .unwrap();
+    let (_, ier_300) = dbaroc_growth_rate_1d(
+        &u,
+        &theta,
+        &p,
+        &t,
+        0.0,
+        2.0 * OMEGA / RADIUS,
+        1,
+        1,
+        200,
+        1.0,
+    )
+    .unwrap();
     assert_eq!(ier_300, 300);
 }
 
@@ -264,14 +285,17 @@ fn test_dbaroc_growth_rate_profiles_f_and_c_order_and_parallel() {
         beta[col] = 2.0 * OMEGA * rad.cos() / RADIUS;
         zonal_len[col] = 2.0 * PI * RADIUS * rad.cos();
 
-        let p_top = if col == 3 { 10000.0 } else { 20000.0 + 1000.0 * (col as f64) };
+        let p_top = if col == 3 {
+            10000.0
+        } else {
+            20000.0 + 1000.0 * (col as f64)
+        };
         for k in 0..nlev_in {
             u_rows[k][col] = 8.0 + 7.5 * (k as f64) + 0.5 * (col as f64);
             t_rows[k][col] = 220.0 + 17.0 * (k as f64);
         }
-        for k in 0..nlev_out {
-            p_tgt_rows[k][col] =
-                p_top + (100000.0 - p_top) * (k as f64) / ((nlev_out - 1) as f64);
+        for (k, p_row) in p_tgt_rows.iter_mut().enumerate() {
+            p_row[col] = p_top + (100000.0 - p_top) * (k as f64) / ((nlev_out - 1) as f64);
         }
     }
 
@@ -351,8 +375,8 @@ fn test_dbaroc_growth_rate_profiles_f_and_c_order_and_parallel() {
     .unwrap();
 
     for col in 0..nprofile {
-        let gc = unsafe { growth_c[col].assume_init() };
-        let ic = unsafe { ier_c[col].assume_init() };
+        // SAFETY: `dbaroc_growth_rate_c_order_uninit` initialized all `nprofile` entries.
+        let (gc, ic) = unsafe { (growth_c[col].assume_init(), ier_c[col].assume_init()) };
         assert_eq!(ic, ier_f[col]);
         if ic == 0 {
             assert!((gc - growth_f[col]).abs() <= 1e-15);
@@ -433,8 +457,7 @@ fn test_fast_eig_matches_qz_across_baroc_and_barot() {
     for n in 1..off {
         al[n - 1] = u[n] * f2 / (dz2[n] * nz[n - 1]);
         au[n] = u[n] * f2 / (dz2[n] * nz[n]);
-        ad[n] = beta
-            + u[n] * f2 / dz2[n] * (-1.0 / nz[n - 1] - 1.0 / nz[n])
+        ad[n] = beta + u[n] * f2 / dz2[n] * (-1.0 / nz[n - 1] - 1.0 / nz[n])
             - f2 / dz2[n] * (((u[n - 1] - u[n]) / nz[n - 1]) - ((u[n] - u[n + 1]) / nz[n]));
         bl[n - 1] = f2 / (dz2[n] * nz[n - 1]);
         bu[n] = f2 / (dz2[n] * nz[n]);
@@ -442,8 +465,7 @@ fn test_fast_eig_matches_qz_across_baroc_and_barot() {
     }
     al[off - 1] = u[off] * f2 / (dz2[off] * nz[off - 1]);
     bl[off - 1] = f2 / (dz2[off] * nz[off - 1]);
-    ad[off] = beta
-        + u[off] * f2 / dz2[off] * (-1.0 / nz[off - 1])
+    ad[off] = beta + u[off] * f2 / dz2[off] * (-1.0 / nz[off - 1])
         - f2 / dz2[off] * ((u[off - 1] - u[off]) / nz[off - 1]);
     bd[off] = f2 / dz2[off] * (-1.0 / nz[off - 1]);
 
@@ -456,9 +478,19 @@ fn test_fast_eig_matches_qz_across_baroc_and_barot() {
 
     for k in 0..200 {
         let kval = (k as f64) * WAVENUMBER_STEP;
-        let g_fast =
-            eig::solve_tridiag_mode_fast(nlev, &u, &ad, &al, &au, &bd, &bl, &bu, kval, &mut scratch)
-                .unwrap();
+        let g_fast = eig::solve_tridiag_mode_fast(
+            nlev,
+            &u,
+            &ad,
+            &al,
+            &au,
+            &bd,
+            &bl,
+            &bu,
+            kval,
+            &mut scratch,
+        )
+        .unwrap();
 
         let kval2 = kval * kval;
         let kval3 = kval2 * kval;
@@ -474,12 +506,21 @@ fn test_fast_eig_matches_qz_across_baroc_and_barot() {
             b_qz[i * nlev + i + 1] = bl[i];
             b_qz[(i + 1) * nlev + i] = bu[i];
         }
-        let (g_qz, info) =
-            generalized_eig_max_imag(nlev, &mut a_qz, &mut b_qz, &mut alfr, &mut alfi, &mut beta_v)
-                .unwrap();
+        let (g_qz, info) = generalized_eig_max_imag(
+            nlev,
+            &mut a_qz,
+            &mut b_qz,
+            &mut alfr,
+            &mut alfi,
+            &mut beta_v,
+        )
+        .unwrap();
         assert_eq!(info, 0);
         let diff = (g_fast - g_qz).abs();
         let tol = 1e-14 + 1e-11 * g_qz.abs();
-        assert!(diff <= tol, "k={k}: g_fast={g_fast}, g_qz={g_qz}, diff={diff}, tol={tol}");
+        assert!(
+            diff <= tol,
+            "k={k}: g_fast={g_fast}, g_qz={g_qz}, diff={diff}, tol={tol}"
+        );
     }
 }

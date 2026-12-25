@@ -325,6 +325,7 @@ pub fn apply_filter_1d_uninit(data: &[f64], weights: &[f64], out: &mut [MaybeUni
 /// Apply 1D Lanczos filter with mirror/reflect boundaries (`idx = |k|` at 0, `2n-2-k` at `n-1`).
 pub fn apply_filter_1d(data: &[f64], weights: &[f64], out: &mut [f64]) {
     let n = data.len().min(out.len());
+    // SAFETY: `out` is initialized `f64` and `MaybeUninit<f64>` has identical layout; we only write `..n`.
     let uninit_out =
         unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut MaybeUninit<f64>, n) };
     apply_filter_1d_uninit(&data[..n], weights, uninit_out);
@@ -355,6 +356,7 @@ pub fn apply_filter_1d_periodic_uninit(
 /// Apply 1D Lanczos filter with periodic boundaries.
 pub fn apply_filter_1d_periodic(data: &[f64], weights: &[f64], out: &mut [f64]) {
     let n = data.len().min(out.len());
+    // SAFETY: `out` is initialized `f64` and `MaybeUninit<f64>` has identical layout; we only write `..n`.
     let uninit_out =
         unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut MaybeUninit<f64>, n) };
     apply_filter_1d_periodic_uninit(&data[..n], weights, uninit_out);
@@ -410,6 +412,7 @@ pub fn apply_filter_1d_batch(
     out: &mut [f64],
 ) {
     let total = nseries * n;
+    // SAFETY: `out` has `total` initialized `f64` elements and `MaybeUninit<f64>` has identical layout.
     let uninit_out =
         unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut MaybeUninit<f64>, total) };
     apply_filter_1d_batch_uninit(data, nseries, n, weights, periodic, uninit_out);
@@ -496,9 +499,8 @@ fn filter_outer_axis_row(
     }
 
     // Safety: first_end >= 1 wrote every element of dst_row[..inner].
-    let dst_init = unsafe {
-        std::slice::from_raw_parts_mut(dst_row.as_mut_ptr() as *mut f64, inner)
-    };
+    let dst_init =
+        unsafe { std::slice::from_raw_parts_mut(dst_row.as_mut_ptr() as *mut f64, inner) };
 
     let mut wj = first_end;
     while wj + 4 <= wlen {
@@ -596,9 +598,8 @@ pub fn apply_filter_2d_c_uninit(
         // Pass 1: filter along y (outer axis, stride nx)
         filter_outer_axis_uninit(data, ny, nx, weights_y, temp_uninit);
         // Safety: filter_outer_axis_uninit initialized all `total` elements.
-        let temp_init = unsafe {
-            std::slice::from_raw_parts(temp_uninit.as_ptr() as *const f64, total)
-        };
+        let temp_init =
+            unsafe { std::slice::from_raw_parts(temp_uninit.as_ptr() as *const f64, total) };
         // Pass 2: filter along x (contiguous rows of length nx)
         apply_filter_1d_batch_uninit(temp_init, ny, nx, weights_x, false, filtered);
     });
@@ -621,9 +622,8 @@ pub fn apply_filter_2d_f_uninit(
         // Pass 1: filter along y (contiguous columns of length ny)
         apply_filter_1d_batch_uninit(data, nx, ny, weights_y, false, temp_uninit);
         // Safety: apply_filter_1d_batch_uninit initialized all `total` elements.
-        let temp_init = unsafe {
-            std::slice::from_raw_parts(temp_uninit.as_ptr() as *const f64, total)
-        };
+        let temp_init =
+            unsafe { std::slice::from_raw_parts(temp_uninit.as_ptr() as *const f64, total) };
         // Pass 2: filter along x (outer axis of F-order `(nx, ny)`, broadcasting weights across contiguous y-lanes)
         filter_outer_axis_uninit(temp_init, nx, ny, weights_x, filtered);
     });
@@ -639,8 +639,10 @@ pub fn apply_filter_2d_f(
     filtered: &mut [f64],
 ) {
     let total = ny * nx;
-    let uninit_out =
-        unsafe { std::slice::from_raw_parts_mut(filtered.as_mut_ptr() as *mut MaybeUninit<f64>, total) };
+    // SAFETY: `filtered` has `total` initialized `f64` elements and `MaybeUninit<f64>` has identical layout.
+    let uninit_out = unsafe {
+        std::slice::from_raw_parts_mut(filtered.as_mut_ptr() as *mut MaybeUninit<f64>, total)
+    };
     apply_filter_2d_f_uninit(data, ny, nx, weights_y, weights_x, uninit_out);
 }
 
@@ -665,6 +667,7 @@ pub fn apply_filter_3d_c_uninit(
     let temp1_uninit = &mut temp1.spare_capacity_mut()[..total];
     // Pass 1: z (outer axis, stride ny * nx)
     filter_outer_axis_uninit(data, nz, plane_yx, weights_z, temp1_uninit);
+    // SAFETY: `filter_outer_axis_uninit` initialized all `total` elements of `temp1`.
     unsafe { temp1.set_len(total) };
 
     let mut temp2 = Vec::<f64>::with_capacity(total);
@@ -688,7 +691,10 @@ pub fn apply_filter_3d_c_uninit(
                 }
             });
     } else {
-        for (src_p, dst_p) in temp1.chunks(plane_yx).zip(temp2_uninit.chunks_mut(plane_yx)) {
+        for (src_p, dst_p) in temp1
+            .chunks(plane_yx)
+            .zip(temp2_uninit.chunks_mut(plane_yx))
+        {
             for i in 0..ny {
                 filter_outer_axis_row(
                     src_p,
@@ -701,6 +707,7 @@ pub fn apply_filter_3d_c_uninit(
             }
         }
     }
+    // SAFETY: Pass 2 initialized all `total` elements of `temp2`.
     unsafe { temp2.set_len(total) };
 
     // Pass 3: x (contiguous rows of length nx)
@@ -728,6 +735,7 @@ pub fn apply_filter_3d_f_uninit(
     let temp1_uninit = &mut temp1.spare_capacity_mut()[..total];
     // Pass 1: z (contiguous length nz)
     apply_filter_1d_batch_uninit(data, ny * nx, nz, weights_z, false, temp1_uninit);
+    // SAFETY: `apply_filter_1d_batch_uninit` initialized all `total` elements of `temp1`.
     unsafe { temp1.set_len(total) };
 
     let mut temp2 = Vec::<f64>::with_capacity(total);
@@ -751,7 +759,10 @@ pub fn apply_filter_3d_f_uninit(
                 }
             });
     } else {
-        for (src_p, dst_p) in temp1.chunks(plane_zy).zip(temp2_uninit.chunks_mut(plane_zy)) {
+        for (src_p, dst_p) in temp1
+            .chunks(plane_zy)
+            .zip(temp2_uninit.chunks_mut(plane_zy))
+        {
             for i in 0..ny {
                 filter_outer_axis_row(
                     src_p,
@@ -764,6 +775,7 @@ pub fn apply_filter_3d_f_uninit(
             }
         }
     }
+    // SAFETY: Pass 2 initialized all `total` elements of `temp2`.
     unsafe { temp2.set_len(total) };
 
     // Pass 3: x (outer axis of F-order `(nx, nz * ny)`)
@@ -783,9 +795,13 @@ pub fn apply_filter_3d_f(
     filtered: &mut [f64],
 ) {
     let total = nz * ny * nx;
-    let uninit_out =
-        unsafe { std::slice::from_raw_parts_mut(filtered.as_mut_ptr() as *mut MaybeUninit<f64>, total) };
-    apply_filter_3d_f_uninit(data, nz, ny, nx, weights_z, weights_y, weights_x, uninit_out);
+    // SAFETY: `filtered` has `total` initialized `f64` elements and `MaybeUninit<f64>` has identical layout.
+    let uninit_out = unsafe {
+        std::slice::from_raw_parts_mut(filtered.as_mut_ptr() as *mut MaybeUninit<f64>, total)
+    };
+    apply_filter_3d_f_uninit(
+        data, nz, ny, nx, weights_z, weights_y, weights_x, uninit_out,
+    );
 }
 
 #[cfg(test)]
@@ -855,7 +871,15 @@ mod tests {
             }
         }
         let mut out_c_vec = Vec::<f64>::with_capacity(ny * nx);
-        apply_filter_2d_c_uninit(&data_c, ny, nx, &wy, &wx, &mut out_c_vec.spare_capacity_mut()[..ny * nx]);
+        apply_filter_2d_c_uninit(
+            &data_c,
+            ny,
+            nx,
+            &wy,
+            &wx,
+            &mut out_c_vec.spare_capacity_mut()[..ny * nx],
+        );
+        // SAFETY: `apply_filter_2d_c_uninit` initialized all `ny * nx` elements.
         unsafe { out_c_vec.set_len(ny * nx) };
 
         let mut out_f_vec = vec![0.0_f64; ny * nx];
@@ -894,6 +918,7 @@ mod tests {
             &wx,
             &mut o3_c.spare_capacity_mut()[..total3],
         );
+        // SAFETY: `apply_filter_3d_c_uninit` initialized all `total3` elements.
         unsafe { o3_c.set_len(total3) };
 
         let mut o3_f = vec![0.0_f64; total3];
@@ -903,9 +928,8 @@ mod tests {
         for k in 0..nz {
             for i in 0..ny3 {
                 for j in 0..nx3 {
-                    max_d3 = max_d3.max(
-                        (o3_c[(k * ny3 + i) * nx3 + j] - o3_f[(j * ny3 + i) * nz + k]).abs(),
-                    );
+                    max_d3 = max_d3
+                        .max((o3_c[(k * ny3 + i) * nx3 + j] - o3_f[(j * ny3 + i) * nz + k]).abs());
                 }
             }
         }

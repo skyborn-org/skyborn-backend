@@ -9,11 +9,11 @@ use std::mem::MaybeUninit;
 use rayon::prelude::*;
 use skyborn_core::PAR_WORK_THRESHOLD;
 
-pub use crate::GridInput3D;
 use crate::common::{
     adaptive_chunk_cols, c_to_f_col, grid_col_indices, validate_3d_shapes, OutputOrder,
     PressureGrid, SyncPtr, INLINE_LEVELS,
 };
+pub use crate::GridInput3D;
 
 const STACK_LEVELS: usize = INLINE_LEVELS;
 const STACK_LAY_LEVELS: usize = 2 * STACK_LEVELS + 2;
@@ -222,7 +222,14 @@ fn filter_finite_grid_col(
     {
         let start = col_f * nlev;
         let end = start + nlev;
-        return filter_finite_slices(&hs[start..end], &us[start..end], &vs[start..end], h_out, u_out, v_out);
+        return filter_finite_slices(
+            &hs[start..end],
+            &us[start..end],
+            &vs[start..end],
+            h_out,
+            u_out,
+            v_out,
+        );
     }
 
     let f_base = col_f * nlev;
@@ -346,11 +353,17 @@ fn detect_shared_height_plan(
     let has_bottom = h_lay.contains(&params.bottom_m);
     let has_top = h_lay.contains(&top_m);
     if !has_bottom {
-        let pos = h_lay.iter().position(|&hz| hz > params.bottom_m).unwrap_or(h_lay.len());
+        let pos = h_lay
+            .iter()
+            .position(|&hz| hz > params.bottom_m)
+            .unwrap_or(h_lay.len());
         h_lay.insert(pos, params.bottom_m);
     }
     if !has_top {
-        let pos = h_lay.iter().position(|&hz| hz > top_m).unwrap_or(h_lay.len());
+        let pos = h_lay
+            .iter()
+            .position(|&hz| hz > top_m)
+            .unwrap_or(h_lay.len());
         h_lay.insert(pos, top_m);
     }
 
@@ -741,6 +754,7 @@ fn srh_grid_impl(
                                 } else {
                                     grid_col_indices(c, nlat, nlon)
                                 };
+                                // SAFETY: `out_idx` is unique to `c` and `< ncols`.
                                 unsafe {
                                     pos_ptr.write_at(out_idx, res.pos);
                                     neg_ptr.write_at(out_idx, res.neg);
@@ -814,6 +828,7 @@ fn srh_grid_impl(
                     } else {
                         grid_col_indices(col, nlat, nlon)
                     };
+                    // SAFETY: `out_idx` is unique to `col` and `< ncols`.
                     unsafe {
                         pos_ptr.write_at(out_idx, res.pos);
                         neg_ptr.write_at(out_idx, res.neg);
@@ -846,6 +861,7 @@ fn srh_grid_impl(
         } else {
             grid_col_indices(col_f, nlat, nlon)
         };
+        // SAFETY: `idx` is unique to `col_f` and `< ncols`.
         unsafe {
             pos_ptr.write_at(idx, res.pos);
             neg_ptr.write_at(idx, res.neg);
@@ -1174,8 +1190,8 @@ mod tests {
         .unwrap();
 
         for idx in 0..ncols {
-            let pf = unsafe { pos_f[idx].assume_init() };
-            let pc = unsafe { pos_c[idx].assume_init() };
+            // SAFETY: `srh_grid_into_uninit` initialized all `ncols` entries in both buffers.
+            let (pf, pc) = unsafe { (pos_f[idx].assume_init(), pos_c[idx].assume_init()) };
             assert!((pf - expected.pos).abs() < 1e-12);
             assert!((pc - expected.pos).abs() < 1e-12);
         }

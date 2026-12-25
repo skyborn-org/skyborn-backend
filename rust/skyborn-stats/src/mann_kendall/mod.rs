@@ -162,9 +162,13 @@ fn validate_strided_span(
             .and_then(|n| n.checked_mul(stride))
             .ok_or(MannKendallError::SizeOverflow)?;
         if span >= 0 {
-            max_off = max_off.checked_add(span).ok_or(MannKendallError::SizeOverflow)?;
+            max_off = max_off
+                .checked_add(span)
+                .ok_or(MannKendallError::SizeOverflow)?;
         } else {
-            min_off = min_off.checked_add(span).ok_or(MannKendallError::SizeOverflow)?;
+            min_off = min_off
+                .checked_add(span)
+                .ok_or(MannKendallError::SizeOverflow)?;
         }
     }
     if min_off < 0 || (max_off as usize) >= slice_len {
@@ -222,14 +226,7 @@ impl<'a> Matrix2D<'a> {
         if data.len() != total {
             return Err(MannKendallError::InputLengthMismatch);
         }
-        Self::new(
-            FloatSlice::F64(data),
-            0,
-            ntime,
-            nseries,
-            1,
-            ntime as isize,
-        )
+        Self::new(FloatSlice::F64(data), 0, ntime, nseries, 1, ntime as isize)
     }
 
     /// Construct a contiguous C-order `(ntime, nseries)` `f64` view.
@@ -257,7 +254,10 @@ impl<'a> Matrix2D<'a> {
         validate_strided_span(
             self.data.len(),
             self.offset,
-            &[(self.ntime, self.row_stride), (self.nseries, self.col_stride)],
+            &[
+                (self.ntime, self.row_stride),
+                (self.nseries, self.col_stride),
+            ],
         )
     }
 
@@ -588,6 +588,7 @@ pub fn compute_grouped_slope_count(n: usize, period: i32) -> usize {
 // ============================================================================
 
 #[inline]
+#[allow(clippy::excessive_precision)]
 fn cody_erfc_nonneg(x: f64) -> f64 {
     const SQRPI: f64 = 5.6418958354775628695e-1;
     const A: [f64; 5] = [

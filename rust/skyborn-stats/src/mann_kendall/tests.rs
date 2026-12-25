@@ -79,6 +79,7 @@ fn make_pseudo_random(n: usize, seed: u64) -> Vec<f64> {
 }
 
 #[test]
+#[allow(clippy::excessive_precision)]
 fn cody_erfc_matches_reference_to_machine_precision() {
     // Precomputed exact reference values from IEEE-754 libm erfc across all 3 Cody branches.
     let cases: [(f64, f64); 14] = [
@@ -86,7 +87,10 @@ fn cody_erfc_matches_reference_to_machine_precision() {
         (0.1, 8.87537083981715158e-01),
         (0.46875, 5.07386526782062086e-01),
         (0.5, 4.79500122186953481e-01),
-        (1.959963984540054 * std::f64::consts::FRAC_1_SQRT_2, 4.99999999999999889e-02),
+        (
+            1.959963984540054 * std::f64::consts::FRAC_1_SQRT_2,
+            4.99999999999999889e-02,
+        ),
         (2.5, 4.06952017444958973e-04),
         (4.0, 1.54172579002800200e-08),
         (4.0001, 1.54045647435901483e-08),
@@ -103,7 +107,10 @@ fn cody_erfc_matches_reference_to_machine_precision() {
             assert_eq!(got, 0.0, "x={x}");
         } else {
             let rel = (got - expected).abs() / expected;
-            assert!(rel <= 1e-14, "x={x}: got={got}, expected={expected}, rel={rel}");
+            assert!(
+                rel <= 1e-14,
+                "x={x}: got={got}, expected={expected}, rel={rel}"
+            );
         }
     }
     assert!(erfc_f64(f64::NAN).is_nan());
@@ -341,8 +348,16 @@ fn batch_entry_points_and_edge_cases() {
     let mut s_par = vec![0.0; nseries];
     let mut v_par = vec![0.0; nseries];
     let mut sl_par = vec![0.0; nseries];
-    mk_score_var_sen_batch(&big, ntime, nseries, true, &mut s_par, &mut v_par, &mut sl_par)
-        .unwrap();
+    mk_score_var_sen_batch(
+        &big,
+        ntime,
+        nseries,
+        true,
+        &mut s_par,
+        &mut v_par,
+        &mut sl_par,
+    )
+    .unwrap();
     assert!((s_par[0] - brute_force_s(&big[..ntime])).abs() <= 1e-13);
     assert!((sl_par[0] - brute_force_sen_slope(&big[..ntime])).abs() <= 1e-13);
 
@@ -434,18 +449,17 @@ fn v2_c_order_f32_and_strided_match_f_order_f64() {
             )
             .unwrap();
 
-            assert_eq!(h_f, h_c, "h mismatch for test={test_kind}, method={method_kind}");
+            assert_eq!(
+                h_f, h_c,
+                "h mismatch for test={test_kind}, method={method_kind}"
+            );
             for i in 0..nseries {
                 assert!(
                     (tr_f[i].is_nan() && tr_c[i].is_nan()) || (tr_f[i] - tr_c[i]).abs() <= 1e-14,
                     "trend mismatch at i={i}, test={test_kind}"
                 );
-                assert!(
-                    (p_f[i].is_nan() && p_c[i].is_nan()) || (p_f[i] - p_c[i]).abs() <= 1e-14
-                );
-                assert!(
-                    (z_f[i].is_nan() && z_c[i].is_nan()) || (z_f[i] - z_c[i]).abs() <= 1e-14
-                );
+                assert!((p_f[i].is_nan() && p_c[i].is_nan()) || (p_f[i] - p_c[i]).abs() <= 1e-14);
+                assert!((z_f[i].is_nan() && z_c[i].is_nan()) || (z_f[i] - z_c[i]).abs() <= 1e-14);
                 assert!(
                     (tau_f[i].is_nan() && tau_c[i].is_nan())
                         || (tau_f[i] - tau_c[i]).abs() <= 1e-14
@@ -516,9 +530,7 @@ fn v2_c_order_f32_and_strided_match_f_order_f64() {
     .unwrap();
     assert_eq!(h32, h64);
     for i in 0..nseries {
-        assert!(
-            (tr32[i].is_nan() && tr64[i].is_nan()) || (tr32[i] - tr64[i]).abs() <= 1e-14
-        );
+        assert!((tr32[i].is_nan() && tr64[i].is_nan()) || (tr32[i] - tr64[i]).abs() <= 1e-14);
     }
 
     // Verify lag OOB error on clean series vs NaN on NaN-only series
@@ -553,11 +565,26 @@ fn v2_grouped_and_partial_match_edge_cases() {
     let z_crit = 1.959963984540054;
     // 3D (ntime=5, ngroups=2, nseries=2)
     let data3d = [
-        1.0, 5.0, 2.0, 4.0,
-        2.0, 4.0, 3.0, f64::NAN,
-        3.0, 3.0, 4.0, 2.0,
-        4.0, 2.0, 5.0, 1.0,
-        5.0, 1.0, 6.0, 0.5,
+        1.0,
+        5.0,
+        2.0,
+        4.0,
+        2.0,
+        4.0,
+        3.0,
+        f64::NAN,
+        3.0,
+        3.0,
+        4.0,
+        2.0,
+        4.0,
+        2.0,
+        5.0,
+        1.0,
+        5.0,
+        1.0,
+        6.0,
+        0.5,
     ];
     for &tk in &[0, 1] {
         let mut tr = [0.0; 2];
@@ -587,21 +614,33 @@ fn v2_grouped_and_partial_match_edge_cases() {
 
     // Partial v2 with 1D covariate vs broadcast 2D covariate (including NaNs)
     let resp = [
-        1.0, 2.0,
-        2.0, f64::NAN,
-        3.0, 4.0,
-        4.0, 5.0,
-        5.0, 6.0,
-        6.0, 7.0,
+        1.0,
+        2.0,
+        2.0,
+        f64::NAN,
+        3.0,
+        4.0,
+        4.0,
+        5.0,
+        5.0,
+        6.0,
+        6.0,
+        7.0,
     ];
     let cov1d = [0.5, 1.0, f64::NAN, 2.0, 2.5, 3.0];
     let cov2d = [
-        0.5, 0.5,
-        1.0, 1.0,
-        f64::NAN, f64::NAN,
-        2.0, 2.0,
-        2.5, 2.5,
-        3.0, 3.0,
+        0.5,
+        0.5,
+        1.0,
+        1.0,
+        f64::NAN,
+        f64::NAN,
+        2.0,
+        2.0,
+        2.5,
+        2.5,
+        3.0,
+        3.0,
     ];
 
     let mut tr1 = [0.0; 2];
@@ -830,7 +869,14 @@ fn large_512x256_batch_sen_and_autocorr_no_panic() {
         let mut cursor = 0usize;
         let mut seen = 0u64;
         let mut out = Vec::new();
-        merge_sort_pairs_sample(&mut seq, &mut tmp, &targets, &mut cursor, &mut seen, &mut out);
+        merge_sort_pairs_sample(
+            &mut seq,
+            &mut tmp,
+            &targets,
+            &mut cursor,
+            &mut seen,
+            &mut out,
+        );
         assert_eq!(cursor, targets.len());
         assert_eq!(out.len(), targets.len());
     }
@@ -838,8 +884,10 @@ fn large_512x256_batch_sen_and_autocorr_no_panic() {
     let mut s_yw = vec![0.0_f64; nseries];
     let mut v_yw = vec![0.0_f64; nseries];
     let mut sl_yw = vec![0.0_f64; nseries];
-    mk_yue_wang_score_var_sen_batch(&f_data, ntime, nseries, 200, &mut s_yw, &mut v_yw, &mut sl_yw)
-        .unwrap();
+    mk_yue_wang_score_var_sen_batch(
+        &f_data, ntime, nseries, 200, &mut s_yw, &mut v_yw, &mut sl_yw,
+    )
+    .unwrap();
     assert!(sl_yw.iter().all(|v| v.is_finite()));
 
     let z_crit = 1.959963984540054;
@@ -870,7 +918,12 @@ fn large_512x256_batch_sen_and_autocorr_no_panic() {
         assert!(tr.iter().all(|v| v.is_finite()));
         for (i, &pv) in p.iter().enumerate() {
             if !pv.is_finite() {
-                assert!(z[i].is_nan(), "tk={tk}, i={i}: p={pv}, z={}, tr={}", z[i], tr[i]);
+                assert!(
+                    z[i].is_nan(),
+                    "tk={tk}, i={i}: p={pv}, z={}, tr={}",
+                    z[i],
+                    tr[i]
+                );
             }
         }
     }

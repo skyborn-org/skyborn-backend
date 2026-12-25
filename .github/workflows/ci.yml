@@ -1,120 +1,208 @@
 name: CI
 
 on:
-  push:
-    branches: [main, "dev/rust-backend"]
-    paths-ignore:
-      - "**.md"
-      - "assets/**"
-      - "legacy/**"
-      - "tools/**"
-      - "benchmarks/**"
-      - "LICENSE*"
   pull_request:
-    branches: [main, "dev/rust-backend"]
-    paths-ignore:
-      - "**.md"
-      - "assets/**"
-      - "legacy/**"
-      - "tools/**"
-      - "benchmarks/**"
-      - "LICENSE*"
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 4 * * 0"
   workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: "Run full multi-OS matrix even on private repositories"
+        type: boolean
+        default: true
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_TEST_STRIP: "symbols"
+
 jobs:
-  rust-check:
-    name: Rust Unit Tests & Doc Check
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+  changes:
+    name: Change filter & single-source version guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
-      matrix: ${{ steps.set-matrix.outputs.matrix }}
-      run_rust: ${{ steps.changes.outputs.run_rust }}
-
+      rust_quality: ${{ steps.filter.outputs.rust_quality }}
+      rust_test: ${{ steps.filter.outputs.rust_test }}
+      rust_crates: ${{ steps.filter.outputs.rust_crates }}
+      rust_test_args: ${{ steps.filter.outputs.rust_test_args }}
+      type_check: ${{ steps.filter.outputs.type_check }}
+      python_test: ${{ steps.filter.outputs.python_test }}
+      full_ci: ${{ steps.filter.outputs.full_ci }}
+      rust_os_matrix: ${{ steps.filter.outputs.rust_os_matrix }}
+      python_matrix: ${{ steps.filter.outputs.python_matrix }}
     steps:
-      - name: Select test matrix
-        id: set-matrix
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo 'matrix={"include":[{"os":"ubuntu-latest","python-version":"3.10"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.15"},{"os":"ubuntu-24.04-arm","python-version":"3.12"}]}' >> "$GITHUB_OUTPUT"
-          else
-            echo 'matrix={"include":[{"os":"ubuntu-latest","python-version":"3.10"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.15"},{"os":"ubuntu-24.04-arm","python-version":"3.12"},{"os":"macos-15","python-version":"3.12"},{"os":"macos-15","python-version":"3.15"}]}' >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           fetch-depth: 0
+
+      - id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+          INPUT_FULL_MATRIX: ${{ inputs.full_matrix }}
+          PR_HAS_FULL_CI_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: python3 -B tools/fast_verify.py --ci-plan --github-output "$GITHUB_OUTPUT"
+
+      - name: Single-source version & manifest guard
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import os, pathlib, re, subprocess, tomllib
+
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          ver = cargo["workspace"]["package"]["version"]
+          assert re.match(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$", ver), f"Invalid SemVer: {ver!r}"
+
+          pyproj = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          assert "version" in pyproj["project"].get("dynamic", []), "pyproject.toml must use dynamic = ['version']"
+          assert "version" not in pyproj["project"], "pyproject.toml must not hardcode version"
+
+          sub_tomls = sorted(pathlib.Path("rust").glob("*/Cargo.toml"))
+          assert sub_tomls, "Expected workspace crates under rust/*/Cargo.toml"
+          for sub_toml in sub_tomls:
+              sub = tomllib.loads(sub_toml.read_text(encoding="utf-8"))
+              assert sub["package"]["version"] == {"workspace": True}, f"{sub_toml} must inherit version.workspace = true"
+
+          if os.environ.get("EVENT_NAME") == "pull_request" and os.environ.get("BASE_REF"):
+              base_ref = f"origin/{os.environ['BASE_REF']}"
+              has_base_cargo = subprocess.run(
+                  ["git", "cat-file", "-e", f"{base_ref}:Cargo.toml"],
+                  check=False,
+              ).returncode == 0
+              if has_base_cargo:
+                  base_raw = subprocess.check_output(["git", "show", f"{base_ref}:Cargo.toml"], text=True)
+                  base_ver = tomllib.loads(base_raw)["workspace"]["package"]["version"]
+                  if ver != base_ver:
+                      tags = subprocess.check_output(["git", "tag", "-l", f"v{ver}"], text=True).strip()
+                      assert not tags, f"Cargo.toml bumped to {ver}, but tag v{ver} already exists!"
+          print(f"VERSION_GUARD_OK version={ver}")
+          PY
+
+  rust-quality:
+    needs: changes
+    if: needs.changes.outputs.rust_quality == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
           persist-credentials: false
 
-      - name: Detect Rust and crate changes
-        id: changes
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - if: github.event_name != 'schedule'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "rust-quality"
+          cache-workspace-crates: true
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check rustdoc without warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --exclude skybornbackend-py --all-features --no-deps
+
+      - name: Clippy Tier 1 & Tier 2 (workspace)
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.base_ref }}" ]; then
-            git fetch --no-tags origin "${{ github.base_ref }}"
-            CHANGED=$(git diff --name-only "FETCH_HEAD...HEAD" || true)
-            if [ -z "$CHANGED" ] || printf '%s\n' "$CHANGED" | grep -qE '^(Cargo\.toml$|Cargo\.lock$|pyproject\.toml$|\.github/workflows/ci\.yml$|rust/skyborn-core/)'; then
-              echo "run_rust=true" >> "$GITHUB_OUTPUT"
-              echo "crate_args=--workspace --exclude skybornbackend-py" >> "$GITHUB_OUTPUT"
-            elif printf '%s\n' "$CHANGED" | grep -qE '^rust/'; then
-              echo "run_rust=true" >> "$GITHUB_OUTPUT"
-              CRATES=$(printf '%s\n' "$CHANGED" | sed -nE 's|^rust/(skyborn-[^/]+)/.*|\1|p' | grep -vx 'skybornbackend-py' | sort -u || true)
-              if [ -n "$CRATES" ]; then
-                CARGS=$(printf '%s\n' "$CRATES" | sed 's/^/-p /' | paste -sd ' ' -)
-                echo "crate_args=$CARGS" >> "$GITHUB_OUTPUT"
-                echo "Partial Rust check: $CARGS"
-              else
-                echo "crate_args=" >> "$GITHUB_OUTPUT"
-                echo "Only skybornbackend-py changed; running cargo check -p skybornbackend-py"
-              fi
-            else
-              echo "run_rust=false" >> "$GITHUB_OUTPUT"
-              echo "crate_args=" >> "$GITHUB_OUTPUT"
-              echo "Skipping Rust unit/doc checks (Python/test-only PR diff)"
-            fi
-          else
-            echo "run_rust=true" >> "$GITHUB_OUTPUT"
-            echo "crate_args=--workspace --exclude skybornbackend-py" >> "$GITHUB_OUTPUT"
-          fi
+          set -euo pipefail
+          TIER1_FLAGS=(
+            -A clippy::all -D clippy::correctness -D clippy::suspicious
+            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
+            -D clippy::undocumented_unsafe_blocks -D warnings
+          )
+          TIER2_FLAGS=(
+            -A clippy::all -D clippy::correctness -D clippy::suspicious
+            -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
+            -D clippy::unwrap_used -D clippy::expect_used
+            -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
+            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
+            -D warnings
+          )
+          cargo clippy --workspace --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
 
-      - if: steps.changes.outputs.run_rust == 'true'
-        uses: dtolnay/rust-toolchain@stable
-
-      - if: steps.changes.outputs.run_rust == 'true'
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run Rust workspace unit tests
-        if: steps.changes.outputs.run_rust == 'true' && steps.changes.outputs.crate_args != ''
-        run: cargo test --release ${{ steps.changes.outputs.crate_args }}
-
-      - name: Check PyO3 bindings & docs
-        if: steps.changes.outputs.run_rust == 'true'
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo check --release -p skybornbackend-py
-
-      - name: Check Rust crate documentation
-        if: steps.changes.outputs.run_rust == 'true' && steps.changes.outputs.crate_args != ''
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc ${{ steps.changes.outputs.crate_args }} --no-deps
-
-  test:
-    name: Build & Test (${{ matrix.os }} / Python ${{ matrix.python-version }})
-    needs: [rust-check]
-    runs-on: ${{ matrix.os }}
+  rust-clippy-cross-os:
+    name: Cross-OS Clippy Tier 2 (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust_quality == 'true'
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.rust-check.outputs.matrix) }}
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - if: github.event_name != 'schedule'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "rust-clippy-${{ matrix.os }}"
+          cache-workspace-crates: true
+
+      - name: Check Clippy Tier 2 across OS targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          TIER2_FLAGS=(
+            -A clippy::all -D clippy::correctness -D clippy::suspicious
+            -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
+            -D clippy::unwrap_used -D clippy::expect_used
+            -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
+            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
+            -D warnings
+          )
+          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+
+  rust-test:
+    needs: changes
+    if: needs.changes.outputs.rust_test == 'true'
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.changes.outputs.rust_os_matrix) }}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -122,17 +210,145 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - if: github.event_name != 'schedule'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "rust-test-${{ matrix.os }}"
+          cache-workspace-crates: true
 
-      - uses: actions/setup-python@v6
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Run workspace tests via cargo-nextest
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+          RUST_TEST_ARGS: ${{ needs.changes.outputs.rust_test_args }}
+          FULL_CI: ${{ needs.changes.outputs.full_ci }}
+        run: |
+          set -euo pipefail
+          echo "Selected crates: ${{ needs.changes.outputs.rust_crates }}"
+          read -r -a crate_args <<< "${RUST_TEST_ARGS}"
+          if [ "${FULL_CI}" = "true" ]; then
+            cargo nextest run --release --no-fail-fast "${crate_args[@]}"
+          else
+            cargo nextest run --cargo-profile fast-test --no-fail-fast "${crate_args[@]}"
+          fi
+
+  python-test:
+    needs: changes
+    if: needs.changes.outputs.python_test == 'true'
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.python_matrix) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - if: github.event_name != 'schedule'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "python-wheel-${{ matrix.os }}"
+          cache-workspace-crates: true
+
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
-      - name: Install dependencies and build
+      - name: Build wheel, verify zero external Fortran/BLAS linkage & run pytest
+        shell: bash
+        env:
+          FULL_CI: ${{ needs.changes.outputs.full_ci }}
         run: |
-          python -m pip install --upgrade pip maturin numpy pytest setuptools
-          pip install --no-build-isolation --no-compile -e .
+          set -euo pipefail
+          python -B -m pip install --upgrade pip "maturin>=1.0,<2.0" numpy pytest
+          if [ "${FULL_CI}" = "true" ]; then
+            PROFILE="release"
+          else
+            PROFILE="fast-test"
+          fi
+          maturin build --profile "$PROFILE" --strip --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
+          WHL=$(find "$RUNNER_TEMP/wheels" -name 'skyborn_backend-*.whl' | head -n 1)
+          test -n "$WHL"
+          SIZE=$(python -B -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
+          echo "Wheel: $WHL ($SIZE bytes)"
+          if [ "$PROFILE" = "release" ]; then
+            test "$SIZE" -le 6291456
+          fi
+          python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
+          python -B -c 'import sys, zipfile; names = set(zipfile.ZipFile(sys.argv[1]).namelist()); assert "skybornbackend/py.typed" in names and "skybornbackend/_backend_rs.pyi" in names, sorted(n for n in names if n.endswith(("py.typed", ".pyi")))' "$WHL"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            SO=$(python -B -c 'import skybornbackend._backend_rs as m; print(m.__file__)')
+            if ldd "$SO" | grep -iE "lib(gfortran|openblas|blas|lapack|quadmath)"; then
+              exit 1
+            fi
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            SO=$(python -B -c 'import skybornbackend._backend_rs as m; print(m.__file__)')
+            if otool -L "$SO" | grep -iE "lib(gfortran|openblas|blas|lapack|quadmath)"; then
+              exit 1
+            fi
+          fi
+          python -B -m pytest -o addopts= -p no:cacheprovider -q
 
-      - name: Run pytest
-        run: python -B -m pytest -o addopts= -p no:cacheprovider -q
+  hygiene-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Lint Python with Ruff
+        uses: astral-sh/ruff-action@v3
+        with:
+          args: check --no-cache src tests tools
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Static typecheck with Mypy (Python 3.10 & 3.12)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m pip install --upgrade pip "mypy>=1.10" numpy
+          python -B -m mypy --config-file pyproject.toml --python-version 3.10 --no-incremental --cache-dir /dev/null src/skybornbackend tools
+          python -B -m mypy --config-file pyproject.toml --python-version 3.12 --no-incremental --cache-dir /dev/null src/skybornbackend tools
+
+      - name: Lint GitHub Actions workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/actionlint"
+          gh release download --repo rhysd/actionlint --pattern '*_linux_amd64.tar.gz' --dir "$RUNNER_TEMP/actionlint"
+          tar -xzf "$RUNNER_TEMP/actionlint"/*_linux_amd64.tar.gz -C "$RUNNER_TEMP/actionlint" actionlint
+          "$RUNNER_TEMP/actionlint/actionlint"
+
+      - name: Privacy, lazy-import, and PR-diff architectural guardrails
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${BASE_REF}" ] && git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1; then
+            python3 -B tools/check_ci_guardrails.py --base-ref "origin/${BASE_REF}"
+          else
+            python3 -B tools/check_ci_guardrails.py
+          fi
+
+      - name: Copy-paste duplication guard (multiprocess CPD <= 4.0%)
+        run: |
+          set -euo pipefail
+          # Ratcheted to baseline 3.85% across existing PyO3 wrappers and math tables.
+          python3 -B tools/check_ci_guardrails.py --cpd --cpd-threshold 4.0 --cpd-summary "$GITHUB_STEP_SUMMARY"

@@ -15,7 +15,7 @@ pub(super) enum F64Seq<'py> {
 impl<'py> F64Seq<'py> {
     pub(super) fn as_slice(&self) -> &[f64] {
         match self {
-            Self::Borrowed(a) => a.as_slice().expect("validated contiguous"),
+            Self::Borrowed(a) => a.as_slice().unwrap_or(&[]),
             Self::Owned(v) => v.as_slice(),
         }
     }

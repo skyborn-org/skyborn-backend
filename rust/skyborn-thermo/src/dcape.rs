@@ -9,7 +9,6 @@ use std::mem::MaybeUninit;
 use rayon::prelude::*;
 use skyborn_core::PAR_WORK_THRESHOLD;
 
-pub use crate::GridInput3D;
 use crate::common::{
     adaptive_chunk_cols, c_to_f_col, clean_and_sort_grid_col, clean_and_sort_slices,
     detect_shared_pressure, grid_col_indices, lcl_bolton, mixing_ratio_from_e_pa,
@@ -19,6 +18,7 @@ use crate::common::{
     PressureGrid, SharedPressurePlan, SyncPtr, INLINE_LEVELS, RD, TK_OFFSET,
 };
 use crate::gpi::fast_math::{fast_exp_f64_hp_x8, fast_ln_f64_hp, fast_ln_f64_hp_x4};
+pub use crate::GridInput3D;
 
 const STACK_LEVELS: usize = INLINE_LEVELS;
 
@@ -186,8 +186,7 @@ fn dcape_from_clean_sorted(
         return f64::NAN;
     }
     compute_ln_p(p, &mut ln_p[..m]);
-    let Some((start_p_hpa, start_t_c, start_td_c)) =
-        thetae_min_in_700_500(p, &ln_p[..m], t, td)
+    let Some((start_p_hpa, start_t_c, start_td_c)) = thetae_min_in_700_500(p, &ln_p[..m], t, td)
     else {
         return f64::NAN;
     };
@@ -211,8 +210,7 @@ fn dcape_from_clean_sorted(
     parcel_tk[start_idx] =
         rk4_integrate_moist_t(start_p_hpa * 100.0, tw_start_k, p[start_idx] * 100.0);
     for k in (1..=start_idx).rev() {
-        parcel_tk[k - 1] =
-            rk4_integrate_moist_t(p[k] * 100.0, parcel_tk[k], p[k - 1] * 100.0);
+        parcel_tk[k - 1] = rk4_integrate_moist_t(p[k] * 100.0, parcel_tk[k], p[k - 1] * 100.0);
     }
 
     dcape_integral_known_parcel(p, &ln_p[..m], t, td, parcel_tk, start_idx)
@@ -526,6 +524,7 @@ fn run_dcape_shared_range(
                 &td_buf.as_slice()[..m],
                 parcel_buf.as_mut_slice(),
             );
+            // SAFETY: `out_idx` is unique to `col` and `< ncols`.
             unsafe {
                 out_ptr.write_at(out_idx, val);
             }
@@ -575,6 +574,7 @@ fn run_dcape_shared_range(
         }
 
         let Some(sidx) = best_idx else {
+            // SAFETY: `out_idx` is unique to `col` and `< ncols`.
             unsafe {
                 out_ptr.write_at(out_idx, f64::NAN);
             }
@@ -608,8 +608,7 @@ fn run_dcape_shared_range(
             n_batch += 1;
             if n_batch == 8 {
                 let tw8 = rk4_integrate_moist_t_x8_var(batch_plcl, batch_tlcl, batch_start_p);
-                let t0_8 =
-                    rk4_integrate_moist_t_x8_var(batch_start_p, tw8, [p_sidx_pa; 8]);
+                let t0_8 = rk4_integrate_moist_t_x8_var(batch_start_p, tw8, [p_sidx_pa; 8]);
                 for (l, &c) in batch_cols.iter().enumerate() {
                     if is_c_input {
                         for k in 0..=sidx {
@@ -643,6 +642,7 @@ fn run_dcape_shared_range(
                     } else {
                         grid_col_indices(c, nlat, nlon)
                     };
+                    // SAFETY: `out_idx` is unique to `c` and `< ncols`.
                     unsafe {
                         out_ptr.write_at(out_idx, res8[l]);
                     }
@@ -663,8 +663,7 @@ fn run_dcape_shared_range(
                 t_buf.as_mut_slice(),
                 td_buf.as_mut_slice(),
             );
-            let tw_start_k =
-                rk4_integrate_moist_t(batch_plcl[l], batch_tlcl[l], batch_start_p[l]);
+            let tw_start_k = rk4_integrate_moist_t(batch_plcl[l], batch_tlcl[l], batch_start_p[l]);
             let ptk = parcel_buf.as_mut_slice();
             ptk[sidx] = rk4_integrate_moist_t(batch_start_p[l], tw_start_k, p_sidx_pa);
             for k in (1..=sidx).rev() {
@@ -685,6 +684,7 @@ fn run_dcape_shared_range(
             } else {
                 grid_col_indices(c, nlat, nlon)
             };
+            // SAFETY: `out_idx` is unique to `c` and `< ncols`.
             unsafe {
                 out_ptr.write_at(out_idx, val);
             }
@@ -786,7 +786,10 @@ fn dcape_grid_impl(
         };
         if let Some((is_c_input, ts, tds)) = matching_slices {
             let meta = DcapePressureMeta::from_plan(&plan);
-            if meta.in_range_k.is_empty() && meta.bracket_700.is_none() && meta.bracket_500.is_none() {
+            if meta.in_range_k.is_empty()
+                && meta.bracket_700.is_none()
+                && meta.bracket_500.is_none()
+            {
                 for slot in out.iter_mut() {
                     slot.write(f64::NAN);
                 }
@@ -799,16 +802,40 @@ fn dcape_grid_impl(
                     let start = chunk_idx * chunk_cols;
                     let end = (start + chunk_cols).min(ncols);
                     run_dcape_shared_range(
-                        &plan, &meta, nlat, nlon, is_c_input, out_order, p, temperature, dewpoint,
-                        ts, tds, start, end, out_ptr,
+                        &plan,
+                        &meta,
+                        nlat,
+                        nlon,
+                        is_c_input,
+                        out_order,
+                        p,
+                        temperature,
+                        dewpoint,
+                        ts,
+                        tds,
+                        start,
+                        end,
+                        out_ptr,
                     );
                 });
             } else {
                 for chunk_start in (0..ncols).step_by(512) {
                     let chunk_end = (chunk_start + 512).min(ncols);
                     run_dcape_shared_range(
-                        &plan, &meta, nlat, nlon, is_c_input, out_order, p, temperature, dewpoint,
-                        ts, tds, chunk_start, chunk_end, out_ptr,
+                        &plan,
+                        &meta,
+                        nlat,
+                        nlon,
+                        is_c_input,
+                        out_order,
+                        p,
+                        temperature,
+                        dewpoint,
+                        ts,
+                        tds,
+                        chunk_start,
+                        chunk_end,
+                        out_ptr,
                     );
                 }
             }
@@ -824,14 +851,25 @@ fn dcape_grid_impl(
                    parcel_tk: &mut [f64]| {
         let col_c = grid_col_indices(col_f, nlat, nlon);
         let m = clean_and_sort_grid_col(
-            nlev, col_c, col_f, ncols, p, temperature, dewpoint, p_buf, t_buf, td_buf,
+            nlev,
+            col_c,
+            col_f,
+            ncols,
+            p,
+            temperature,
+            dewpoint,
+            p_buf,
+            t_buf,
+            td_buf,
         );
-        let val = dcape_from_clean_sorted(&p_buf[..m], ln_buf, &t_buf[..m], &td_buf[..m], parcel_tk);
+        let val =
+            dcape_from_clean_sorted(&p_buf[..m], ln_buf, &t_buf[..m], &td_buf[..m], parcel_tk);
         let idx = if out_order == OutputOrder::Fortran {
             col_f
         } else {
             col_c
         };
+        // SAFETY: `idx` is unique to `col_f` and `< ncols`.
         unsafe {
             out_ptr.write_at(idx, val);
         }
@@ -1058,8 +1096,8 @@ mod tests {
         .unwrap();
 
         for idx in 0..ncols {
-            let vf = unsafe { out_f[idx].assume_init() };
-            let vc = unsafe { out_c[idx].assume_init() };
+            // SAFETY: `dcape_grid_into_uninit` initialized all `ncols` entries in both buffers.
+            let (vf, vc) = unsafe { (out_f[idx].assume_init(), out_c[idx].assume_init()) };
             assert!((vf - expected).abs() < 1e-12);
             assert!((vc - expected).abs() < 1e-12);
         }

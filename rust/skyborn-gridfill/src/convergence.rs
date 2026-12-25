@@ -149,34 +149,31 @@ pub fn compute_gap_radius_reduced(mask: &[i32], pl: &[usize]) -> u32 {
 
     let mut ring_of = vec![0usize; npoints];
     for j in 0..nlat {
-        for idx in offsets[j]..offsets[j + 1] {
-            ring_of[idx] = j;
-        }
+        ring_of[offsets[j]..offsets[j + 1]].fill(j);
     }
 
     let mut dist = vec![u32::MAX; npoints];
     let mut queue = VecDeque::new();
     let mut n_missing = 0usize;
 
-    let visit_adj_ring =
-        |j_cur: usize, i_cur: usize, j_adj: usize, f: &mut dyn FnMut(usize)| {
-            let n_cur = pl[j_cur];
-            let n_adj = pl[j_adj];
-            let off_adj = offsets[j_adj];
-            let (a0, a1, _) = angular_pair_indices(i_cur, n_cur, n_adj, off_adj);
-            f(a0);
-            f(a1);
-            // Also check reverse neighbors on `j_adj` whose stencil points to `(j_cur, i_cur)`.
-            let delta = ((n_adj + n_cur - 1) / n_cur + 1) as isize;
-            let k_center = ((i_cur * n_adj) / n_cur) as isize;
-            for d in -delta..=delta {
-                let k = (k_center + d).rem_euclid(n_adj as isize) as usize;
-                let (r0, r1, _) = angular_pair_indices(k, n_adj, n_cur, 0);
-                if r0 == i_cur || r1 == i_cur {
-                    f(off_adj + k);
-                }
+    let visit_adj_ring = |j_cur: usize, i_cur: usize, j_adj: usize, f: &mut dyn FnMut(usize)| {
+        let n_cur = pl[j_cur];
+        let n_adj = pl[j_adj];
+        let off_adj = offsets[j_adj];
+        let (a0, a1, _) = angular_pair_indices(i_cur, n_cur, n_adj, off_adj);
+        f(a0);
+        f(a1);
+        // Also check reverse neighbors on `j_adj` whose stencil points to `(j_cur, i_cur)`.
+        let delta = (n_adj.div_ceil(n_cur) + 1) as isize;
+        let k_center = ((i_cur * n_adj) / n_cur) as isize;
+        for d in -delta..=delta {
+            let k = (k_center + d).rem_euclid(n_adj as isize) as usize;
+            let (r0, r1, _) = angular_pair_indices(k, n_adj, n_cur, 0);
+            if r0 == i_cur || r1 == i_cur {
+                f(off_adj + k);
             }
-        };
+        }
+    };
 
     for j in 0..nlat {
         let n_cur = pl[j];
@@ -386,7 +383,10 @@ pub(crate) struct ResolvedTolerance {
     pub is_absolute: bool,
 }
 
-pub(crate) fn resolve_tolerance(tol: ToleranceSpec, scale: f64) -> Result<ResolvedTolerance, String> {
+pub(crate) fn resolve_tolerance(
+    tol: ToleranceSpec,
+    scale: f64,
+) -> Result<ResolvedTolerance, String> {
     match tol {
         ToleranceSpec::Auto => {
             let rtol = 1e-5;
@@ -398,7 +398,9 @@ pub(crate) fn resolve_tolerance(tol: ToleranceSpec, scale: f64) -> Result<Resolv
         }
         ToleranceSpec::Relative(r) => {
             if !r.is_finite() || r <= 0.0 {
-                return Err(format!("relative tolerance must be finite and > 0, got {r}"));
+                return Err(format!(
+                    "relative tolerance must be finite and > 0, got {r}"
+                ));
             }
             Ok(ResolvedTolerance {
                 rtol: r,
@@ -408,7 +410,9 @@ pub(crate) fn resolve_tolerance(tol: ToleranceSpec, scale: f64) -> Result<Resolv
         }
         ToleranceSpec::Absolute(a) => {
             if !a.is_finite() || a < 0.0 {
-                return Err(format!("absolute tolerance must be finite and >= 0, got {a}"));
+                return Err(format!(
+                    "absolute tolerance must be finite and >= 0, got {a}"
+                ));
             }
             Ok(ResolvedTolerance {
                 rtol: (a / scale).clamp(1e-14, 1e-1),

@@ -455,44 +455,42 @@ fn geopotential_height_hybrid_nd_impl<TIn: BackendFloat, TOut: BackendFloat, S: 
     } else {
         let plane = nlev * ninner;
         #[allow(clippy::type_complexity)]
-        let run_outer = |(outer, ((t_plane, q_plane), out_plane)): (
-            usize,
-            ((&[TIn], &[TIn]), &mut [S]),
-        )| {
-            let col_base = outer * ninner;
-            for inner in 0..ninner {
-                let col_idx = col_base + inner;
-                let t_col = StridedCol {
-                    slice: t_plane,
-                    base: inner,
-                    stride: ninner,
-                    len: nlev,
-                };
-                let q_col = StridedCol {
-                    slice: q_plane,
-                    base: inner,
-                    stride: ninner,
-                    len: nlev,
-                };
-                let mut out_col = OutSlotStridedSink::<TOut, S> {
-                    slice: out_plane,
-                    base: inner,
-                    stride: ninner,
-                    _marker: std::marker::PhantomData,
-                };
-                geopotential_column_core(
-                    &t_col,
-                    &q_col,
-                    &mut out_col,
-                    ps.get_f64(col_idx),
-                    phis.get_f64(col_idx),
-                    &scaled_a,
-                    hybi,
-                    return_geopotential,
-                    gravity,
-                );
-            }
-        };
+        let run_outer =
+            |(outer, ((t_plane, q_plane), out_plane)): (usize, ((&[TIn], &[TIn]), &mut [S]))| {
+                let col_base = outer * ninner;
+                for inner in 0..ninner {
+                    let col_idx = col_base + inner;
+                    let t_col = StridedCol {
+                        slice: t_plane,
+                        base: inner,
+                        stride: ninner,
+                        len: nlev,
+                    };
+                    let q_col = StridedCol {
+                        slice: q_plane,
+                        base: inner,
+                        stride: ninner,
+                        len: nlev,
+                    };
+                    let mut out_col = OutSlotStridedSink::<TOut, S> {
+                        slice: out_plane,
+                        base: inner,
+                        stride: ninner,
+                        _marker: std::marker::PhantomData,
+                    };
+                    geopotential_column_core(
+                        &t_col,
+                        &q_col,
+                        &mut out_col,
+                        ps.get_f64(col_idx),
+                        phis.get_f64(col_idx),
+                        &scaled_a,
+                        hybi,
+                        return_geopotential,
+                        gravity,
+                    );
+                }
+            };
 
         if nouter >= 8 && total >= PAR_WORK_THRESHOLD {
             t.par_chunks(plane)
@@ -1189,8 +1187,16 @@ fn run_c_strip<TIn: BackendFloat, TOut: BackendFloat, S: OutSlot<TOut>>(
 
             for k_out in 0..nlevo {
                 let p_out = prep.plevo_mb[k_out];
-                let p_out_ln = if intyp == 2 { prep.plevo_ln[k_out] } else { 0.0 };
-                let p_out_ll = if intyp == 3 { prep.plevo_ll[k_out] } else { 0.0 };
+                let p_out_ln = if intyp == 2 {
+                    prep.plevo_ln[k_out]
+                } else {
+                    0.0
+                };
+                let p_out_ll = if intyp == 3 {
+                    prep.plevo_ll[k_out]
+                } else {
+                    0.0
+                };
                 let out_row = &mut out_tile[k_out * w..k_out * w + w];
 
                 if p_out > bot_max {
@@ -1200,27 +1206,27 @@ fn run_c_strip<TIn: BackendFloat, TOut: BackendFloat, S: OutSlot<TOut>>(
                         let bot_vals = &data_tile[bottom_idx * w..bottom_idx * w + w];
                         match varflg {
                             1 => {
-                                let ph = phis.expect("validated");
+                                let ph = phis;
                                 for lane in 0..w {
                                     out_row[lane] = extrapolate_temperature(
                                         bot_vals[lane],
                                         bot_row[lane],
                                         p_out,
                                         ps_mb[lane],
-                                        ph.get_f64(col_base + lane),
+                                        ph.map_or(0.0, |p| p.get_f64(col_base + lane)),
                                     );
                                 }
                             }
                             -1 => {
-                                let tb = tbot.expect("validated");
-                                let ph = phis.expect("validated");
+                                let tb = tbot;
+                                let ph = phis;
                                 for lane in 0..w {
                                     out_row[lane] = extrapolate_geopotential(
-                                        tb.get_f64(col_base + lane),
+                                        tb.map_or(0.0, |t| t.get_f64(col_base + lane)),
                                         bot_row[lane],
                                         p_out,
                                         ps_mb[lane],
-                                        ph.get_f64(col_base + lane),
+                                        ph.map_or(0.0, |p| p.get_f64(col_base + lane)),
                                     );
                                 }
                             }
@@ -1293,17 +1299,8 @@ fn run_c_strip<TIn: BackendFloat, TOut: BackendFloat, S: OutSlot<TOut>>(
                     let kp0 = kp_lanes[0];
                     if kp_lanes[..w].iter().all(|&kp| kp == kp0) {
                         eval_strip_uniform_kp(
-                            intyp,
-                            kp0,
-                            w,
-                            p_out,
-                            p_out_ln,
-                            p_out_ll,
-                            data_tile,
-                            plevi,
-                            plevi_ln,
-                            plevi_ll,
-                            out_row,
+                            intyp, kp0, w, p_out, p_out_ln, p_out_ll, data_tile, plevi, plevi_ln,
+                            plevi_ll, out_row,
                         );
                     } else {
                         match intyp {
@@ -1376,14 +1373,14 @@ fn run_c_strip<TIn: BackendFloat, TOut: BackendFloat, S: OutSlot<TOut>>(
                                     bot_row[lane],
                                     p_out,
                                     ps_mb[lane],
-                                    phis.expect("validated").get_f64(col_base + lane),
+                                    phis.map_or(0.0, |p| p.get_f64(col_base + lane)),
                                 ),
                                 -1 => extrapolate_geopotential(
-                                    tbot.expect("validated").get_f64(col_base + lane),
+                                    tbot.map_or(0.0, |t| t.get_f64(col_base + lane)),
                                     bot_row[lane],
                                     p_out,
                                     ps_mb[lane],
-                                    phis.expect("validated").get_f64(col_base + lane),
+                                    phis.map_or(0.0, |p| p.get_f64(col_base + lane)),
                                 ),
                                 _ => data_tile[bottom_idx * w + lane],
                             };
@@ -1525,8 +1522,8 @@ fn run_c_strip<TIn: BackendFloat, TOut: BackendFloat, S: OutSlot<TOut>>(
         } else if kxtrp && varflg != 0 {
             Some(EcmwfParams {
                 varflg,
-                tbot: tbot.expect("validated").get_f64(col_idx),
-                phis: phis.expect("validated").get_f64(col_idx),
+                tbot: tbot.map_or(0.0, |t| t.get_f64(col_idx)),
+                phis: phis.map_or(0.0, |p| p.get_f64(col_idx)),
             })
         } else {
             Some(EcmwfParams {
@@ -1553,7 +1550,11 @@ fn run_c_strip<TIn: BackendFloat, TOut: BackendFloat, S: OutSlot<TOut>>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn interp_hybrid_to_pressure_core<TIn: BackendFloat, TOut: BackendFloat, S: OutSlot<TOut>>(
+pub(super) fn interp_hybrid_to_pressure_core<
+    TIn: BackendFloat,
+    TOut: BackendFloat,
+    S: OutSlot<TOut>,
+>(
     data: &[TIn],
     ps: FloatSlice<'_>,
     hyam: &[f64],
@@ -1614,8 +1615,8 @@ pub(super) fn interp_hybrid_to_pressure_core<TIn: BackendFloat, TOut: BackendFlo
         } else if kxtrp && varflg != 0 {
             Some(EcmwfParams {
                 varflg,
-                tbot: tbot.expect("validated").get_f64(col_idx),
-                phis: phis.expect("validated").get_f64(col_idx),
+                tbot: tbot.map_or(0.0, |t| t.get_f64(col_idx)),
+                phis: phis.map_or(0.0, |p| p.get_f64(col_idx)),
             })
         } else {
             Some(EcmwfParams {
@@ -1627,76 +1628,77 @@ pub(super) fn interp_hybrid_to_pressure_core<TIn: BackendFloat, TOut: BackendFlo
     };
 
     if ninner == 1 {
-        let run_block = |col_start: usize, block_in: &[TIn], block_out: &mut [S], scratch: &mut ColScratch| {
-            if nlevi <= STACK_NLEVI_CAP {
-                let mut plevi_stack = [0.0_f64; STACK_NLEVI_CAP];
-                let mut plevi_ln_stack = [0.0_f64; STACK_NLEVI_CAP];
-                let mut plevi_ll_stack = [0.0_f64; STACK_NLEVI_CAP];
-                let plevi_ln_slice: &mut [f64] = if precompute_ln {
-                    &mut plevi_ln_stack[..nlevi]
-                } else {
-                    &mut []
-                };
-                let plevi_ll_slice: &mut [f64] = if intyp == 3 {
-                    &mut plevi_ll_stack[..nlevi]
-                } else {
-                    &mut []
-                };
-                for (i, (col_in, col_out)) in block_in
-                    .chunks_exact(nlevi)
-                    .zip(block_out.chunks_exact_mut(nlevo))
-                    .enumerate()
-                {
-                    let col = col_start + i;
-                    let src = col_in;
-                    let mut sink = OutSlotSliceSink::<TOut, S> {
-                        slice: col_out,
-                        _marker: std::marker::PhantomData,
+        let run_block =
+            |col_start: usize, block_in: &[TIn], block_out: &mut [S], scratch: &mut ColScratch| {
+                if nlevi <= STACK_NLEVI_CAP {
+                    let mut plevi_stack = [0.0_f64; STACK_NLEVI_CAP];
+                    let mut plevi_ln_stack = [0.0_f64; STACK_NLEVI_CAP];
+                    let mut plevi_ll_stack = [0.0_f64; STACK_NLEVI_CAP];
+                    let plevi_ln_slice: &mut [f64] = if precompute_ln {
+                        &mut plevi_ln_stack[..nlevi]
+                    } else {
+                        &mut []
                     };
-                    interp_hybrid_column_with_bufs(
-                        &src,
-                        &mut sink,
-                        &prep,
-                        hybm,
-                        intyp,
-                        ps.get_f64(col),
-                        missing_rule,
-                        kxtrp,
-                        ecmwf_col(col),
-                        &mut plevi_stack[..nlevi],
-                        plevi_ln_slice,
-                        plevi_ll_slice,
-                    );
-                }
-            } else {
-                for (i, (col_in, col_out)) in block_in
-                    .chunks_exact(nlevi)
-                    .zip(block_out.chunks_exact_mut(nlevo))
-                    .enumerate()
-                {
-                    let col = col_start + i;
-                    let src = col_in;
-                    let mut sink = OutSlotSliceSink::<TOut, S> {
-                        slice: col_out,
-                        _marker: std::marker::PhantomData,
+                    let plevi_ll_slice: &mut [f64] = if intyp == 3 {
+                        &mut plevi_ll_stack[..nlevi]
+                    } else {
+                        &mut []
                     };
-                    interp_hybrid_column_with_bufs(
-                        &src,
-                        &mut sink,
-                        &prep,
-                        hybm,
-                        intyp,
-                        ps.get_f64(col),
-                        missing_rule,
-                        kxtrp,
-                        ecmwf_col(col),
-                        &mut scratch.plevi[..nlevi],
-                        &mut scratch.plevi_ln,
-                        &mut scratch.plevi_ll,
-                    );
+                    for (i, (col_in, col_out)) in block_in
+                        .chunks_exact(nlevi)
+                        .zip(block_out.chunks_exact_mut(nlevo))
+                        .enumerate()
+                    {
+                        let col = col_start + i;
+                        let src = col_in;
+                        let mut sink = OutSlotSliceSink::<TOut, S> {
+                            slice: col_out,
+                            _marker: std::marker::PhantomData,
+                        };
+                        interp_hybrid_column_with_bufs(
+                            &src,
+                            &mut sink,
+                            &prep,
+                            hybm,
+                            intyp,
+                            ps.get_f64(col),
+                            missing_rule,
+                            kxtrp,
+                            ecmwf_col(col),
+                            &mut plevi_stack[..nlevi],
+                            plevi_ln_slice,
+                            plevi_ll_slice,
+                        );
+                    }
+                } else {
+                    for (i, (col_in, col_out)) in block_in
+                        .chunks_exact(nlevi)
+                        .zip(block_out.chunks_exact_mut(nlevo))
+                        .enumerate()
+                    {
+                        let col = col_start + i;
+                        let src = col_in;
+                        let mut sink = OutSlotSliceSink::<TOut, S> {
+                            slice: col_out,
+                            _marker: std::marker::PhantomData,
+                        };
+                        interp_hybrid_column_with_bufs(
+                            &src,
+                            &mut sink,
+                            &prep,
+                            hybm,
+                            intyp,
+                            ps.get_f64(col),
+                            missing_rule,
+                            kxtrp,
+                            ecmwf_col(col),
+                            &mut scratch.plevi[..nlevi],
+                            &mut scratch.plevi_ln,
+                            &mut scratch.plevi_ll,
+                        );
+                    }
                 }
-            }
-        };
+            };
 
         if nouter >= 2 && total_work >= PAR_WORK_THRESHOLD {
             let cols_per_block = (8_192 / nlevi.max(1)).clamp(32, 256);
@@ -2096,11 +2098,12 @@ fn interp_hybrid_to_pressure_reduce_nd_impl<TIn: BackendFloat, S: OutSlot<TIn>>(
     if out_lev_stride == 1 {
         let mut tmp = vec![missing_fill; out_total];
         if n_other >= 2 && total_work >= PAR_WORK_THRESHOLD {
-            tmp.par_chunks_mut(nlevo)
-                .enumerate()
-                .for_each_init(make_scratch, |scratch, (other_idx, out_col)| {
+            tmp.par_chunks_mut(nlevo).enumerate().for_each_init(
+                make_scratch,
+                |scratch, (other_idx, out_col)| {
                     compute_other_idx(other_idx, scratch, out_col);
-                });
+                },
+            );
         } else {
             let mut scratch = make_scratch();
             for (other_idx, out_col) in tmp.chunks_mut(nlevo).enumerate() {
@@ -2113,11 +2116,12 @@ fn interp_hybrid_to_pressure_reduce_nd_impl<TIn: BackendFloat, S: OutSlot<TIn>>(
     } else {
         let mut tmp = vec![missing_fill; out_total];
         if n_other >= 2 && total_work >= PAR_WORK_THRESHOLD {
-            tmp.par_chunks_mut(nlevo)
-                .enumerate()
-                .for_each_init(make_scratch, |scratch, (other_idx, out_col)| {
+            tmp.par_chunks_mut(nlevo).enumerate().for_each_init(
+                make_scratch,
+                |scratch, (other_idx, out_col)| {
                     compute_other_idx(other_idx, scratch, out_col);
-                });
+                },
+            );
         } else {
             let mut scratch = make_scratch();
             for (other_idx, out_col) in tmp.chunks_mut(nlevo).enumerate() {

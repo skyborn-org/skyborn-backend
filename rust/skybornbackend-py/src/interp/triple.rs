@@ -3,8 +3,8 @@
 use std::mem::MaybeUninit;
 
 use numpy::{
-    ndarray::Ix2, PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1,
-    PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods,
+    ndarray::Ix2, PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyReadonlyArrayDyn, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -20,7 +20,16 @@ use skyborn_interp::triple::{
 use crate::maybe_detach;
 
 enum F64Seq<'py> {
-    BorrowedSlice(&'py [f64]),
+    Readonly1 {
+        _arr: PyReadonlyArray1<'py, f64>,
+        ptr: *const f64,
+        len: usize,
+    },
+    ReadonlyDyn {
+        _arr: PyReadonlyArrayDyn<'py, f64>,
+        ptr: *const f64,
+        len: usize,
+    },
     Owned(Vec<f64>),
 }
 
@@ -28,7 +37,10 @@ impl<'py> F64Seq<'py> {
     #[inline(always)]
     fn as_slice(&self) -> &[f64] {
         match self {
-            Self::BorrowedSlice(sl) => sl,
+            Self::Readonly1 { ptr, len, .. } | Self::ReadonlyDyn { ptr, len, .. } => {
+                // SAFETY: `ptr` and `len` come from `_arr.as_slice()`, kept alive by `self`.
+                unsafe { std::slice::from_raw_parts(*ptr, *len) }
+            }
             Self::Owned(v) => v.as_slice(),
         }
     }
@@ -40,19 +52,21 @@ fn extract_1d_f64<'py>(
     err_msg: &str,
 ) -> PyResult<F64Seq<'py>> {
     if let Ok(arr1) = obj.cast::<PyArray1<f64>>() {
-        // SAFETY: GIL is held across array construction and slice extraction.
-        if let Ok(sl) = unsafe { arr1.as_slice() } {
-            let sl_static: &'py [f64] = unsafe { std::mem::transmute::<&[f64], &'py [f64]>(sl) };
-            return Ok(F64Seq::BorrowedSlice(sl_static));
+        let ro = arr1.readonly();
+        if let Ok(sl) = ro.as_slice() {
+            let (ptr, len) = (sl.as_ptr(), sl.len());
+            return Ok(F64Seq::Readonly1 { _arr: ro, ptr, len });
         }
-        return Ok(F64Seq::Owned(
-            unsafe { arr1.as_array() }.iter().copied().collect(),
-        ));
+        return Ok(F64Seq::Owned(ro.as_array().iter().copied().collect()));
     }
     if let Ok(arr1) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
         if let Ok(sl) = arr1.as_slice() {
-            let sl_static: &'py [f64] = unsafe { std::mem::transmute::<&[f64], &'py [f64]>(sl) };
-            return Ok(F64Seq::BorrowedSlice(sl_static));
+            let (ptr, len) = (sl.as_ptr(), sl.len());
+            return Ok(F64Seq::Readonly1 {
+                _arr: arr1,
+                ptr,
+                len,
+            });
         }
         return Ok(F64Seq::Owned(arr1.as_array().iter().copied().collect()));
     }
@@ -61,13 +75,20 @@ fn extract_1d_f64<'py>(
         return Err(PyValueError::new_err(err_msg.to_string()));
     }
     if let Ok(sl) = arr.as_slice() {
-        let sl_static: &'py [f64] = unsafe { std::mem::transmute::<&[f64], &'py [f64]>(sl) };
-        return Ok(F64Seq::BorrowedSlice(sl_static));
+        let (ptr, len) = (sl.as_ptr(), sl.len());
+        return Ok(F64Seq::ReadonlyDyn {
+            _arr: arr,
+            ptr,
+            len,
+        });
     }
     Ok(F64Seq::Owned(arr.as_array().iter().copied().collect()))
 }
 
-fn to_f64_dyn<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>) -> PyResult<PyReadonlyArrayDyn<'py, f64>> {
+fn to_f64_dyn<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+) -> PyResult<PyReadonlyArrayDyn<'py, f64>> {
     if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
         return Ok(arr);
     }
@@ -87,25 +108,17 @@ impl<'py> F64MatF<'py> {
     #[inline(always)]
     fn shape(&self) -> (usize, usize) {
         match self {
-            Self::Borrowed2D(_, mx, ny)
-            | Self::BorrowedDyn(_, mx, ny)
-            | Self::Owned(_, mx, ny) => (*mx, *ny),
+            Self::Borrowed2D(_, mx, ny) | Self::BorrowedDyn(_, mx, ny) | Self::Owned(_, mx, ny) => {
+                (*mx, *ny)
+            }
         }
     }
 
     #[inline(always)]
     fn as_slice(&self) -> &[f64] {
         match self {
-            Self::Borrowed2D(a, _, _) => a
-                .as_array()
-                .reversed_axes()
-                .to_slice()
-                .expect("validated F-contiguous"),
-            Self::BorrowedDyn(a, _, _) => a
-                .as_array()
-                .reversed_axes()
-                .to_slice()
-                .expect("validated F-contiguous"),
+            Self::Borrowed2D(a, _, _) => a.as_array().reversed_axes().to_slice().unwrap_or(&[]),
+            Self::BorrowedDyn(a, _, _) => a.as_array().reversed_axes().to_slice().unwrap_or(&[]),
             Self::Owned(v, _, _) => v.as_slice(),
         }
     }
@@ -163,7 +176,7 @@ fn extract_2d_f<'py>(
     let v2 = arr
         .as_array()
         .into_dimensionality::<Ix2>()
-        .expect("caller verified ndim == 2");
+        .map_err(|_| PyValueError::new_err(err_msg.to_string()))?;
     let mut out = Vec::with_capacity(mx * ny);
     for n in 0..ny {
         for m in 0..mx {
@@ -205,14 +218,16 @@ fn grid2triple<'py>(
             let total_out = ldmax
                 .checked_mul(3)
                 .ok_or_else(|| PyValueError::new_err("grid2triple output dimensions overflow"))?;
-            // SAFETY: `arr2` is validated F-contiguous or C-contiguous with `ldmax` `f64` elements.
             let z_sl = if ldmax > 0 {
+                // SAFETY: `arr2` is validated F-contiguous or C-contiguous with `ldmax` `f64` elements.
                 unsafe { std::slice::from_raw_parts(arr2.data() as *const f64, ldmax) }
             } else {
                 &[]
             };
+            // SAFETY: `out_arr` is uniquely owned with `3 * ldmax` slots initialized below.
             let out_arr = unsafe { PyArray2::<f64>::new(py, [ldmax, 3], true) };
             let ld = if total_out > 0 {
+                // SAFETY: `out_arr` has `total_out` elements and `rs_grid2triple_*_into_uninit` initializes all of them.
                 let out_raw = unsafe {
                     std::slice::from_raw_parts_mut(
                         out_arr.data() as *mut MaybeUninit<f64>,
@@ -257,6 +272,7 @@ fn grid2triple<'py>(
     // SAFETY: `rs_grid2triple_into_uninit` initializes all `3 * ldmax` elements (including the `ld..ldmax` tail).
     let out_arr = unsafe { PyArray2::<f64>::new(py, [ldmax, 3], true) };
     let ld = if total_out > 0 {
+        // SAFETY: `out_arr` has `total_out` elements and `rs_grid2triple_into_uninit` initializes all of them.
         let out_raw = unsafe {
             std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, total_out)
         };
@@ -324,15 +340,15 @@ fn triple2grid1<'py>(
         .ok_or_else(|| PyValueError::new_err("triple2grid1 grid dimensions overflow"))?;
     // SAFETY: `rs_triple2grid1_into_uninit` initializes all `mx * ny` elements when `Ok(...)`.
     let out_arr = unsafe { PyArray2::<f64>::new(py, [mx, ny], true) };
-    let detach_work = if (method_val != 0 && kz >= TRIPLE_TRIG_PAR_THRESHOLD)
-        || kz >= PAR_WORK_THRESHOLD
-    {
-        PAR_WORK_THRESHOLD
-    } else {
-        0
-    };
+    let detach_work =
+        if (method_val != 0 && kz >= TRIPLE_TRIG_PAR_THRESHOLD) || kz >= PAR_WORK_THRESHOLD {
+            PAR_WORK_THRESHOLD
+        } else {
+            0
+        };
 
     let ier = if total_out > 0 {
+        // SAFETY: `out_arr` has `total_out` elements and `rs_triple2grid1_into_uninit` initializes all of them.
         let out_raw = unsafe {
             std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, total_out)
         };
@@ -430,6 +446,7 @@ fn triple2grid1_batch<'py>(
     // SAFETY: `rs_triple2grid1_batch_into_uninit` writes every element of `out_arr`.
     let out_arr = unsafe { PyArray3::<f64>::new(py, [nbatch, mx, ny], false) };
     if total_out > 0 {
+        // SAFETY: `out_arr` has `total_out` elements and `rs_triple2grid1_batch_into_uninit` initializes all of them.
         let out_raw = unsafe {
             std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, total_out)
         };

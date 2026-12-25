@@ -261,7 +261,9 @@ impl GeostrophicGrid {
         let fx = if is_zonal_boundary { fx_bnd } else { fx_int };
 
         // Peel nl = 0 and nl = nlat - 1 so interior runs have zero boundary clamping branches.
-        self.eval_boundary_lat(0, 0, 1, z_prev_col, z_col, z_next_col, fy, fx, zmsg, ug_col, vg_col);
+        self.eval_boundary_lat(
+            0, 0, 1, z_prev_col, z_col, z_next_col, fy, fx, zmsg, ug_col, vg_col,
+        );
         if nlat > 1 {
             let last = nlat - 1;
             self.eval_boundary_lat(
@@ -533,6 +535,7 @@ impl GeostrophicGrid {
     }
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     unsafe fn write_c_order_uv<const ZMSG_IS_NAN: bool>(
         zu_s: &[f64],
         zd_s: &[f64],
@@ -548,19 +551,26 @@ impl GeostrophicGrid {
         ug_ptr: *mut MaybeUninit<f64>,
         vg_ptr: *mut MaybeUninit<f64>,
     ) {
-        let zu = *zu_s.get_unchecked(k_c);
-        let zd = *zd_s.get_unchecked(k_c);
-        let zr = *zr_s.get_unchecked(k_c);
-        let zl = *zl_s.get_unchecked(k_c);
-        let (ok_u, ok_v) = if ZMSG_IS_NAN {
-            ((!zu.is_nan()) && (!zd.is_nan()), (!zr.is_nan()) && (!zl.is_nan()))
-        } else {
-            (zu != zmsg && zd != zmsg, zr != zmsg && zl != zmsg)
-        };
-        let u = if ok_u { fy_nl * (zu - zd) } else { zmsg };
-        let v = if ok_v { fx_col * (zr - zl) } else { zmsg };
-        (*ug_ptr.add(k_f * slice_len + col_off)).write(u);
-        (*vg_ptr.add(k_f * slice_len + col_off)).write(v);
+        // SAFETY: Caller ensures `k_c` is in-bounds of `zu_s/zd_s/zr_s/zl_s` and
+        // `k_f * slice_len + col_off` is within the allocated `ug_ptr`/`vg_ptr` buffers.
+        unsafe {
+            let zu = *zu_s.get_unchecked(k_c);
+            let zd = *zd_s.get_unchecked(k_c);
+            let zr = *zr_s.get_unchecked(k_c);
+            let zl = *zl_s.get_unchecked(k_c);
+            let (ok_u, ok_v) = if ZMSG_IS_NAN {
+                (
+                    (!zu.is_nan()) && (!zd.is_nan()),
+                    (!zr.is_nan()) && (!zl.is_nan()),
+                )
+            } else {
+                (zu != zmsg && zd != zmsg, zr != zmsg && zl != zmsg)
+            };
+            let u = if ok_u { fy_nl * (zu - zd) } else { zmsg };
+            let v = if ok_v { fx_col * (zr - zl) } else { zmsg };
+            (*ug_ptr.add(k_f * slice_len + col_off)).write(u);
+            (*vg_ptr.add(k_f * slice_len + col_off)).write(v);
+        }
     }
 
     fn eval_trailing_c_order_impl<const ZMSG_IS_NAN: bool, const TRANSPOSE_TRAILING: bool>(
@@ -583,71 +593,72 @@ impl GeostrophicGrid {
 
         let (fy, fx_int, fx_bnd) = self.factor_slices();
 
-        let eval_lat_row = |nl: usize, ug_ptr: *mut MaybeUninit<f64>, vg_ptr: *mut MaybeUninit<f64>| {
-            if !self.valid_lat[nl] {
-                for ml in 0..mlon {
-                    let col_off = ml * nlat + nl;
-                    for k in 0..n_trailing {
-                        // SAFETY: `k * slice_len + col_off < slice_len * n_trailing` and unique across `nl`.
-                        unsafe {
-                            (*ug_ptr.add(k * slice_len + col_off)).write(zmsg);
-                            (*vg_ptr.add(k * slice_len + col_off)).write(zmsg);
+        let eval_lat_row =
+            |nl: usize, ug_ptr: *mut MaybeUninit<f64>, vg_ptr: *mut MaybeUninit<f64>| {
+                if !self.valid_lat[nl] {
+                    for ml in 0..mlon {
+                        let col_off = ml * nlat + nl;
+                        for k in 0..n_trailing {
+                            // SAFETY: `k * slice_len + col_off < slice_len * n_trailing` and unique across `nl`.
+                            unsafe {
+                                (*ug_ptr.add(k * slice_len + col_off)).write(zmsg);
+                                (*vg_ptr.add(k * slice_len + col_off)).write(zmsg);
+                            }
                         }
                     }
+                    return;
                 }
-                return;
-            }
 
-            let nl_prev = nl.saturating_sub(1);
-            let nl_next = if nl + 1 < nlat { nl + 1 } else { nlat - 1 };
-            let z_up_row = &z_c[nl_next * row_stride..(nl_next + 1) * row_stride];
-            let z_dn_row = &z_c[nl_prev * row_stride..(nl_prev + 1) * row_stride];
-            let z_row = &z_c[nl * row_stride..(nl + 1) * row_stride];
-            let fy_nl = fy[nl];
-            let fx_nl = fx_int[nl];
-            let fx_bnd_nl = fx_bnd[nl];
+                let nl_prev = nl.saturating_sub(1);
+                let nl_next = if nl + 1 < nlat { nl + 1 } else { nlat - 1 };
+                let z_up_row = &z_c[nl_next * row_stride..(nl_next + 1) * row_stride];
+                let z_dn_row = &z_c[nl_prev * row_stride..(nl_prev + 1) * row_stride];
+                let z_row = &z_c[nl * row_stride..(nl + 1) * row_stride];
+                let fy_nl = fy[nl];
+                let fx_nl = fx_int[nl];
+                let fx_bnd_nl = fx_bnd[nl];
 
-            for ml in 0..mlon {
-                let (ml_prev, ml_next, is_bnd) = self.zonal_neighbors(ml);
-                let fx_col = if is_bnd { fx_bnd_nl } else { fx_nl };
-                let base_cur = ml * n_trailing;
-                let base_rt = ml_next * n_trailing;
-                let base_lt = ml_prev * n_trailing;
+                for ml in 0..mlon {
+                    let (ml_prev, ml_next, is_bnd) = self.zonal_neighbors(ml);
+                    let fx_col = if is_bnd { fx_bnd_nl } else { fx_nl };
+                    let base_cur = ml * n_trailing;
+                    let base_rt = ml_next * n_trailing;
+                    let base_lt = ml_prev * n_trailing;
 
-                let zu_s = &z_up_row[base_cur..base_cur + n_trailing];
-                let zd_s = &z_dn_row[base_cur..base_cur + n_trailing];
-                let zr_s = &z_row[base_rt..base_rt + n_trailing];
-                let zl_s = &z_row[base_lt..base_lt + n_trailing];
+                    let zu_s = &z_up_row[base_cur..base_cur + n_trailing];
+                    let zd_s = &z_dn_row[base_cur..base_cur + n_trailing];
+                    let zr_s = &z_row[base_rt..base_rt + n_trailing];
+                    let zl_s = &z_row[base_lt..base_lt + n_trailing];
 
-                let col_off = ml * nlat + nl;
-                if TRANSPOSE_TRAILING {
-                    for i3 in 0..n3rd {
-                        let base_c = i3 * n4th;
-                        for i4 in 0..n4th {
-                            let k_c = base_c + i4;
-                            let k_f = i4 * n3rd + i3;
-                            // SAFETY: `k_c < n_trailing` and `(nl, ml, i3, i4)` maps bijectively to `k_f * slice_len + col_off`.
+                    let col_off = ml * nlat + nl;
+                    if TRANSPOSE_TRAILING {
+                        for i3 in 0..n3rd {
+                            let base_c = i3 * n4th;
+                            for i4 in 0..n4th {
+                                let k_c = base_c + i4;
+                                let k_f = i4 * n3rd + i3;
+                                // SAFETY: `k_c < n_trailing` and `(nl, ml, i3, i4)` maps bijectively to `k_f * slice_len + col_off`.
+                                unsafe {
+                                    Self::write_c_order_uv::<ZMSG_IS_NAN>(
+                                        zu_s, zd_s, zr_s, zl_s, k_c, k_f, slice_len, col_off,
+                                        fy_nl, fx_col, zmsg, ug_ptr, vg_ptr,
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        for k in 0..n_trailing {
+                            // SAFETY: `k < n_trailing` and `(nl, ml, k)` maps injectively to `k * slice_len + col_off`.
                             unsafe {
                                 Self::write_c_order_uv::<ZMSG_IS_NAN>(
-                                    zu_s, zd_s, zr_s, zl_s, k_c, k_f, slice_len, col_off, fy_nl,
+                                    zu_s, zd_s, zr_s, zl_s, k, k, slice_len, col_off, fy_nl,
                                     fx_col, zmsg, ug_ptr, vg_ptr,
                                 );
                             }
                         }
                     }
-                } else {
-                    for k in 0..n_trailing {
-                        // SAFETY: `k < n_trailing` and `(nl, ml, k)` maps injectively to `k * slice_len + col_off`.
-                        unsafe {
-                            Self::write_c_order_uv::<ZMSG_IS_NAN>(
-                                zu_s, zd_s, zr_s, zl_s, k, k, slice_len, col_off, fy_nl,
-                                fx_col, zmsg, ug_ptr, vg_ptr,
-                            );
-                        }
-                    }
                 }
-            }
-        };
+            };
 
         let ug_addr = ug.as_mut_ptr() as usize;
         let vg_addr = vg.as_mut_ptr() as usize;
@@ -737,37 +748,38 @@ impl GeostrophicGrid {
         let total = nlat * mlon;
         let (fy, fx_int, fx_bnd) = self.factor_slices();
 
-        let run_col = |ml: usize, ug_col: &mut [MaybeUninit<f64>], vg_col: &mut [MaybeUninit<f64>]| {
-            let (ml_prev, ml_next, is_zonal_boundary) = self.zonal_neighbors(ml);
-            let fx = if is_zonal_boundary { fx_bnd } else { fx_int };
-            for nl in 0..nlat {
-                if !self.valid_lat[nl] {
-                    ug_col[nl].write(zmsg);
-                    vg_col[nl].write(zmsg);
-                    continue;
+        let run_col =
+            |ml: usize, ug_col: &mut [MaybeUninit<f64>], vg_col: &mut [MaybeUninit<f64>]| {
+                let (ml_prev, ml_next, is_zonal_boundary) = self.zonal_neighbors(ml);
+                let fx = if is_zonal_boundary { fx_bnd } else { fx_int };
+                for nl in 0..nlat {
+                    if !self.valid_lat[nl] {
+                        ug_col[nl].write(zmsg);
+                        vg_col[nl].write(zmsg);
+                        continue;
+                    }
+                    let nl_prev = nl.saturating_sub(1);
+                    let nl_next = if nl + 1 < nlat { nl + 1 } else { nlat - 1 };
+
+                    let z_up = z_at(nl_next, ml);
+                    let z_dn = z_at(nl_prev, ml);
+                    let z_rt = z_at(nl, ml_next);
+                    let z_lt = z_at(nl, ml_prev);
+
+                    let u = if !is_missing(z_up, zmsg) && !is_missing(z_dn, zmsg) {
+                        fy[nl] * (z_up - z_dn)
+                    } else {
+                        zmsg
+                    };
+                    let v = if !is_missing(z_rt, zmsg) && !is_missing(z_lt, zmsg) {
+                        fx[nl] * (z_rt - z_lt)
+                    } else {
+                        zmsg
+                    };
+                    ug_col[nl].write(u);
+                    vg_col[nl].write(v);
                 }
-                let nl_prev = nl.saturating_sub(1);
-                let nl_next = if nl + 1 < nlat { nl + 1 } else { nlat - 1 };
-
-                let z_up = z_at(nl_next, ml);
-                let z_dn = z_at(nl_prev, ml);
-                let z_rt = z_at(nl, ml_next);
-                let z_lt = z_at(nl, ml_prev);
-
-                let u = if !is_missing(z_up, zmsg) && !is_missing(z_dn, zmsg) {
-                    fy[nl] * (z_up - z_dn)
-                } else {
-                    zmsg
-                };
-                let v = if !is_missing(z_rt, zmsg) && !is_missing(z_lt, zmsg) {
-                    fx[nl] * (z_rt - z_lt)
-                } else {
-                    zmsg
-                };
-                ug_col[nl].write(u);
-                vg_col[nl].write(v);
-            }
-        };
+            };
 
         if allow_col_par && total >= GEOSTROPHIC_PAR_THRESHOLD && mlon >= 2 {
             let cols_per_chunk = (GEOSTROPHIC_PAR_THRESHOLD / nlat).clamp(1, mlon);
@@ -1136,7 +1148,18 @@ mod tests {
         let mlon = glon.len();
         let mut ug_s2n = vec![0.0; nlat * mlon];
         let mut vg_s2n = vec![0.0; nlat * mlon];
-        z2geouv(&z_s2n, nlat, mlon, -999.0, &glon, &glat_s2n, &mut ug_s2n, &mut vg_s2n, 1).unwrap();
+        z2geouv(
+            &z_s2n,
+            nlat,
+            mlon,
+            -999.0,
+            &glon,
+            &glat_s2n,
+            &mut ug_s2n,
+            &mut vg_s2n,
+            1,
+        )
+        .unwrap();
 
         for ml in 0..mlon {
             assert_eq!(ug_s2n[ml * nlat], -999.0);
@@ -1156,7 +1179,18 @@ mod tests {
         }
         let mut ug_n2s = vec![0.0; nlat * mlon];
         let mut vg_n2s = vec![0.0; nlat * mlon];
-        z2geouv(&z_n2s, nlat, mlon, -999.0, &glon, &glat_n2s, &mut ug_n2s, &mut vg_n2s, 1).unwrap();
+        z2geouv(
+            &z_n2s,
+            nlat,
+            mlon,
+            -999.0,
+            &glon,
+            &glat_n2s,
+            &mut ug_n2s,
+            &mut vg_n2s,
+            1,
+        )
+        .unwrap();
 
         for ml in 0..mlon {
             for nl in 0..nlat {
@@ -1243,7 +1277,10 @@ mod tests {
         }
         let mut ug3 = vec![0.0; n3rd * slice_len];
         let mut vg3 = vec![0.0; n3rd * slice_len];
-        z2geouv_3d(&z3, nlat, mlon, n3rd, -999.0, &glon, &glat, &mut ug3, &mut vg3, 1).unwrap();
+        z2geouv_3d(
+            &z3, nlat, mlon, n3rd, -999.0, &glon, &glat, &mut ug3, &mut vg3, 1,
+        )
+        .unwrap();
 
         let mut ug_ref = vec![0.0; slice_len];
         let mut vg_ref = vec![0.0; slice_len];
@@ -1266,7 +1303,10 @@ mod tests {
 
         let mut ug4 = vec![0.0; n3rd * slice_len];
         let mut vg4 = vec![0.0; n3rd * slice_len];
-        z2geouv_4d(&z3, nlat, mlon, 20, 40, -999.0, &glon, &glat, &mut ug4, &mut vg4, 1).unwrap();
+        z2geouv_4d(
+            &z3, nlat, mlon, 20, 40, -999.0, &glon, &glat, &mut ug4, &mut vg4, 1,
+        )
+        .unwrap();
         assert_eq!(ug4, ug3);
         assert_eq!(vg4, vg3);
 
@@ -1284,8 +1324,11 @@ mod tests {
         let mut vg3_c: Vec<MaybeUninit<f64>> = vec![MaybeUninit::uninit(); n3rd * slice_len];
         grid.eval_3d_c_order_uninit(&z3_c, n3rd, -999.0, &mut ug3_c, &mut vg3_c);
         for idx in 0..n3rd * slice_len {
-            assert_eq!(unsafe { ug3_c[idx].assume_init() }, ug3[idx]);
-            assert_eq!(unsafe { vg3_c[idx].assume_init() }, vg3[idx]);
+            // SAFETY: `eval_3d_c_order_uninit` initialized all `n3rd * slice_len` entries.
+            unsafe {
+                assert_eq!(ug3_c[idx].assume_init(), ug3[idx]);
+                assert_eq!(vg3_c[idx].assume_init(), vg3[idx]);
+            }
         }
 
         // Verify C-order 4D fast path with non-square trailing dims (20, 40) matches F-order
@@ -1297,8 +1340,7 @@ mod tests {
                 let k_c = i3 * d4 + i4;
                 for ml in 0..mlon {
                     for nl in 0..nlat {
-                        z4_c[(nl * mlon + ml) * n3rd + k_c] =
-                            z3[k_f * slice_len + ml * nlat + nl];
+                        z4_c[(nl * mlon + ml) * n3rd + k_c] = z3[k_f * slice_len + ml * nlat + nl];
                     }
                 }
             }
@@ -1307,8 +1349,11 @@ mod tests {
         let mut vg4_c: Vec<MaybeUninit<f64>> = vec![MaybeUninit::uninit(); n3rd * slice_len];
         grid.eval_4d_c_order_uninit(&z4_c, d3, d4, -999.0, &mut ug4_c, &mut vg4_c);
         for idx in 0..n3rd * slice_len {
-            assert_eq!(unsafe { ug4_c[idx].assume_init() }, ug4[idx]);
-            assert_eq!(unsafe { vg4_c[idx].assume_init() }, vg4[idx]);
+            // SAFETY: `eval_4d_c_order_uninit` initialized all `n3rd * slice_len` entries.
+            unsafe {
+                assert_eq!(ug4_c[idx].assume_init(), ug4[idx]);
+                assert_eq!(vg4_c[idx].assume_init(), vg4[idx]);
+            }
         }
 
         let mut z2_c = vec![0.0; slice_len];
@@ -1320,10 +1365,24 @@ mod tests {
         let mut ug2_c: Vec<MaybeUninit<f64>> = vec![MaybeUninit::uninit(); slice_len];
         let mut vg2_c: Vec<MaybeUninit<f64>> = vec![MaybeUninit::uninit(); slice_len];
         grid.eval_2d_c_order_uninit(&z2_c, -999.0, &mut ug2_c, &mut vg2_c);
-        z2guv(&base_z, nlat, mlon, -999.0, &glon, &glat, &mut ug_ref, &mut vg_ref, 1).unwrap();
+        z2guv(
+            &base_z,
+            nlat,
+            mlon,
+            -999.0,
+            &glon,
+            &glat,
+            &mut ug_ref,
+            &mut vg_ref,
+            1,
+        )
+        .unwrap();
         for idx in 0..slice_len {
-            assert_eq!(unsafe { ug2_c[idx].assume_init() }, ug_ref[idx]);
-            assert_eq!(unsafe { vg2_c[idx].assume_init() }, vg_ref[idx]);
+            // SAFETY: `eval_2d_c_order_uninit` initialized all `slice_len` entries.
+            unsafe {
+                assert_eq!(ug2_c[idx].assume_init(), ug_ref[idx]);
+                assert_eq!(vg2_c[idx].assume_init(), vg_ref[idx]);
+            }
         }
     }
 }

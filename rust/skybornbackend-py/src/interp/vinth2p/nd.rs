@@ -50,23 +50,23 @@ impl<'py> ContigNdFloat<'py> {
 
     fn as_float_slice(&self) -> FloatSlice<'_> {
         match self {
-            Self::BorrowedF32(a, _) => FloatSlice::F32(a.as_slice().expect("C-contiguous")),
+            Self::BorrowedF32(a, _) => FloatSlice::F32(a.as_slice().unwrap_or(&[])),
             Self::OwnedF32(v, _) => FloatSlice::F32(v.as_slice()),
-            Self::BorrowedF64(a, _) => FloatSlice::F64(a.as_slice().expect("C-contiguous")),
+            Self::BorrowedF64(a, _) => FloatSlice::F64(a.as_slice().unwrap_or(&[])),
             Self::OwnedF64(v, _) => FloatSlice::F64(v.as_slice()),
         }
     }
 
-    fn into_f64_vec(&self) -> Vec<f64> {
+    fn to_f64_vec(&self) -> Vec<f64> {
         match self {
             Self::BorrowedF32(a, _) => a
                 .as_slice()
-                .expect("C-contiguous")
+                .unwrap_or(&[])
                 .iter()
                 .map(|&v| v as f64)
                 .collect(),
             Self::OwnedF32(v, _) => v.iter().map(|&x| x as f64).collect(),
-            Self::BorrowedF64(a, _) => a.as_slice().expect("C-contiguous").to_vec(),
+            Self::BorrowedF64(a, _) => a.as_slice().unwrap_or(&[]).to_vec(),
             Self::OwnedF64(v, _) => v.clone(),
         }
     }
@@ -110,9 +110,9 @@ enum AlignedFloat<'py> {
 impl<'py> AlignedFloat<'py> {
     fn as_float_slice(&self) -> FloatSlice<'_> {
         match self {
-            Self::BorrowedF32(a) => FloatSlice::F32(a.as_slice().expect("C-contiguous")),
+            Self::BorrowedF32(a) => FloatSlice::F32(a.as_slice().unwrap_or(&[])),
             Self::OwnedF32(v) => FloatSlice::F32(v.as_slice()),
-            Self::BorrowedF64(a) => FloatSlice::F64(a.as_slice().expect("C-contiguous")),
+            Self::BorrowedF64(a) => FloatSlice::F64(a.as_slice().unwrap_or(&[])),
             Self::OwnedF64(v) => FloatSlice::F64(v.as_slice()),
         }
     }
@@ -300,15 +300,18 @@ where
         .iter()
         .try_fold(1usize, |acc, &d| acc.checked_mul(d))
         .ok_or_else(|| PyValueError::new_err("array size overflow"))?;
-    let out_arr = PyArray::<T, IxDyn>::new(py, IxDyn(shape), false);
-    if len > 0 {
-        let raw = std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<T>, len);
-        f(raw).map_err(PyValueError::new_err)?;
-    } else {
-        let mut empty: [MaybeUninit<T>; 0] = [];
-        f(&mut empty).map_err(PyValueError::new_err)?;
+    // SAFETY: Caller guarantees `f` initializes all `len` elements before returning `Ok`.
+    unsafe {
+        let out_arr = PyArray::<T, IxDyn>::new(py, IxDyn(shape), false);
+        if len > 0 {
+            let raw = std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<T>, len);
+            f(raw).map_err(PyValueError::new_err)?;
+        } else {
+            let mut empty: [MaybeUninit<T>; 0] = [];
+            f(&mut empty).map_err(PyValueError::new_err)?;
+        }
+        Ok(out_arr.into_any().unbind())
     }
-    Ok(out_arr.into_any().unbind())
 }
 
 // ============================================================================
@@ -392,6 +395,7 @@ fn delta_pressure_hybrid_nd<'py>(
     }
 
     match ps_arr.as_float_slice() {
+        // SAFETY: `rs_delta_pressure_hybrid_nd_uninit` initializes all `out_shape` elements.
         FloatSlice::F32(s) => unsafe {
             alloc_c_nd_uninit::<f32, _>(py, &out_shape, |out_uninit| {
                 maybe_detach(py, out_len, || {
@@ -401,6 +405,7 @@ fn delta_pressure_hybrid_nd<'py>(
                 })
             })
         },
+        // SAFETY: `rs_delta_pressure_hybrid_nd_uninit` initializes all `out_shape` elements.
         FloatSlice::F64(s) => unsafe {
             alloc_c_nd_uninit::<f64, _>(py, &out_shape, |out_uninit| {
                 maybe_detach(py, out_len, || {
@@ -507,8 +512,8 @@ fn geopotential_height_hybrid_nd<'py>(
                     )
                 }),
                 _ => {
-                    let t64 = t_arr.into_f64_vec();
-                    let q64 = q_arr.into_f64_vec();
+                    let t64 = t_arr.to_f64_vec();
+                    let q64 = q_arr.to_f64_vec();
                     maybe_detach(py, total, || {
                         rs_geopotential_height_hybrid_nd(
                             &t64,
@@ -542,35 +547,14 @@ fn geopotential_height_hybrid_nd<'py>(
     }
 
     if t_arr.is_f64() || q_arr.is_f64() {
+        // SAFETY: `rs_geopotential_height_hybrid_nd_uninit` initializes all `t_shape` elements.
         unsafe {
-            alloc_c_nd_uninit::<f64, _>(py, &t_shape, |out_uninit| match (
-                t_arr.as_float_slice(),
-                q_arr.as_float_slice(),
-            ) {
-                (FloatSlice::F64(ts), FloatSlice::F64(qs)) => maybe_detach(py, total, || {
-                    rs_geopotential_height_hybrid_nd_uninit(
-                        ts,
-                        qs,
-                        ps_fs,
-                        phis_fs,
-                        hyai_s,
-                        hybi_s,
-                        p0,
-                        nouter,
-                        nlev,
-                        ninner,
-                        return_geopotential,
-                        gravity,
-                        out_uninit,
-                    )
-                }),
-                _ => {
-                    let t64 = t_arr.into_f64_vec();
-                    let q64 = q_arr.into_f64_vec();
-                    maybe_detach(py, total, || {
+            alloc_c_nd_uninit::<f64, _>(py, &t_shape, |out_uninit| {
+                match (t_arr.as_float_slice(), q_arr.as_float_slice()) {
+                    (FloatSlice::F64(ts), FloatSlice::F64(qs)) => maybe_detach(py, total, || {
                         rs_geopotential_height_hybrid_nd_uninit(
-                            &t64,
-                            &q64,
+                            ts,
+                            qs,
                             ps_fs,
                             phis_fs,
                             hyai_s,
@@ -583,11 +567,33 @@ fn geopotential_height_hybrid_nd<'py>(
                             gravity,
                             out_uninit,
                         )
-                    })
+                    }),
+                    _ => {
+                        let t64 = t_arr.to_f64_vec();
+                        let q64 = q_arr.to_f64_vec();
+                        maybe_detach(py, total, || {
+                            rs_geopotential_height_hybrid_nd_uninit(
+                                &t64,
+                                &q64,
+                                ps_fs,
+                                phis_fs,
+                                hyai_s,
+                                hybi_s,
+                                p0,
+                                nouter,
+                                nlev,
+                                ninner,
+                                return_geopotential,
+                                gravity,
+                                out_uninit,
+                            )
+                        })
+                    }
                 }
             })
         }
     } else {
+        // SAFETY: `rs_geopotential_height_hybrid_nd_uninit` initializes all `t_shape` elements.
         unsafe {
             alloc_c_nd_uninit::<f32, _>(py, &t_shape, |out_uninit| {
                 match (t_arr.as_float_slice(), q_arr.as_float_slice()) {
@@ -699,8 +705,8 @@ fn hybrid_hydrostatic_nd<'py>(
                         )
                     }),
                     _ => {
-                        let t64 = t_arr.into_f64_vec();
-                        let q64 = q_arr.into_f64_vec();
+                        let t64 = t_arr.to_f64_vec();
+                        let q64 = q_arr.to_f64_vec();
                         maybe_detach(py, total, || {
                             rs_hybrid_hydrostatic_nd_uninit(
                                 &t64,
@@ -883,52 +889,24 @@ fn interp_hybrid_to_pressure_nd<'py>(
     }
 
     match data_arr.as_float_slice() {
+        // SAFETY: `rs_interp_hybrid_to_pressure_nd_uninit` initializes all `out_shape` elements.
         FloatSlice::F32(ds) => unsafe {
             alloc_c_nd_uninit::<f32, _>(py, &out_shape, |out_uninit| {
                 maybe_detach(py, work, || {
                     rs_interp_hybrid_to_pressure_nd_uninit(
-                        ds,
-                        ps_fs,
-                        hyam_s,
-                        hybm_s,
-                        levels_s,
-                        p0,
-                        intyp,
-                        kxtrp,
-                        spvl,
-                        ecmwf,
-                        tbot_fs,
-                        phis_fs,
-                        varflg,
-                        nouter,
-                        nlevi,
-                        ninner,
-                        out_uninit,
+                        ds, ps_fs, hyam_s, hybm_s, levels_s, p0, intyp, kxtrp, spvl, ecmwf,
+                        tbot_fs, phis_fs, varflg, nouter, nlevi, ninner, out_uninit,
                     )
                 })
             })
         },
+        // SAFETY: `rs_interp_hybrid_to_pressure_nd_uninit` initializes all `out_shape` elements.
         FloatSlice::F64(ds) => unsafe {
             alloc_c_nd_uninit::<f64, _>(py, &out_shape, |out_uninit| {
                 maybe_detach(py, work, || {
                     rs_interp_hybrid_to_pressure_nd_uninit(
-                        ds,
-                        ps_fs,
-                        hyam_s,
-                        hybm_s,
-                        levels_s,
-                        p0,
-                        intyp,
-                        kxtrp,
-                        spvl,
-                        ecmwf,
-                        tbot_fs,
-                        phis_fs,
-                        varflg,
-                        nouter,
-                        nlevi,
-                        ninner,
-                        out_uninit,
+                        ds, ps_fs, hyam_s, hybm_s, levels_s, p0, intyp, kxtrp, spvl, ecmwf,
+                        tbot_fs, phis_fs, varflg, nouter, nlevi, ninner, out_uninit,
                     )
                 })
             })
@@ -1015,46 +993,24 @@ fn interp_hybrid_to_pressure_reduce_nd<'py>(
 
     let _ = out_len;
     match data_arr.as_float_slice() {
+        // SAFETY: `rs_interp_hybrid_to_pressure_reduce_nd_uninit` initializes all `out_shape` elements.
         FloatSlice::F32(ds) => unsafe {
             alloc_c_nd_uninit::<f32, _>(py, &out_shape, |out_uninit| {
                 maybe_detach(py, work, || {
                     rs_interp_hybrid_to_pressure_reduce_nd_uninit(
-                        ds,
-                        ps_fs,
-                        hyam_s,
-                        hybm_s,
-                        levels_s,
-                        p0,
-                        &d_shape,
-                        ax_lev,
-                        ax_red,
-                        red_kind,
-                        intyp,
-                        kxtrp,
-                        spvl,
-                        out_uninit,
+                        ds, ps_fs, hyam_s, hybm_s, levels_s, p0, &d_shape, ax_lev, ax_red,
+                        red_kind, intyp, kxtrp, spvl, out_uninit,
                     )
                 })
             })
         },
+        // SAFETY: `rs_interp_hybrid_to_pressure_reduce_nd_uninit` initializes all `out_shape` elements.
         FloatSlice::F64(ds) => unsafe {
             alloc_c_nd_uninit::<f64, _>(py, &out_shape, |out_uninit| {
                 maybe_detach(py, work, || {
                     rs_interp_hybrid_to_pressure_reduce_nd_uninit(
-                        ds,
-                        ps_fs,
-                        hyam_s,
-                        hybm_s,
-                        levels_s,
-                        p0,
-                        &d_shape,
-                        ax_lev,
-                        ax_red,
-                        red_kind,
-                        intyp,
-                        kxtrp,
-                        spvl,
-                        out_uninit,
+                        ds, ps_fs, hyam_s, hybm_s, levels_s, p0, &d_shape, ax_lev, ax_red,
+                        red_kind, intyp, kxtrp, spvl, out_uninit,
                     )
                 })
             })

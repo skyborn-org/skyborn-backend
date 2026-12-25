@@ -60,7 +60,17 @@ fn geopotential_and_fused_hydrostatic_match_era5_top_and_general() {
     for hyai in [hyai_era5, hyai_gen] {
         let mut z_corder = vec![0.0_f64; 6];
         geopotential_height_hybrid_corder_pa(
-            &t, &q, &mut z_corder, &ps, &phis, &hyai, &hybi_era5, 1.0, 2, 3, 1,
+            &t,
+            &q,
+            &mut z_corder,
+            &ps,
+            &phis,
+            &hyai,
+            &hybi_era5,
+            1.0,
+            2,
+            3,
+            1,
         )
         .unwrap();
 
@@ -153,8 +163,8 @@ fn vinth2p_linear_log_loglog_and_ecmwf_extrapolation() {
     let dati_hi = vec![10000.0, 6000.0, 4000.0, 3200.0, 3050.0];
     let mut out_z = vec![0.0; 4];
     vinth2p_ecmwf_nodes_pa(
-        &dati_hi, &mut out_z, &hyam, &hybm, p0, &plevo, 2, &ps_hi, spvl, 1, -1, &tbot_hi,
-        &phis_hi, 5, 1,
+        &dati_hi, &mut out_z, &hyam, &hybm, p0, &plevo, 2, &ps_hi, spvl, 1, -1, &tbot_hi, &phis_hi,
+        5, 1,
     )
     .unwrap();
     assert!(out_z[3] < 3000.0); // 1050 hPa below 700 hPa surface -> lower height
@@ -168,8 +178,8 @@ fn streaming_reduce_nd_matches_full_interp_and_handles_all_missing() {
     // Shape: (lat=2, lon=3, time=2, hybrid=4)
     let shape = [2, 3, 2, 4];
     let mut data = vec![0.0_f64; 2 * 3 * 2 * 4];
-    for i in 0..data.len() {
-        data[i] = 10.0 + (i as f64) * 0.5;
+    for (i, slot) in data.iter_mut().enumerate() {
+        *slot = 10.0 + (i as f64) * 0.5;
     }
     // Make lat=1 have low ps so 95000 Pa is below ground for ALL lon=0..3
     let ps = vec![
@@ -262,7 +272,7 @@ fn streaming_reduce_nd_matches_full_interp_and_handles_all_missing() {
         }
     }
     // lat=1, k=2 (95000 Pa) must be NaN because all lon had ps <= 72000 Pa
-    assert!(sum_out[(2 + 0) * 3 + 2].is_nan());
+    assert!(sum_out[2 * 3 + 2].is_nan());
     assert!(mean_out[(2 + 1) * 3 + 2].is_nan());
 
     // Also test non-trailing lev_axis=0, reduce_axis=2 on shape (4, 2, 3)
@@ -309,7 +319,19 @@ fn sigma2hybrid_linear_and_log_bounds() {
     let hybm = [0.1, 0.3, 0.95];
     let psfc = [100_000.0];
     sigma2hybrid_nodes_corder(
-        &dati, &mut dato_c, &sigmai, &hyam, &hybm, 1.0, &psfc, 2, spvl, 1, 5, 1, 3,
+        &dati,
+        &mut dato_c,
+        &sigmai,
+        &hyam,
+        &hybm,
+        1.0,
+        &psfc,
+        2,
+        spvl,
+        1,
+        5,
+        1,
+        3,
     )
     .unwrap();
     assert!(dato_c.iter().all(|v| v.is_finite() && *v != spvl));
@@ -321,7 +343,21 @@ fn zero_and_single_level_guards_never_panic_above_parallel_threshold() {
     let ps = vec![100_000.0_f64; ncol];
     let plevo = [50_000.0, 70_000.0, 85_000.0, 100_000.0];
     let mut dato = vec![0.0_f64; 4 * ncol];
-    vinth2p_nodes_pa(&[], &mut dato, &[], &[], 1.0, &plevo, 1, &ps, -999.0, 0, 0, ncol).unwrap();
+    vinth2p_nodes_pa(
+        &[],
+        &mut dato,
+        &[],
+        &[],
+        1.0,
+        &plevo,
+        1,
+        &ps,
+        -999.0,
+        0,
+        0,
+        ncol,
+    )
+    .unwrap();
     assert!(dato.iter().all(|&v| v == -999.0));
 
     let mut out_nd = vec![0.0_f64; 4 * ncol];
@@ -381,8 +417,7 @@ fn vinth2p_nodes_batch16_matches_nd_and_c_in_across_intyp_and_kxtrp() {
         for &kxtrp in &[0_i32, 1_i32] {
             let mut out_f = vec![0.0_f64; nlevo * ncol];
             vinth2p_nodes_pa(
-                &dati_f, &mut out_f, &hyam, &hybm, p0, &plevo, intyp, &ps, spvl, kxtrp, nlevi,
-                ncol,
+                &dati_f, &mut out_f, &hyam, &hybm, p0, &plevo, intyp, &ps, spvl, kxtrp, nlevi, ncol,
             )
             .unwrap();
 
@@ -428,6 +463,7 @@ fn vinth2p_nodes_batch16_matches_nd_and_c_in_across_intyp_and_kxtrp() {
             for c in 0..ncol {
                 for k in 0..nlevo {
                     let vf = out_f[c * nlevo + k];
+                    // SAFETY: `dvinth2p_nodes_corder_pa_into` initialized all `ncol * nlevo` slots.
                     let vc = unsafe { out_c_in[c * nlevo + k].assume_init() };
                     let vnd = out_nd[k * ncol + c];
                     assert!(
@@ -454,7 +490,9 @@ fn sigma2hybrid_corder_tiled_matches_nodes_across_modes_and_layouts() {
         .map(|k| 0.02 + 0.975 * (k as f64) / ((nlevi - 1) as f64))
         .collect();
     let sigma_desc: Vec<f64> = sigma_asc.iter().copied().rev().collect();
-    let hyam: Vec<f64> = (0..nlevo).map(|k| 0.002 * (1.0 - (k as f64) / (nlevo as f64))).collect();
+    let hyam: Vec<f64> = (0..nlevo)
+        .map(|k| 0.002 * (1.0 - (k as f64) / (nlevo as f64)))
+        .collect();
     let hybm: Vec<f64> = (0..nlevo).map(|k| (k as f64) / (nlevo as f64)).collect();
 
     for &(nouter, ninner) in &[(1usize, 97usize), (3usize, 70usize)] {
@@ -494,8 +532,8 @@ fn sigma2hybrid_corder_tiled_matches_nodes_across_modes_and_layouts() {
             for &intyp in &[1_i32, 2_i32, 3_i32] {
                 let mut out_c = vec![0.0_f64; nouter * nlevo * ninner];
                 sigma2hybrid_nodes_corder(
-                    &dati_c, &mut out_c, sigmai, &hyam, &hybm, p0, &ps, intyp, spvl, nouter,
-                    nlevi, ninner, nlevo,
+                    &dati_c, &mut out_c, sigmai, &hyam, &hybm, p0, &ps, intyp, spvl, nouter, nlevi,
+                    ninner, nlevo,
                 )
                 .unwrap();
 
@@ -525,4 +563,3 @@ fn sigma2hybrid_corder_tiled_matches_nodes_across_modes_and_layouts() {
         }
     }
 }
-

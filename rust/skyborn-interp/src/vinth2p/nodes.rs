@@ -6,15 +6,14 @@ use rayon::prelude::*;
 use skyborn_core::fast_math::{fast_ln_f64_hp, fast_ln_f64_hp_slice};
 use skyborn_core::PAR_WORK_THRESHOLD;
 
+use super::geopotential_height_hybrid_nd;
 use super::nd::interp_hybrid_to_pressure_core;
 use super::{
     double_log_pressure, interp_hybrid_column_with_bufs, interpolate_linear, interpolate_log,
     interpolate_loglog_precomputed, levels_ascending, precompute_ln_slice,
-    prepare_hybrid_pressure_vectors, ColScratch, ColumnSink, ColumnSource, EcmwfParams,
-    F64OutSlot, FloatSlice, MissingRule, OutputOrder, PreparedHybridLevels, StridedCol,
-    DEFAULT_GRAVITY,
+    prepare_hybrid_pressure_vectors, ColScratch, ColumnSink, ColumnSource, EcmwfParams, F64OutSlot,
+    FloatSlice, MissingRule, OutputOrder, PreparedHybridLevels, StridedCol, DEFAULT_GRAVITY,
 };
-use super::geopotential_height_hybrid_nd;
 
 const STACK_NLEVI_CAP: usize = 256;
 
@@ -192,20 +191,8 @@ fn vinth2p_nodes_pa_impl<S: F64OutSlot>(
                 },
                 |scratch, ((block_in, block_out), ps_chunk)| {
                     run_nodes_block(
-                        block_in,
-                        block_out,
-                        ps_chunk,
-                        None,
-                        None,
-                        0,
-                        &prep,
-                        hbcofb,
-                        intyp,
-                        rule,
-                        kx,
-                        nlevi,
-                        nlevo,
-                        scratch,
+                        block_in, block_out, ps_chunk, None, None, 0, &prep, hbcofb, intyp, rule,
+                        kx, nlevi, nlevo, scratch,
                     );
                 },
             );
@@ -321,7 +308,10 @@ pub fn vinth2p_nodes_pa_c_in_uninit(
     let precompute_ln = intyp == 2 && nlevi <= 2 * nlevo + 8;
 
     const STRIP_W: usize = 32;
-    let run_strip = |col_start: usize, w: usize, out_chunk: &mut [MaybeUninit<f64>], scratch: &mut (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)| {
+    let run_strip = |col_start: usize,
+                     w: usize,
+                     out_chunk: &mut [MaybeUninit<f64>],
+                     scratch: &mut (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)| {
         let (plevi_buf, plevi_ln_buf, plevi_ll_buf, data_buf) = scratch;
         // Load C-order strip into L1 buffer `[lane * nlevi + k]`? No: load `[k * w + lane]` unit-stride,
         // or transpose inside L1! Wait: `[k * w + lane]` is unit-stride for load AND `plevi` SIMD!
@@ -351,7 +341,10 @@ pub fn vinth2p_nodes_pa_c_in_uninit(
             }
             let start = top * w;
             if start < nlevi * w {
-                precompute_ln_slice(&plevi_buf[start..nlevi * w], &mut plevi_ln_buf[start..nlevi * w]);
+                precompute_ln_slice(
+                    &plevi_buf[start..nlevi * w],
+                    &mut plevi_ln_buf[start..nlevi * w],
+                );
             }
         } else if intyp == 3 {
             for (dst, &p) in plevi_ll_buf[..nlevi * w]
@@ -705,8 +698,8 @@ pub fn vinth2p_ecmwf_nodes_pa(
     ncol: usize,
 ) -> Result<(), String> {
     vinth2p_ecmwf_nodes_pa_impl(
-        dati, dato, hbcofa, hbcofb, p0, plevo, intyp, psfc, spvl, kxtrp, varflg, tbot, phis,
-        nlevi, ncol,
+        dati, dato, hbcofa, hbcofb, p0, plevo, intyp, psfc, spvl, kxtrp, varflg, tbot, phis, nlevi,
+        ncol,
     )
 }
 
@@ -731,8 +724,8 @@ pub fn vinth2p_ecmwf_nodes_pa_uninit(
     ncol: usize,
 ) -> Result<(), String> {
     vinth2p_ecmwf_nodes_pa_impl(
-        dati, dato, hbcofa, hbcofb, p0, plevo, intyp, psfc, spvl, kxtrp, varflg, tbot, phis,
-        nlevi, ncol,
+        dati, dato, hbcofa, hbcofb, p0, plevo, intyp, psfc, spvl, kxtrp, varflg, tbot, phis, nlevi,
+        ncol,
     )
 }
 
@@ -862,11 +855,7 @@ fn pressure_at_hybrid_levels_pa_impl<S: F64OutSlot>(
 
     let write_block = |(block_out, ps_chunk): (&mut [S], &[f64])| {
         for (col_out, &ps) in block_out.chunks_exact_mut(nlev).zip(ps_chunk.iter()) {
-            for ((dst, &sa), &hb) in col_out
-                .iter_mut()
-                .zip(scaled_a.iter())
-                .zip(hbcofb.iter())
-            {
+            for ((dst, &sa), &hb) in col_out.iter_mut().zip(scaled_a.iter()).zip(hbcofb.iter()) {
                 dst.put(sa + hb * ps);
             }
         }
@@ -1011,7 +1000,10 @@ impl PreparedSigmaLevels {
             }
             3 => {
                 sigmai_dlog = sigmai.iter().map(|&s| double_log_pressure(s)).collect();
-                inv_ddlog_sig = sigmai_dlog.windows(2).map(|w| 1.0 / (w[1] - w[0])).collect();
+                inv_ddlog_sig = sigmai_dlog
+                    .windows(2)
+                    .map(|w| 1.0 / (w[1] - w[0]))
+                    .collect();
             }
             _ => {}
         }
@@ -1115,8 +1107,7 @@ fn sigma2hybrid_column<S: ColumnSource, D: ColumnSink>(
             }
             3 => {
                 d_lo + (d_hi - d_lo)
-                    * ((double_log_pressure(sout) - prep.sigmai_dlog[kp])
-                        * prep.inv_ddlog_sig[kp])
+                    * ((double_log_pressure(sout) - prep.sigmai_dlog[kp]) * prep.inv_ddlog_sig[kp])
             }
             _ => unreachable!(),
         };
