@@ -44,6 +44,13 @@ impl<'py> F64Seq<'py> {
             Self::Owned(v) => v.as_slice(),
         }
     }
+
+    fn into_owned_vec(self) -> Vec<f64> {
+        match self {
+            Self::Owned(v) => v,
+            other => other.as_slice().to_vec(),
+        }
+    }
 }
 
 fn extract_1d_f64<'py>(
@@ -122,6 +129,13 @@ impl<'py> F64MatF<'py> {
             Self::Owned(v, _, _) => v.as_slice(),
         }
     }
+
+    fn into_owned_vec(self) -> Vec<f64> {
+        match self {
+            Self::Owned(v, _, _) => v,
+            other => other.as_slice().to_vec(),
+        }
+    }
 }
 
 fn transpose_c_to_f(src: &[f64], mx: usize, ny: usize) -> Vec<f64> {
@@ -186,6 +200,95 @@ fn extract_2d_f<'py>(
     Ok(F64MatF::Owned(out, mx, ny))
 }
 
+enum Grid2TripleZ<'py> {
+    BorrowedF(PyReadonlyArray2<'py, f64>),
+    BorrowedC(PyReadonlyArray2<'py, f64>),
+    MatF(F64MatF<'py>),
+}
+
+impl<'py> Grid2TripleZ<'py> {
+    #[inline(always)]
+    fn is_fortran(&self) -> bool {
+        matches!(self, Self::BorrowedF(_) | Self::MatF(_))
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[f64] {
+        match self {
+            Self::BorrowedF(a) => a.as_array().reversed_axes().to_slice().unwrap_or(&[]),
+            Self::BorrowedC(a) => a.as_slice().unwrap_or(&[]),
+            Self::MatF(m) => m.as_slice(),
+        }
+    }
+
+    fn into_owned_vec(self) -> Vec<f64> {
+        match self {
+            Self::MatF(m) => m.into_owned_vec(),
+            other => other.as_slice().to_vec(),
+        }
+    }
+}
+
+fn grid2triple_exec<'py>(
+    py: Python<'py>,
+    xs: F64Seq<'py>,
+    ys: F64Seq<'py>,
+    zs: Grid2TripleZ<'py>,
+    mx: usize,
+    ny: usize,
+    zmsg: f64,
+) -> PyResult<(Py<PyArray2<f64>>, i32)> {
+    let ldmax = mx
+        .checked_mul(ny)
+        .ok_or_else(|| PyValueError::new_err("grid2triple grid dimensions overflow"))?;
+    let total_out = ldmax
+        .checked_mul(3)
+        .ok_or_else(|| PyValueError::new_err("grid2triple output dimensions overflow"))?;
+
+    let out_arr = PyArray2::<f64>::zeros(py, [ldmax, 3], true);
+    let ld = if total_out > 0 {
+        // SAFETY: `out_arr` is uniquely owned with `total_out` zero-initialized `f64` elements,
+        // and `MaybeUninit<f64>` has the same size and alignment as `f64`.
+        let out_raw = unsafe {
+            std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, total_out)
+        };
+        if ldmax >= GRID2TRIPLE_PAR_THRESHOLD {
+            let is_f = zs.is_fortran();
+            let x_owned = xs.into_owned_vec();
+            let y_owned = ys.into_owned_vec();
+            let z_owned = zs.into_owned_vec();
+            py.detach(|| {
+                if is_f {
+                    rs_grid2triple_into_uninit(&x_owned, &y_owned, &z_owned, zmsg, out_raw)
+                } else {
+                    rs_grid2triple_c_in_into_uninit(&x_owned, &y_owned, &z_owned, zmsg, out_raw)
+                }
+            })
+        } else {
+            let x_sl = xs.as_slice();
+            let y_sl = ys.as_slice();
+            let z_sl = zs.as_slice();
+            if zs.is_fortran() {
+                rs_grid2triple_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw)
+            } else {
+                rs_grid2triple_c_in_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw)
+            }
+        }
+        .map_err(PyValueError::new_err)?
+    } else {
+        let mut empty: [MaybeUninit<f64>; 0] = [];
+        rs_grid2triple_into_uninit(
+            xs.as_slice(),
+            ys.as_slice(),
+            zs.as_slice(),
+            zmsg,
+            &mut empty,
+        )
+        .map_err(PyValueError::new_err)?
+    };
+    Ok((out_arr.unbind(), ld as i32))
+}
+
 /// Pack a 2D rectilinear grid `(mx, ny)` into a Fortran-order `(mx * ny, 3)`
 /// triple array and return `(d, ld)`.
 #[pyfunction]
@@ -199,95 +302,30 @@ fn grid2triple<'py>(
     let err_msg = "grid2triple expects x(1D), y(1D), z(2D)";
     let xs = extract_1d_f64(py, x, err_msg)?;
     let ys = extract_1d_f64(py, y, err_msg)?;
-    let x_sl = xs.as_slice();
-    let y_sl = ys.as_slice();
+    let x_len = xs.as_slice().len();
+    let y_len = ys.as_slice().len();
 
     // Fast path for contiguous f64 2D input (F-order -> direct; C-order -> streamed without transpose alloc).
-    if let Ok(arr2) = z.cast::<PyArray2<f64>>() {
+    if let Ok(arr2) = z.extract::<PyReadonlyArray2<'py, f64>>() {
         let shape = arr2.shape();
         let (mx, ny) = (shape[0], shape[1]);
-        if x_sl.len() != mx || y_sl.len() != ny {
+        if x_len != mx || y_len != ny {
             return Err(PyValueError::new_err("z must have shape (mx, ny)"));
         }
-        let is_f = arr2.is_fortran_contiguous();
-        let is_c = arr2.is_c_contiguous();
-        if is_f || is_c {
-            let ldmax = mx
-                .checked_mul(ny)
-                .ok_or_else(|| PyValueError::new_err("grid2triple grid dimensions overflow"))?;
-            let total_out = ldmax
-                .checked_mul(3)
-                .ok_or_else(|| PyValueError::new_err("grid2triple output dimensions overflow"))?;
-            let z_sl = if ldmax > 0 {
-                // SAFETY: `arr2` is validated F-contiguous or C-contiguous with `ldmax` `f64` elements.
-                unsafe { std::slice::from_raw_parts(arr2.data() as *const f64, ldmax) }
-            } else {
-                &[]
-            };
-            // SAFETY: `out_arr` is uniquely owned with `3 * ldmax` slots initialized below.
-            let out_arr = unsafe { PyArray2::<f64>::new(py, [ldmax, 3], true) };
-            let ld = if total_out > 0 {
-                // SAFETY: `out_arr` has `total_out` elements and `rs_grid2triple_*_into_uninit` initializes all of them.
-                let out_raw = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        out_arr.data() as *mut MaybeUninit<f64>,
-                        total_out,
-                    )
-                };
-                if is_f {
-                    if ldmax >= GRID2TRIPLE_PAR_THRESHOLD {
-                        py.detach(|| rs_grid2triple_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw))
-                    } else {
-                        rs_grid2triple_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw)
-                    }
-                } else if ldmax >= GRID2TRIPLE_PAR_THRESHOLD {
-                    py.detach(|| rs_grid2triple_c_in_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw))
-                } else {
-                    rs_grid2triple_c_in_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw)
-                }
-                .map_err(PyValueError::new_err)?
-            } else {
-                let mut empty: [MaybeUninit<f64>; 0] = [];
-                rs_grid2triple_into_uninit(x_sl, y_sl, z_sl, zmsg, &mut empty)
-                    .map_err(PyValueError::new_err)?
-            };
-            return Ok((out_arr.unbind(), ld as i32));
+        if arr2.is_fortran_contiguous() && arr2.as_array().reversed_axes().to_slice().is_some() {
+            return grid2triple_exec(py, xs, ys, Grid2TripleZ::BorrowedF(arr2), mx, ny, zmsg);
+        }
+        if arr2.is_c_contiguous() && arr2.as_slice().is_ok() {
+            return grid2triple_exec(py, xs, ys, Grid2TripleZ::BorrowedC(arr2), mx, ny, zmsg);
         }
     }
 
     let zs = extract_2d_f(py, z, err_msg)?;
     let (mx, ny) = zs.shape();
-    if x_sl.len() != mx || y_sl.len() != ny {
+    if x_len != mx || y_len != ny {
         return Err(PyValueError::new_err("z must have shape (mx, ny)"));
     }
-    let z_sl = zs.as_slice();
-
-    let ldmax = mx
-        .checked_mul(ny)
-        .ok_or_else(|| PyValueError::new_err("grid2triple grid dimensions overflow"))?;
-    let total_out = ldmax
-        .checked_mul(3)
-        .ok_or_else(|| PyValueError::new_err("grid2triple output dimensions overflow"))?;
-
-    // SAFETY: `rs_grid2triple_into_uninit` initializes all `3 * ldmax` elements (including the `ld..ldmax` tail).
-    let out_arr = unsafe { PyArray2::<f64>::new(py, [ldmax, 3], true) };
-    let ld = if total_out > 0 {
-        // SAFETY: `out_arr` has `total_out` elements and `rs_grid2triple_into_uninit` initializes all of them.
-        let out_raw = unsafe {
-            std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, total_out)
-        };
-        if ldmax >= GRID2TRIPLE_PAR_THRESHOLD {
-            py.detach(|| rs_grid2triple_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw))
-        } else {
-            rs_grid2triple_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw)
-        }
-        .map_err(PyValueError::new_err)?
-    } else {
-        let mut empty: [MaybeUninit<f64>; 0] = [];
-        rs_grid2triple_into_uninit(x_sl, y_sl, z_sl, zmsg, &mut empty)
-            .map_err(PyValueError::new_err)?
-    };
-    Ok((out_arr.unbind(), ld as i32))
+    grid2triple_exec(py, xs, ys, Grid2TripleZ::MatF(zs), mx, ny, zmsg)
 }
 
 /// Map an unstructured `(xi, yi, zi)` triple list onto a target rectilinear

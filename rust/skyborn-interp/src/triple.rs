@@ -187,10 +187,11 @@ fn grid2triple_into_impl<S: F64OutSlot>(
             out_slices.push((hx, hy, hz));
         }
 
-        z_f.par_chunks(chunk_elems)
+        let chunk_mismatch = z_f
+            .par_chunks(chunk_elems)
             .enumerate()
             .zip(out_slices.into_par_iter())
-            .for_each(|((cidx, z_chunk), (ox, oy, oz))| {
+            .map(|((cidx, z_chunk), (ox, oy, oz))| {
                 let row_start = cidx * rows_per_chunk;
                 let mut pos = 0usize;
                 for (local_n, z_row) in z_chunk.chunks(mx).enumerate() {
@@ -211,11 +212,23 @@ fn grid2triple_into_impl<S: F64OutSlot>(
                         }
                     }
                 }
-            });
+                if pos != ox.len() {
+                    zero_tail(&mut ox[pos..]);
+                    zero_tail(&mut oy[pos..]);
+                    zero_tail(&mut oz[pos..]);
+                    true
+                } else {
+                    false
+                }
+            })
+            .reduce(|| false, |a, b| a || b);
 
         zero_tail(tail_x);
         zero_tail(tail_y);
         zero_tail(tail_z);
+        if chunk_mismatch {
+            return Err("grid2triple parallel chunk write length mismatch".to_string());
+        }
         return Ok(ld);
     }
 

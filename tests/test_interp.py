@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 
 import numpy as np
 import pytest
@@ -428,6 +429,70 @@ def test_triple_and_rcm_ci():
 
     fo_rcm = drgrid2rcm(lat1d, lon1d, fo_reg, lat2d_f, lon2d_f, xmsg=-999.0, ncrit=1, opt=1)
     assert fo_rcm.shape == (12, 10, 1)
+
+
+def test_grid2triple_concurrent_mutation_and_edge_cases():
+    # Empty grids (ldmax == 0)
+    for mx, ny in ((0, 0), (0, 4), (4, 0)):
+        x_empty = np.arange(1, mx + 1, dtype=np.float64)
+        y_empty = np.arange(1, ny + 1, dtype=np.float64)
+        z_empty = np.asfortranarray(np.zeros((mx, ny), dtype=np.float64))
+        out_empty, ld_empty = grid2triple(x_empty, y_empty, z_empty, -999.0)
+        assert ld_empty == 0
+        assert out_empty.shape == (0, 3)
+        assert out_empty.flags["F_CONTIGUOUS"]
+
+    # Small grid below GRID2TRIPLE_PAR_THRESHOLD across F-order, C-order, and strided views
+    x_sm = np.arange(1, 9, dtype=np.float64)
+    y_sm = np.arange(1, 7, dtype=np.float64)
+    z_sm_base = np.arange(48.0, dtype=np.float64).reshape(8, 6)
+    z_sm_base[2, 3] = -999.0
+    d_ref, ld_ref = grid2triple(x_sm, y_sm, np.asfortranarray(z_sm_base), -999.0)
+    d_c, ld_c = grid2triple(x_sm, y_sm, np.ascontiguousarray(z_sm_base), -999.0)
+    z_sm_strided = np.repeat(z_sm_base, 2, axis=1)[:, ::2]
+    d_s, ld_s = grid2triple(x_sm, y_sm, z_sm_strided, -999.0)
+    assert ld_ref == ld_c == ld_s == 47
+    assert np.array_equal(d_ref, d_c)
+    assert np.array_equal(d_ref, d_s)
+
+    # Large (512, 512) grids (>= GRID2TRIPLE_PAR_THRESHOLD) under concurrent mutation
+    x = np.arange(1, 513, dtype=np.float64)
+    y = np.arange(1, 513, dtype=np.float64)
+    z_cases = [
+        np.asfortranarray(np.ones((512, 512), dtype=np.float64)),
+        np.ascontiguousarray(np.ones((512, 512), dtype=np.float64)),
+        np.ones((512, 1024), dtype=np.float64)[:, ::2],
+    ]
+    for z in z_cases:
+        z[0, 0] = -999.0
+        stop = threading.Event()
+
+        def mutator(arr: np.ndarray = z, evt: threading.Event = stop) -> None:
+            flag = False
+            while not evt.is_set():
+                flag = not flag
+                arr[100:, :] = -999.0 if flag else 1.0
+
+        t = threading.Thread(target=mutator)
+        t.start()
+        try:
+            for _ in range(30):
+                out, ld = grid2triple(x, y, z, -999.0)
+                assert out.shape == (512 * 512, 3)
+                assert out.flags["F_CONTIGUOUS"]
+                assert 0 <= ld <= 512 * 512
+                if ld > 0:
+                    xs = out[:ld, 0]
+                    ys = out[:ld, 1]
+                    zs = out[:ld, 2]
+                    assert not np.any((xs < 1.0) | (xs > 512.0) | np.isnan(xs))
+                    assert not np.any((ys < 1.0) | (ys > 512.0) | np.isnan(ys))
+                    assert np.all(zs == 1.0)
+                if ld < 512 * 512:
+                    assert np.all(out[ld:, :] == 0.0)
+        finally:
+            stop.set()
+            t.join()
 
 
 def test_triple2grid1_batch_and_rcm_corder_nan_native_ci():
