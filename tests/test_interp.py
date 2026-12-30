@@ -1011,3 +1011,31 @@ def test_regression_fortran_order_zero_lev_and_rcm_empty_trailing():
         drcm2rgrid(lat2d, lon2d, bad_fi, np.array([22.0, 26.0]), np.array([102.0, 106.0]))
     with pytest.raises(ValueError):
         drgrid2rcm(np.array([22.0, 26.0, 28.0]), np.array([102.0, 105.0, 108.0]), bad_fi, lat2d, lon2d)
+
+
+def test_rcm_legacy_rejects_ndim_gt_3_with_corder_guidance():
+    lat2d = np.array([[20.0, 20.0, 20.0], [25.0, 25.0, 25.0], [30.0, 30.0, 30.0]], order="F")
+    lon2d = np.array([[100.0, 105.0, 110.0], [100.0, 105.0, 110.0], [100.0, 105.0, 110.0]], order="F")
+    lat1d = np.array([22.0, 26.0, 28.0])
+    lon1d = np.array([102.0, 105.0, 108.0])
+
+    for ndim, shape in [(4, (3, 3, 2, 2)), (5, (3, 3, 2, 2, 2))]:
+        fi_nd = np.arange(int(np.prod(shape)), dtype=np.float64).reshape(shape)
+        with pytest.raises(ValueError, match=rf"at most 3D.*got {ndim}D.*drcm2points_corder"):
+            drcm2points(lat2d, lon2d, fi_nd, np.array([22.5]), np.array([102.5]))
+        with pytest.raises(ValueError, match=rf"at most 3D.*got {ndim}D.*drcm2rgrid_corder"):
+            drcm2rgrid(lat2d, lon2d, fi_nd, np.array([22.0, 26.0]), np.array([102.0, 106.0]))
+        with pytest.raises(ValueError, match=rf"at most 3D.*got {ndim}D.*drgrid2rcm_corder"):
+            drgrid2rcm(lat1d, lon1d, fi_nd, lat2d, lon2d)
+
+    # Arbitrary N-D C-order entry points remain supported for 4D arrays.
+    lat2d_c = np.ascontiguousarray(lat2d.T)
+    lon2d_c = np.ascontiguousarray(lon2d.T)
+    fi_4d_c = np.arange(2 * 2 * 3 * 3, dtype=np.float64).reshape(2, 2, 3, 3)
+    out_pts = drcm2points_corder(lat2d_c, lon2d_c, fi_4d_c, np.array([22.5, 27.5]), np.array([102.5, 107.5]))
+    assert out_pts.shape == (2, 2, 2)
+    out_rgrid = drcm2rgrid_corder(lat2d_c, lon2d_c, fi_4d_c, np.array([22.0, 26.0]), np.array([102.0, 106.0]))
+    assert out_rgrid.shape == (2, 2, 2, 2)
+    out_rcm = drgrid2rcm_corder(lat1d, lon1d, fi_4d_c, lat2d_c, lon2d_c)
+    assert out_rcm.shape == (2, 2, 3, 3)
+

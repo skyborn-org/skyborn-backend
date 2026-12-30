@@ -1,5 +1,6 @@
 //! PyO3 bindings for `skyborn-thermo::gpi` (100% parity with `tropical_cyclone_potential_intensity_module.c`).
 
+use std::ffi::CString;
 use std::mem::MaybeUninit;
 
 use numpy::ndarray::{ArrayView2, ArrayView3, ArrayView4};
@@ -7,7 +8,7 @@ use numpy::{
     PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
     PyReadonlyArray4, PyUntypedArray, PyUntypedArrayMethods,
 };
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyUserWarning, PyValueError};
 use pyo3::prelude::*;
 use skyborn_thermo::gpi::{
     calculate_pi_4d_data_c_uninit as rs_pi_4d_data_c_uninit,
@@ -50,10 +51,67 @@ impl<'py> F32Seq<'py> {
     }
 }
 
+fn check_wider_numeric_dtype(arr_obj: &Bound<'_, PyAny>) -> Option<String> {
+    let dtype = arr_obj.getattr("dtype").ok()?;
+    let kind: String = dtype.getattr("kind").ok()?.extract().ok()?;
+    let itemsize: usize = dtype.getattr("itemsize").ok()?.extract().ok()?;
+    if matches!(kind.as_str(), "f" | "i" | "u") && itemsize > 4 {
+        let name = dtype
+            .str()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "float64".to_string());
+        return Some(name);
+    }
+    None
+}
+
+fn coerce_to_f32_array<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    expected_ndim: usize,
+    downcast: &mut Vec<String>,
+) -> PyResult<Bound<'py, PyAny>> {
+    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
+        if untyped.ndim() != expected_ndim {
+            return Err(PyValueError::new_err(format!(
+                "{name} must be a {expected_ndim}D array"
+            )));
+        }
+    }
+    let np = py.import("numpy")?;
+    let raw_arr = np.call_method1("asarray", (obj,))?;
+    if let Ok(untyped) = raw_arr.cast::<PyUntypedArray>() {
+        if untyped.ndim() != expected_ndim {
+            return Err(PyValueError::new_err(format!(
+                "{name} must be a {expected_ndim}D array"
+            )));
+        }
+    }
+    if let Some(dtype_name) = check_wider_numeric_dtype(&raw_arr) {
+        downcast.push(format!("{name} ({dtype_name})"));
+    }
+    np.call_method1("asarray", (&raw_arr, np.getattr("float32")?))
+}
+
+fn warn_f32_downcast(py: Python<'_>, downcast_inputs: &[String]) -> PyResult<()> {
+    if downcast_inputs.is_empty() {
+        return Ok(());
+    }
+    let joined = downcast_inputs.join(", ");
+    let msg = format!(
+        "GPI compiled solver operates in float32 precision; downcasting {joined} to float32. \
+         Cast inputs explicitly with np.asarray(..., dtype=np.float32) to silence this warning."
+    );
+    let c_msg = CString::new(msg).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    PyErr::warn(py, &py.get_type::<PyUserWarning>(), &c_msg, 1)
+}
+
 fn extract_f32_1d<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
+    downcast: &mut Vec<String>,
 ) -> PyResult<F32Seq<'py>> {
     if let Ok(arr) = obj.extract::<PyReadonlyArray1<'py, f32>>() {
         if arr.as_slice().is_ok() {
@@ -62,17 +120,12 @@ fn extract_f32_1d<'py>(
         return Ok(F32Seq::Owned(arr.as_array().iter().copied().collect()));
     }
     if let Ok(arr64) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
+        downcast.push(format!("{name} (float64)"));
         return Ok(F32Seq::Owned(
             arr64.as_array().iter().map(|&v| v as f32).collect(),
         ));
     }
-    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
-        if untyped.ndim() != 1 {
-            return Err(PyValueError::new_err(format!("{name} must be a 1D array")));
-        }
-    }
-    let np = py.import("numpy")?;
-    let arr_obj = np.call_method1("asarray", (obj, np.getattr("float32")?))?;
+    let arr_obj = coerce_to_f32_array(py, obj, name, 1, downcast)?;
     let arr = arr_obj
         .extract::<PyReadonlyArray1<'py, f32>>()
         .map_err(|_| PyValueError::new_err(format!("{name} must be a 1D array")))?;
@@ -127,6 +180,7 @@ fn extract_f32_2d_f<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
+    downcast: &mut Vec<String>,
 ) -> PyResult<F32Grid2d<'py>> {
     if let Ok(arr) = obj.extract::<PyReadonlyArray2<'py, f32>>() {
         let shape = (arr.shape()[0], arr.shape()[1]);
@@ -140,6 +194,7 @@ fn extract_f32_2d_f<'py>(
         });
     }
     if let Ok(arr64) = obj.extract::<PyReadonlyArray2<'py, f64>>() {
+        downcast.push(format!("{name} (float64)"));
         let view = arr64.as_array();
         let shape = (view.shape()[0], view.shape()[1]);
         return Ok(F32Grid2d::Owned {
@@ -147,13 +202,7 @@ fn extract_f32_2d_f<'py>(
             shape,
         });
     }
-    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
-        if untyped.ndim() != 2 {
-            return Err(PyValueError::new_err(format!("{name} must be a 2D array")));
-        }
-    }
-    let np = py.import("numpy")?;
-    let arr_obj = np.call_method1("asarray", (obj, np.getattr("float32")?))?;
+    let arr_obj = coerce_to_f32_array(py, obj, name, 2, downcast)?;
     let arr = arr_obj
         .extract::<PyReadonlyArray2<'py, f32>>()
         .map_err(|_| PyValueError::new_err(format!("{name} must be a 2D array")))?;
@@ -215,6 +264,7 @@ fn extract_f32_3d_f<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
+    downcast: &mut Vec<String>,
 ) -> PyResult<F32Grid3d<'py>> {
     if let Ok(arr) = obj.extract::<PyReadonlyArray3<'py, f32>>() {
         let shape = (arr.shape()[0], arr.shape()[1], arr.shape()[2]);
@@ -228,6 +278,7 @@ fn extract_f32_3d_f<'py>(
         });
     }
     if let Ok(arr64) = obj.extract::<PyReadonlyArray3<'py, f64>>() {
+        downcast.push(format!("{name} (float64)"));
         let view = arr64.as_array();
         let shape = (view.shape()[0], view.shape()[1], view.shape()[2]);
         return Ok(F32Grid3d::Owned {
@@ -235,13 +286,7 @@ fn extract_f32_3d_f<'py>(
             shape,
         });
     }
-    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
-        if untyped.ndim() != 3 {
-            return Err(PyValueError::new_err(format!("{name} must be a 3D array")));
-        }
-    }
-    let np = py.import("numpy")?;
-    let arr_obj = np.call_method1("asarray", (obj, np.getattr("float32")?))?;
+    let arr_obj = coerce_to_f32_array(py, obj, name, 3, downcast)?;
     let arr = arr_obj
         .extract::<PyReadonlyArray3<'py, f32>>()
         .map_err(|_| PyValueError::new_err(format!("{name} must be a 3D array")))?;
@@ -310,6 +355,7 @@ fn extract_f32_4d_f<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
+    downcast: &mut Vec<String>,
 ) -> PyResult<F32Grid4d<'py>> {
     if let Ok(arr) = obj.extract::<PyReadonlyArray4<'py, f32>>() {
         let shape = (
@@ -328,6 +374,7 @@ fn extract_f32_4d_f<'py>(
         });
     }
     if let Ok(arr64) = obj.extract::<PyReadonlyArray4<'py, f64>>() {
+        downcast.push(format!("{name} (float64)"));
         let view = arr64.as_array();
         let shape = (
             view.shape()[0],
@@ -340,13 +387,7 @@ fn extract_f32_4d_f<'py>(
             shape,
         });
     }
-    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
-        if untyped.ndim() != 4 {
-            return Err(PyValueError::new_err(format!("{name} must be a 4D array")));
-        }
-    }
-    let np = py.import("numpy")?;
-    let arr_obj = np.call_method1("asarray", (obj, np.getattr("float32")?))?;
+    let arr_obj = coerce_to_f32_array(py, obj, name, 4, downcast)?;
     let arr = arr_obj
         .extract::<PyReadonlyArray4<'py, f32>>()
         .map_err(|_| PyValueError::new_err(format!("{name} must be a 4D array")))?;
@@ -700,19 +741,21 @@ fn prepare_3d<'py>(
     temp_obj: &Bound<'py, PyAny>,
     mixing_obj: &Bound<'py, PyAny>,
 ) -> PyResult<Prepared3D<'py>> {
-    let pressure = extract_f32_1d(py, pressure_obj, "pressure_levels")?;
+    let mut downcast = Vec::new();
+    let pressure = extract_f32_1d(py, pressure_obj, "pressure_levels", &mut downcast)?;
     let (sst, psl, temp, mixing, is_c_order) =
         if let Some(borrowed) = try_borrow_3d_same_order(sst_obj, psl_obj, temp_obj, mixing_obj) {
             borrowed
         } else {
             (
-                extract_f32_2d_f(py, sst_obj, "sst_in")?,
-                extract_f32_2d_f(py, psl_obj, "psl_in")?,
-                extract_f32_3d_f(py, temp_obj, "temp_in")?,
-                extract_f32_3d_f(py, mixing_obj, "mixing_ratio_in")?,
+                extract_f32_2d_f(py, sst_obj, "sst_in", &mut downcast)?,
+                extract_f32_2d_f(py, psl_obj, "psl_in", &mut downcast)?,
+                extract_f32_3d_f(py, temp_obj, "temp_in", &mut downcast)?,
+                extract_f32_3d_f(py, mixing_obj, "mixing_ratio_in", &mut downcast)?,
                 false,
             )
         };
+    warn_f32_downcast(py, &downcast)?;
 
     let (nlat, nlon) = sst.shape();
     let num_levels = pressure.as_slice().len();
@@ -864,19 +907,21 @@ fn prepare_4d<'py>(
     temp_obj: &Bound<'py, PyAny>,
     mixing_obj: &Bound<'py, PyAny>,
 ) -> PyResult<Prepared4D<'py>> {
-    let pressure = extract_f32_1d(py, pressure_obj, "pressure_levels")?;
+    let mut downcast = Vec::new();
+    let pressure = extract_f32_1d(py, pressure_obj, "pressure_levels", &mut downcast)?;
     let (sst, psl, temp, mixing, is_c_order) =
         if let Some(borrowed) = try_borrow_4d_same_order(sst_obj, psl_obj, temp_obj, mixing_obj) {
             borrowed
         } else {
             (
-                extract_f32_3d_f(py, sst_obj, "sst_in")?,
-                extract_f32_3d_f(py, psl_obj, "psl_in")?,
-                extract_f32_4d_f(py, temp_obj, "temp_in")?,
-                extract_f32_4d_f(py, mixing_obj, "mixing_ratio_in")?,
+                extract_f32_3d_f(py, sst_obj, "sst_in", &mut downcast)?,
+                extract_f32_3d_f(py, psl_obj, "psl_in", &mut downcast)?,
+                extract_f32_4d_f(py, temp_obj, "temp_in", &mut downcast)?,
+                extract_f32_4d_f(py, mixing_obj, "mixing_ratio_in", &mut downcast)?,
                 false,
             )
         };
+    warn_f32_downcast(py, &downcast)?;
 
     let (num_times, nlat, nlon) = sst.shape();
     let num_levels = pressure.as_slice().len();
@@ -1229,9 +1274,11 @@ fn calculate_pi_single_profile<'py>(
     mixing_ratio_in: &Bound<'py, PyAny>,
     actual_levels: isize,
 ) -> PyResult<(f32, f32, i32)> {
-    let pressure = extract_f32_1d(py, pressure_levels, "pressure_levels")?;
-    let temp = extract_f32_1d(py, temp_in, "temp_in")?;
-    let mixing = extract_f32_1d(py, mixing_ratio_in, "mixing_ratio_in")?;
+    let mut downcast = Vec::new();
+    let pressure = extract_f32_1d(py, pressure_levels, "pressure_levels", &mut downcast)?;
+    let temp = extract_f32_1d(py, temp_in, "temp_in", &mut downcast)?;
+    let mixing = extract_f32_1d(py, mixing_ratio_in, "mixing_ratio_in", &mut downcast)?;
+    warn_f32_downcast(py, &downcast)?;
 
     let p_s = pressure.as_slice();
     let t_s = temp.as_slice();
@@ -1272,9 +1319,11 @@ fn calculate_pi_profile_diagnostics<'py>(
     outflow_source_flag: i32,
     ckcd_in: f32,
 ) -> PyResult<PiProfileDiagnostics> {
-    let pressure = extract_f32_1d(py, pressure_levels, "pressure_levels")?;
-    let temp = extract_f32_1d(py, temp_in, "temp_in")?;
-    let mixing = extract_f32_1d(py, mixing_ratio_in, "mixing_ratio_in")?;
+    let mut downcast = Vec::new();
+    let pressure = extract_f32_1d(py, pressure_levels, "pressure_levels", &mut downcast)?;
+    let temp = extract_f32_1d(py, temp_in, "temp_in", &mut downcast)?;
+    let mixing = extract_f32_1d(py, mixing_ratio_in, "mixing_ratio_in", &mut downcast)?;
+    warn_f32_downcast(py, &downcast)?;
 
     let p_s = pressure.as_slice();
     let t_s = temp.as_slice();
@@ -1662,9 +1711,16 @@ fn cape<'py>(
     num_points: isize,
     buoyancy_param: f32,
 ) -> PyResult<(f32, f32, f32, i32)> {
-    let temp = extract_f32_1d(py, temp_profile, "temp_profile")?;
-    let mixing = extract_f32_1d(py, mixing_ratio_profile, "mixing_ratio_profile")?;
-    let pressure = extract_f32_1d(py, pressure_profile, "pressure_profile")?;
+    let mut downcast = Vec::new();
+    let temp = extract_f32_1d(py, temp_profile, "temp_profile", &mut downcast)?;
+    let mixing = extract_f32_1d(
+        py,
+        mixing_ratio_profile,
+        "mixing_ratio_profile",
+        &mut downcast,
+    )?;
+    let pressure = extract_f32_1d(py, pressure_profile, "pressure_profile", &mut downcast)?;
+    warn_f32_downcast(py, &downcast)?;
 
     let t_s = temp.as_slice();
     let q_s = mixing.as_slice();
