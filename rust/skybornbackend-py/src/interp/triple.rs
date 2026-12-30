@@ -257,7 +257,7 @@ fn grid2triple_exec<'py>(
             let x_owned = xs.into_owned_vec();
             let y_owned = ys.into_owned_vec();
             let z_owned = zs.into_owned_vec();
-            py.detach(|| {
+            maybe_detach(py, ldmax, || {
                 if is_f {
                     rs_grid2triple_into_uninit(&x_owned, &y_owned, &z_owned, zmsg, out_raw)
                 } else {
