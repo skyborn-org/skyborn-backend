@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 import pytest
 
@@ -80,6 +82,50 @@ def test_regrid_functional():
         src_t = np.ones((2, len(slon), len(slat)), dtype=dt)
         res_t = nearest_regrid_apply(src_t, idx, len(tlon), len(tlat))
         assert res_t.dtype == dt and res_t.shape == (2, len(tlon), len(tlat))
+
+
+def test_nearest_regrid_apply_rejects_object_dtypes_and_handles_zero_sizes():
+    sentinel = object()
+    indices = np.array([0, 0, 0, 0], dtype=np.intp)
+
+    # Plain object dtype must be rejected without touching reference counts.
+    obj_field = np.array([[sentinel]], dtype=object)
+    before = sys.getrefcount(sentinel)
+    with pytest.raises(TypeError, match="object"):
+        nearest_regrid_apply(obj_field, indices, 2, 2)
+    assert sys.getrefcount(sentinel) == before
+
+    # Structured dtype containing a nested object field must also be rejected.
+    struct_obj_dtype = np.dtype([("a", "i4"), ("obj", object)])
+    struct_obj_field = np.array([[(1, sentinel)]], dtype=struct_obj_dtype)
+    before_struct = sys.getrefcount(sentinel)
+    with pytest.raises(TypeError, match="object"):
+        nearest_regrid_apply(struct_obj_field, indices, 2, 2)
+    assert sys.getrefcount(sentinel) == before_struct
+
+    # Non-object structured dtype must continue to work via the native path.
+    plain_struct_dtype = np.dtype([("a", "i4"), ("b", "f8")])
+    plain_struct = np.array([[(1, 1.5), (2, 2.5)], [(3, 3.5), (4, 4.5)]], dtype=plain_struct_dtype)
+    out_struct = nearest_regrid_apply(plain_struct, np.array([3, 0], dtype=np.intp), 1, 2)
+    assert out_struct.dtype == plain_struct_dtype
+    assert out_struct.shape == (1, 2)
+    assert out_struct[0, 0]["a"] == 4 and out_struct[0, 1]["a"] == 1
+
+    # Zero-itemsize dtype must not panic and must still validate index bounds.
+    zero_item_field = np.empty((2, 2), dtype=np.dtype([]))
+    out_zero_item = nearest_regrid_apply(zero_item_field, np.array([0, 3], dtype=np.intp), 1, 2)
+    assert out_zero_item.dtype == np.dtype([])
+    assert out_zero_item.shape == (1, 2)
+    with pytest.raises(ValueError, match="out of bounds"):
+        nearest_regrid_apply(zero_item_field, np.array([0, 4], dtype=np.intp), 1, 2)
+
+    # Zero-sized outer dimension must not panic and must still validate index bounds.
+    zero_outer_field = np.empty((0, 2, 2), dtype=np.float64)
+    out_zero_outer = nearest_regrid_apply(zero_outer_field, np.array([0, 1], dtype=np.intp), 1, 2)
+    assert out_zero_outer.dtype == np.float64
+    assert out_zero_outer.shape == (0, 1, 2)
+    with pytest.raises(ValueError, match="out of bounds"):
+        nearest_regrid_apply(zero_outer_field, np.array([-1, 0], dtype=np.intp), 1, 2)
 
 
 def test_differential_oracle_regrid():

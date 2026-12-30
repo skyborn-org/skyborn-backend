@@ -7,7 +7,7 @@ use numpy::{
     PyArray, PyArray1, PyArray2, PyArrayDescrMethods, PyArrayDyn, PyArrayMethods, PyReadonlyArray1,
     PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArray, PyUntypedArrayMethods,
 };
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 use skyborn_interp::regrid::{
@@ -236,11 +236,19 @@ fn nearest_regrid_apply<'py>(
     }
     let ntgt_lon_u = ntgt_lon as usize;
     let ntgt_lat_u = ntgt_lat as usize;
-    let target_size = ntgt_lon_u * ntgt_lat_u;
+    let target_size = ntgt_lon_u
+        .checked_mul(ntgt_lat_u)
+        .ok_or_else(|| PyValueError::new_err("target longitude/latitude grid size overflow"))?;
 
     let np_mod = py.import("numpy")?;
     let field_c = np_mod.call_method1("ascontiguousarray", (field,))?;
     let field_arr = field_c.cast::<PyUntypedArray>()?;
+    let dtype = field_arr.dtype();
+    if dtype.has_object() {
+        return Err(PyTypeError::new_err(
+            "nearest_regrid_apply does not support object dtypes",
+        ));
+    }
     let shape = field_arr.shape();
     let ndim = shape.len();
     if ndim < 2 {
@@ -255,22 +263,50 @@ fn nearest_regrid_apply<'py>(
         ));
     }
 
-    let source_size = shape[ndim - 2] * shape[ndim - 1];
-    let outer_size: usize = shape[..ndim - 2].iter().product();
+    let source_size = shape[ndim - 2]
+        .checked_mul(shape[ndim - 1])
+        .ok_or_else(|| PyValueError::new_err("source grid size overflow"))?;
+    let outer_size: usize = shape[..ndim - 2]
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| PyValueError::new_err("outer dimensions size overflow"))?;
     let mut out_dims = shape[..ndim - 2].to_vec();
     out_dims.push(ntgt_lon_u);
     out_dims.push(ntgt_lat_u);
 
+    let itemsize = dtype.itemsize();
+    let out_elems = outer_size
+        .checked_mul(target_size)
+        .ok_or_else(|| PyValueError::new_err("output array size overflow"))?;
+    let src_bytes_len = outer_size
+        .checked_mul(source_size)
+        .and_then(|n| n.checked_mul(itemsize))
+        .ok_or_else(|| PyValueError::new_err("source buffer byte size overflow"))?;
+    let out_bytes_len = out_elems
+        .checked_mul(itemsize)
+        .ok_or_else(|| PyValueError::new_err("output buffer byte size overflow"))?;
+
+    if itemsize == 0 || outer_size == 0 || source_size == 0 {
+        for &idx in idx_slice {
+            if idx < 0 || (idx as usize) >= source_size {
+                return Err(PyValueError::new_err(
+                    "nearest_regrid_apply indices are out of bounds",
+                ));
+            }
+        }
+        let out_shape_tuple = PyTuple::new(py, &out_dims)?;
+        let out_obj = np_mod.call_method1("empty", (out_shape_tuple, dtype))?;
+        return Ok(out_obj.unbind());
+    }
+
     let out_shape_tuple = PyTuple::new(py, &out_dims)?;
-    let out_obj = np_mod.call_method1("empty", (out_shape_tuple, field_arr.dtype()))?;
+    let out_obj = np_mod.call_method1("empty", (out_shape_tuple, dtype))?;
     let out_arr = out_obj.cast::<PyUntypedArray>()?;
 
-    let itemsize = field_arr.dtype().itemsize();
-    let src_bytes_len = outer_size * source_size * itemsize;
-    let out_bytes_len = outer_size * target_size * itemsize;
-
-    // SAFETY: `field_c` is C-contiguous (`ascontiguousarray`) and `out_obj` was freshly created with
-    // identical dtype via `numpy.empty`, so both byte ranges are valid for the duration of this call.
+    // SAFETY: `field_c` is C-contiguous (`ascontiguousarray`), `dtype` has no Python object
+    // references (`!dtype.has_object()`), `out_obj` was freshly created with identical dtype via
+    // `numpy.empty`, and `src_bytes_len > 0 && out_bytes_len > 0`, so both byte ranges are valid
+    // and non-null for the duration of this call.
     let (src_bytes, out_bytes) = unsafe {
         let src_ptr = (*field_arr.as_array_ptr()).fields.data as *const u8;
         let out_ptr = (*out_arr.as_array_ptr()).fields.data as *mut u8;
@@ -280,7 +316,7 @@ fn nearest_regrid_apply<'py>(
         )
     };
 
-    maybe_detach(py, outer_size * target_size, || {
+    maybe_detach(py, out_elems, || {
         nearest_regrid_apply_bytes(
             src_bytes,
             idx_slice,
