@@ -6,14 +6,14 @@ use numpy::{
     PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
     PyReadonlyArray3,
 };
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use skyborn_stats::lanczos::{
     apply_filter_1d_batch_uninit as rs_apply_1d_batch_uninit,
     apply_filter_1d_periodic_uninit as rs_apply_1d_periodic_uninit,
     apply_filter_1d_uninit as rs_apply_1d_uninit, apply_filter_2d_c_uninit,
     apply_filter_2d_f_uninit, apply_filter_3d_c_uninit, apply_filter_3d_f_uninit,
-    compute_lanczos_weights as rs_weights, LanczosError,
+    compute_lanczos_weights as rs_weights, LanczosError, MAX_LANCZOS_WINDOW,
 };
 
 use crate::maybe_detach;
@@ -47,6 +47,12 @@ fn compute_lanczos_weights<'py>(
         LanczosError::WeightNormFailed => PyRuntimeError::new_err("weight normalization failed"),
         LanczosError::InvalidPassType => {
             PyValueError::new_err("pass_type must be 1 (low) or 2 (high)")
+        }
+        LanczosError::WindowTooLarge => {
+            PyValueError::new_err(format!("window size must be <= {MAX_LANCZOS_WINDOW}"))
+        }
+        LanczosError::AllocationFailed => {
+            PyMemoryError::new_err("failed to allocate Lanczos weights buffer")
         }
     })?;
     Ok((PyArray1::from_vec(py, w).unbind(), 0))

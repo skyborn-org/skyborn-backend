@@ -11,6 +11,9 @@ const LANCZOS_PAR_OPS_THRESHOLD: usize = 500_000;
 /// Maximum scratch buffer elements retained per thread (16 MiB).
 const MAX_THREAD_SCRATCH_ELEMS: usize = 2_097_152;
 
+/// Generous upper bound on the Lanczos filter window length `nwt` (odd, ~128 MiB of `f64` weights).
+pub const MAX_LANCZOS_WINDOW: usize = 16_777_215;
+
 thread_local! {
     static LANCZOS_SCRATCH: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
 }
@@ -45,6 +48,8 @@ pub enum LanczosError {
     CutoffOutOfRange = 3,
     WeightNormFailed = 4,
     InvalidPassType = 5,
+    WindowTooLarge = 6,
+    AllocationFailed = 7,
 }
 
 /// Compute normalized Duchon (1979) Lanczos low-pass (`pass_type == 1`) or high-pass (`2`) weights.
@@ -59,14 +64,21 @@ pub fn compute_lanczos_weights(
     if nwt.is_multiple_of(2) {
         return Err(LanczosError::WindowEven);
     }
-    if cutoff_freq <= 0.0 || cutoff_freq >= 0.5 {
+    if nwt > MAX_LANCZOS_WINDOW || nwt.checked_mul(std::mem::size_of::<f64>()).is_none() {
+        return Err(LanczosError::WindowTooLarge);
+    }
+    if !(cutoff_freq > 0.0 && cutoff_freq < 0.5) {
         return Err(LanczosError::CutoffOutOfRange);
+    }
+    if pass_type != 1 && pass_type != 2 {
+        return Err(LanczosError::InvalidPassType);
     }
 
     let mwt = (nwt - 1) / 2;
     let fcon = 2.0 * cutoff_freq;
     let mwt_f = mwt as f64;
-    let mut weights = vec![0.0_f64; nwt];
+    let mut weights = skyborn_core::alloc::try_vec_filled(0.0_f64, nwt)
+        .map_err(|_| LanczosError::AllocationFailed)?;
 
     for (idx, w) in weights.iter_mut().enumerate() {
         let k = (idx as isize) - (mwt as isize);
@@ -934,5 +946,29 @@ mod tests {
             }
         }
         assert!(max_d3 < 1e-14, "3d C vs F diff {max_d3}");
+    }
+
+    #[test]
+    fn test_compute_lanczos_weights_bounds_and_validation() {
+        assert_eq!(
+            compute_lanczos_weights(0.25, (1usize << 40) + 1, 1),
+            Err(LanczosError::WindowTooLarge)
+        );
+        assert_eq!(
+            compute_lanczos_weights(0.25, MAX_LANCZOS_WINDOW + 2, 1),
+            Err(LanczosError::WindowTooLarge)
+        );
+        assert_eq!(
+            compute_lanczos_weights(0.25, usize::MAX, 1),
+            Err(LanczosError::WindowTooLarge)
+        );
+        assert_eq!(
+            compute_lanczos_weights(f64::NAN, 11, 1),
+            Err(LanczosError::CutoffOutOfRange)
+        );
+        assert_eq!(
+            compute_lanczos_weights(0.25, 11, 3),
+            Err(LanczosError::InvalidPassType)
+        );
     }
 }
