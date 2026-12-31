@@ -1,6 +1,7 @@
 """Compiled Pure-Rust acceleration kernels for Skyborn."""
 
-from importlib.metadata import PackageNotFoundError, version as _pkg_version
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
 
 try:
     from ._backend_rs import __version__

@@ -5,7 +5,6 @@ from __future__ import annotations
 import warnings
 
 import numpy as np
-
 from _oracle_helpers import (
     load_oracle,
     sample_gpi_inputs,
@@ -36,6 +35,15 @@ from skybornbackend.calc.cape.cape_core import (
     parcel_profile_grid,
 )
 from skybornbackend.calc.dcape.dcape_core import dcape_grid, dcape_profile
+from skybornbackend.calc.GPI.tropical_cyclone_potential_intensity import (
+    calculate_pi_4d_diagnostics_with_missing,
+    calculate_pi_gridded_data,
+    calculate_pi_profile_diagnostics,
+    calculate_pi_single_profile,
+)
+from skybornbackend.calc.GPI.tropical_cyclone_potential_intensity import (
+    cape as gpi_cape,
+)
 from skybornbackend.calc.srh.srh_core import srh_grid, srh_profile
 
 
@@ -206,10 +214,24 @@ def test_differential_oracle_gpi_all_11():
 
     # 11. cape helper
     rc = gpi_cape(
-        float(sst3[0, 0]), float(r3[0, 0, 0]), float(plevs[0]), t3[:, 0, 0], r3[:, 0, 0], plevs, len(plevs), 0.0
+        float(sst3[0, 0]),
+        float(r3[0, 0, 0]),
+        float(plevs[0]),
+        t3[:, 0, 0],
+        r3[:, 0, 0],
+        plevs,
+        len(plevs),
+        0.0,
     )
     oc = oracle.cape(
-        float(sst3[0, 0]), float(r3[0, 0, 0]), float(plevs[0]), t3[:, 0, 0], r3[:, 0, 0], plevs, len(plevs), 0.0
+        float(sst3[0, 0]),
+        float(r3[0, 0, 0]),
+        float(plevs[0]),
+        t3[:, 0, 0],
+        r3[:, 0, 0],
+        plevs,
+        len(plevs),
+        0.0,
     )
     assert rc[3] == oc[3]
     assert np.allclose(rc[:3], oc[:3], rtol=1e-5, atol=1e-4)
@@ -221,19 +243,26 @@ def test_differential_oracle_cape_all_8():
     p3, t3, td3 = sample_sounding_3d(nlat=3, nlon=4, order="F")
 
     assert np.allclose(cape_profile(p1, t1, td1), oracle.cape_profile(p1, t1, td1), rtol=1e-12, atol=1e-12)
-    assert np.allclose(parcel_profile(p1, t1, td1), oracle.parcel_profile(p1, t1, td1), rtol=1e-12, atol=1e-12)
+    assert np.allclose(
+        parcel_profile(p1, t1, td1), oracle.parcel_profile(p1, t1, td1), rtol=1e-12, atol=1e-12
+    )
 
     mup_r = most_unstable_parcel(p1, t1, td1, depth=300.0)
     mup_o = oracle.most_unstable_parcel(p1, t1, td1, depth=300.0)
     assert mup_r[3] == mup_o[3]
     assert np.allclose(mup_r[:3], mup_o[:3], rtol=1e-12, atol=1e-12)
     assert np.allclose(
-        mucape_profile(p1, t1, td1, depth=300.0), oracle.mucape_profile(p1, t1, td1, depth=300.0), rtol=1e-12, atol=1e-12
+        mucape_profile(p1, t1, td1, depth=300.0),
+        oracle.mucape_profile(p1, t1, td1, depth=300.0),
+        rtol=1e-12,
+        atol=1e-12,
     )
 
     for a, b in zip(cape_grid(p3, t3, td3), oracle.cape_grid(p3, t3, td3)):
         assert np.allclose(a, b, rtol=1e-12, atol=1e-12)
-    assert np.allclose(parcel_profile_grid(p3, t3, td3), oracle.parcel_profile_grid(p3, t3, td3), rtol=1e-12, atol=1e-12)
+    assert np.allclose(
+        parcel_profile_grid(p3, t3, td3), oracle.parcel_profile_grid(p3, t3, td3), rtol=1e-12, atol=1e-12
+    )
 
     mupg_r = most_unstable_parcel_grid(p3, t3, td3, depth=300.0)
     mupg_o = oracle.most_unstable_parcel_grid(p3, t3, td3, depth=300.0)
@@ -251,7 +280,9 @@ def test_differential_oracle_dcape_and_srh():
 
     p1, t1, td1 = sample_sounding_1d()
     p3, t3, td3 = sample_sounding_3d(nlat=3, nlon=4, order="F")
-    assert np.isclose(dcape_profile(p1, t1, td1), dc_oracle.dcape_profile(p1, t1, td1), rtol=1e-12, atol=1e-12)
+    assert np.isclose(
+        dcape_profile(p1, t1, td1), dc_oracle.dcape_profile(p1, t1, td1), rtol=1e-12, atol=1e-12
+    )
     assert np.allclose(dcape_grid(p3, t3, td3), dc_oracle.dcape_grid(p3, t3, td3), rtol=1e-12, atol=1e-12)
 
     h1 = np.array([250.0, 700.0, 1500.0, 3100.0, 5720.0, 7120.0], dtype=np.float64)

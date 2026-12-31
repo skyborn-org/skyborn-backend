@@ -52,9 +52,7 @@ def test_privacy_scan_and_ramdisk_exemption(tmp_path: pathlib.Path) -> None:
     (tmp_path / "tools").mkdir(parents=True)
 
     leaked = "/" + "Users/alice/work"
-    (tmp_path / "src" / "skybornbackend" / "leak.py").write_text(
-        f'PATH = "{leaked}"\n', encoding="utf-8"
-    )
+    (tmp_path / "src" / "skybornbackend" / "leak.py").write_text(f'PATH = "{leaked}"\n', encoding="utf-8")
     (tmp_path / "tools" / "with_ramdisk.sh").write_text(
         'VOLUME_PATH="' + "/" + 'Volumes/CargoRAM"\n', encoding="utf-8"
     )
@@ -71,9 +69,7 @@ def test_filename_and_pr_diff_guards() -> None:
     assert guardrails.check_roadmap_stage_filename("phase2_interp.py") is not None
     assert guardrails.check_roadmap_stage_filename("ci_guardrails.py") is None
 
-    assert guardrails.check_diff_added_line(
-        "rust/skyborn-core/src/lib.rs", "10", "#[allow(dead_code)]"
-    )
+    assert guardrails.check_diff_added_line("rust/skyborn-core/src/lib.rs", "10", "#[allow(dead_code)]")
     assert guardrails.check_diff_added_line(
         "rust/skyborn-core/src/lib.rs", "10", "#[allow(clippy::unwrap_used)]"
     )
@@ -89,9 +85,7 @@ def test_filename_and_pr_diff_guards() -> None:
         "rust/skybornbackend-py/src/gridfill.rs", "20", "py.detach(|| work())"
     )
     assert (
-        guardrails.check_diff_added_line(
-            "rust/skybornbackend-py/src/lib.rs", "20", "py.detach(|| work())"
-        )
+        guardrails.check_diff_added_line("rust/skybornbackend-py/src/lib.rs", "20", "py.detach(|| work())")
         is None
     )
 

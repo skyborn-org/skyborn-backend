@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-
 from _oracle_helpers import load_oracle
+
 from skybornbackend.calc.causality._causality_core import (
     ar1_filter_batch,
     liang_batch,

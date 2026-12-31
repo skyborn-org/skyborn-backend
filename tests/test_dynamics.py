@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-
 from _oracle_helpers import load_oracle
+
 from skybornbackend.calc.geostrophic.geostrophicwind import (
     z2geouv,
     z2geouv_3d,
@@ -53,7 +53,7 @@ def test_dynamics_ci_and_layouts():
     assert ok and 50.0 < ptrop < 500.0 and htrop > 5000.0
 
     lat_g = np.linspace(20.0, 70.0, 15)
-    u_g = 25.0 * np.exp(-((lat_g - 45.0) / 10.0) ** 2)
+    u_g = 25.0 * np.exp(-(((lat_g - 45.0) / 10.0) ** 2))
     g_max, ier = dbarot_growth_rate_1d(lat_g, u_g)
     assert ier == 0 and g_max > 0.0
 
@@ -64,9 +64,7 @@ def test_tropopause_grid_c_order_ci():
     t_base = np.array([215.0, 205.0, 208.0, 214.0, 222.0, 232.0, 248.0, 260.0, 276.0, 286.0, 296.0])
     nlev = len(p_tr)
     # 4D ERA5-style (time=2, lev=11, lat=4, lon=5)
-    t_4d_c = np.ascontiguousarray(
-        t_base[None, :, None, None] + rng.normal(0.0, 1.5, size=(2, nlev, 4, 5))
-    )
+    t_4d_c = np.ascontiguousarray(t_base[None, :, None, None] + rng.normal(0.0, 1.5, size=(2, nlev, 4, 5)))
     t_4d_c[1, 3, 2, 1] = -999.0
     # Reference via legacy 4D (lat, lon, lev, time) F-order
     t_4d_f = np.asfortranarray(np.transpose(t_4d_c, (2, 3, 1, 0)))
@@ -178,7 +176,7 @@ def test_differential_oracle_growth_rate_all_3():
     oracle = load_oracle("calc/growth_rate/growth_rate_kernels*.so")
 
     lat_g = np.linspace(15.0, 75.0, 19)
-    u_g = 28.0 * np.exp(-((lat_g - 45.0) / 10.0) ** 2)
+    u_g = 28.0 * np.exp(-(((lat_g - 45.0) / 10.0) ** 2))
     gr_r, ier_r = dbarot_growth_rate_1d(lat_g, u_g)
     gr_o, ier_o = oracle.dbarot_growth_rate_1d(lat_g, u_g)
     assert ier_r == ier_o == 0
@@ -190,7 +188,9 @@ def test_differential_oracle_growth_rate_all_3():
     th_g = t_g * (100000.0 / p_g) ** (287.04 / 1004.7)
     for mode, count, zlen, smooth in [(1, 200, 1.0e7, 1), (2, 40, 2.8e7, 3)]:
         b_r, bier_r = dbaroc_growth_rate_1d(u_bg, th_g, p_g, t_g, 1.0e-4, 1.6e-11, smooth, mode, count, zlen)
-        b_o, bier_o = oracle.dbaroc_growth_rate_1d(u_bg, th_g, p_g, t_g, 1.0e-4, 1.6e-11, smooth, mode, count, zlen)
+        b_o, bier_o = oracle.dbaroc_growth_rate_1d(
+            u_bg, th_g, p_g, t_g, 1.0e-4, 1.6e-11, smooth, mode, count, zlen
+        )
         assert bier_r == bier_o
         assert np.isclose(b_r, b_o, rtol=1e-11, atol=1e-14, equal_nan=True)
 
@@ -206,7 +206,11 @@ def test_differential_oracle_growth_rate_all_3():
     b_arr = np.array([1.6e-11, 1.5e-11])
     z_arr = np.array([2.8e7, 2.8e7])
     for ikind in (1, 2):
-        gp_r, ier_pr = dbaroc_growth_rate_profiles(u_in, t_in, src_p, tgt_p, f_arr, b_arr, ikind, 1, 1, 200, z_arr)
-        gp_o, ier_po = oracle.dbaroc_growth_rate_profiles(u_in, t_in, src_p, tgt_p, f_arr, b_arr, ikind, 1, 1, 200, z_arr)
+        gp_r, ier_pr = dbaroc_growth_rate_profiles(
+            u_in, t_in, src_p, tgt_p, f_arr, b_arr, ikind, 1, 1, 200, z_arr
+        )
+        gp_o, ier_po = oracle.dbaroc_growth_rate_profiles(
+            u_in, t_in, src_p, tgt_p, f_arr, b_arr, ikind, 1, 1, 200, z_arr
+        )
         assert np.array_equal(ier_pr, ier_po)
         assert np.allclose(gp_r, gp_o, rtol=1e-11, atol=1e-14, equal_nan=True)

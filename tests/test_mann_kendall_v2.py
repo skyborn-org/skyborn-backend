@@ -7,8 +7,8 @@ import math
 import numpy as np
 import pytest
 from _oracle_helpers import load_oracle as _load_oracle
-from skybornbackend._backend_rs import mann_kendall as rs_mk
 
+from skybornbackend._backend_rs import mann_kendall as rs_mk
 from skybornbackend.calc.mann_kendall import mann_kendall_core as mk_core
 from skybornbackend.calc.mann_kendall.mann_kendall_core import (
     mk_batch_v2,
@@ -124,9 +124,7 @@ def _ref_non_grouped_col(
                 s_val, var_s = float(s_arr[0]), float(var_arr[0])
             else:
                 interval = z_crit / np.sqrt(n)
-                s_arr, var_arr, _ = backend_mod.mk_hamed_rao_score_var_sen_batch(
-                    y_col, interval, eff_lag
-                )
+                s_arr, var_arr, _ = backend_mod.mk_hamed_rao_score_var_sen_batch(y_col, interval, eff_lag)
                 s_val, var_s = float(s_arr[0]), float(var_arr[0])
             stat_n = n
         elif test_kind == 3:
@@ -415,9 +413,7 @@ def test_mk_grouped_batch_v2_parity_and_layouts(test_kind, method_kind):
                             intra.append((yg_f[j] - yg_f[i]) / (tg[j] - tg[i]))
                 slope_exp = float(np.median(intra)) if intra else np.nan
                 inter_exp = float(np.median(y_fin) - (np.median(fin_idx) / ngroups) * slope_exp)
-                se_exp = float(
-                    np.std(y_fin - (x_fin * slope_exp + inter_exp), ddof=0) / np.sqrt(n_fin)
-                )
+                se_exp = float(np.std(y_fin - (x_fin * slope_exp + inter_exp), ddof=0) / np.sqrt(n_fin))
             else:
                 slope_exp, _, se_exp = _ref_linregress_1d(x_fin, y_fin)
 
@@ -455,9 +451,7 @@ def test_mk_partial_batch_v2_1d_and_2d_covariate_and_nan_masks(method_kind):
 
     # 1D covariate: C/F f32 vs f64, negative stride, non-contiguous stride
     out_1d_f64 = mk_partial_batch_v2(resp64, cov1d_64, method_kind, Z_CRIT_05)
-    out_1d_f32 = mk_partial_batch_v2(
-        np.asfortranarray(resp32), cov1d_32, method_kind, Z_CRIT_05
-    )
+    out_1d_f32 = mk_partial_batch_v2(np.asfortranarray(resp32), cov1d_32, method_kind, Z_CRIT_05)
     _assert_partial_tuple_close(out_1d_f32, out_1d_f64, atol=0.0, rtol=0.0)
 
     # Strided 1D covariate + broadcast 2D covariate

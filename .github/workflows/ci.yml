@@ -293,6 +293,11 @@ jobs:
         with:
           args: check --no-cache src tests tools
 
+      - name: Check Python formatting with Ruff
+        uses: astral-sh/ruff-action@v3
+        with:
+          args: format --check --no-cache src tests tools
+
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
