@@ -1,9 +1,9 @@
-use super::fast_math::{
-    fast_exp_f64, fast_exp_f64x2, fast_exp_f64x4, fast_ln_f64, fast_ln_f64x2, fast_ln_f64x4,
-    fast_pow_f64,
-};
 use super::{
     CapeResult, PiDiagnosticsResult, PiProfileResult, CKCD_SOLVER, K_TO_C, PA_TO_MB, UNDEF,
+};
+use skyborn_core::fast_math::{
+    fast_exp_f64, fast_exp_f64x2, fast_exp_f64x4, fast_ln_f64, fast_ln_f64x2, fast_ln_f64x4,
+    fast_pow_f64,
 };
 
 const SIG: f32 = 0.0_f32;

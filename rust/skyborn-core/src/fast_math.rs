@@ -1,8 +1,9 @@
-//! Full-precision (`< 1e-15` relative error), division-free table-driven `exp`, `ln`,
-//! and `pow` kernels shared across pure-Rust `skyborn-*` crates.
+//! Table-driven, division-free `exp`, `ln`, and `pow` kernels shared across pure-Rust
+//! `skyborn-*` crates.
 //!
 //! Uses a 64-entry `exp` table (512 B) and a 129-entry `ln` table (~2 KiB) with FMA
-//! Cody-Waite reduction and degree-6 polynomials, falling back to `std` outside normal
+//! Cody-Waite reduction and both degree-5 (`< 1e-13` relative error) and degree-6
+//! (`*_hp`, `< 1e-15` relative error) polynomials, falling back to `std` outside normal
 //! IEEE 754 bounds. Bit-exact `exp(0) == 1.0` and `ln(1) == 0.0`.
 
 const LN2_HI: f64 = 0.6931471801362932;
@@ -343,6 +344,141 @@ const LN129_LN_C: [f64; 129] = [
 ];
 
 #[inline(always)]
+fn fast_exp_f64_unchecked(x: f64) -> f64 {
+    let j = (x * INV_LN2_64).round();
+    let j_i = j as i64;
+    let r = j.mul_add(-LN2_64_LO, j.mul_add(-LN2_64_HI, x));
+
+    const C2: f64 = 0.5;
+    const C3: f64 = 1.0 / 6.0;
+    const C4: f64 = 1.0 / 24.0;
+    const C5: f64 = 1.0 / 120.0;
+
+    let poly = r.mul_add(
+        r.mul_add(r.mul_add(r.mul_add(r.mul_add(C5, C4), C3), C2), 1.0),
+        1.0,
+    );
+    let idx = (j_i & 63) as usize;
+    let k = j_i >> 6;
+    let scale = f64::from_bits(EXP64_BITS[idx].wrapping_add((k as u64) << 52));
+    scale * poly
+}
+
+#[inline(always)]
+fn fast_ln_f64_unchecked(x: f64) -> f64 {
+    let bits = x.to_bits();
+    let e = ((bits >> 52) as i64 - 1023) as f64;
+    let mant = bits & 0x000f_ffff_ffff_ffff;
+    let idx = ((mant + (1_u64 << 44)) >> 45) as usize;
+    let m = f64::from_bits(mant | 0x3ff0_0000_0000_0000);
+    let r = m.mul_add(LN129_INV_C[idx], -1.0);
+
+    const D2: f64 = -0.5;
+    const D3: f64 = 1.0 / 3.0;
+    const D4: f64 = -0.25;
+    const D5: f64 = 0.2;
+
+    let poly = r * r.mul_add(r.mul_add(r.mul_add(r.mul_add(D5, D4), D3), D2), 1.0);
+    e.mul_add(LN2_HI, e.mul_add(LN2_LO, LN129_LN_C[idx] + poly))
+}
+
+/// Fast table-driven `exp(x)` for `f64` (`< 1e-13` relative error).
+#[inline(always)]
+pub fn fast_exp_f64(x: f64) -> f64 {
+    if !(x > -707.0 && x < 708.0) {
+        return x.exp();
+    }
+    fast_exp_f64_unchecked(x)
+}
+
+/// Fast table-driven, division-free `ln(x)` for positive finite normal `f64` (`< 1e-13` relative error).
+#[inline(always)]
+pub fn fast_ln_f64(x: f64) -> f64 {
+    if !(x >= 2.2250738585072014e-308 && x.is_finite()) {
+        return x.ln();
+    }
+    fast_ln_f64_unchecked(x)
+}
+
+/// Fast `base.powf(exp)` via `fast_exp_f64(exp * fast_ln_f64(base))`.
+#[inline(always)]
+pub fn fast_pow_f64(base: f64, exp: f64) -> f64 {
+    if base == 1.0 {
+        1.0
+    } else {
+        fast_exp_f64(exp * fast_ln_f64(base))
+    }
+}
+
+/// Batch 2-lane `exp` enabling instruction-level / SIMD vectorization.
+#[inline(always)]
+pub fn fast_exp_f64x2(xs: [f64; 2]) -> [f64; 2] {
+    if xs[0] > -707.0 && xs[0] < 708.0 && xs[1] > -707.0 && xs[1] < 708.0 {
+        [fast_exp_f64_unchecked(xs[0]), fast_exp_f64_unchecked(xs[1])]
+    } else {
+        [xs[0].exp(), xs[1].exp()]
+    }
+}
+
+/// Batch 2-lane `ln` enabling instruction-level / SIMD vectorization.
+#[inline(always)]
+pub fn fast_ln_f64x2(xs: [f64; 2]) -> [f64; 2] {
+    const MIN_NORM: f64 = 2.2250738585072014e-308;
+    if xs[0] >= MIN_NORM && xs[0].is_finite() && xs[1] >= MIN_NORM && xs[1].is_finite() {
+        [fast_ln_f64_unchecked(xs[0]), fast_ln_f64_unchecked(xs[1])]
+    } else {
+        [xs[0].ln(), xs[1].ln()]
+    }
+}
+
+/// Batch 4-lane `exp` enabling instruction-level / SIMD vectorization.
+#[inline(always)]
+pub fn fast_exp_f64x4(xs: [f64; 4]) -> [f64; 4] {
+    if xs[0] > -707.0
+        && xs[0] < 708.0
+        && xs[1] > -707.0
+        && xs[1] < 708.0
+        && xs[2] > -707.0
+        && xs[2] < 708.0
+        && xs[3] > -707.0
+        && xs[3] < 708.0
+    {
+        [
+            fast_exp_f64_unchecked(xs[0]),
+            fast_exp_f64_unchecked(xs[1]),
+            fast_exp_f64_unchecked(xs[2]),
+            fast_exp_f64_unchecked(xs[3]),
+        ]
+    } else {
+        [xs[0].exp(), xs[1].exp(), xs[2].exp(), xs[3].exp()]
+    }
+}
+
+/// Batch 4-lane `ln` enabling instruction-level / SIMD vectorization.
+#[inline(always)]
+pub fn fast_ln_f64x4(xs: [f64; 4]) -> [f64; 4] {
+    const MIN_NORM: f64 = 2.2250738585072014e-308;
+    if xs[0] >= MIN_NORM
+        && xs[0].is_finite()
+        && xs[1] >= MIN_NORM
+        && xs[1].is_finite()
+        && xs[2] >= MIN_NORM
+        && xs[2].is_finite()
+        && xs[3] >= MIN_NORM
+        && xs[3].is_finite()
+    {
+        [
+            fast_ln_f64_unchecked(xs[0]),
+            fast_ln_f64_unchecked(xs[1]),
+            fast_ln_f64_unchecked(xs[2]),
+            fast_ln_f64_unchecked(xs[3]),
+        ]
+    } else {
+        [xs[0].ln(), xs[1].ln(), xs[2].ln(), xs[3].ln()]
+    }
+}
+
+#[inline(always)]
 fn fast_exp_f64_hp_unchecked(x: f64) -> f64 {
     let j = (x * INV_LN2_64).round();
     let j_i = j as i64;
@@ -645,6 +781,83 @@ pub fn fast_ln_f64_hp_slice(src: &[f64], dst: &mut [f64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_exp_accuracy_and_edges() {
+        assert_eq!(fast_exp_f64(0.0).to_bits(), 1.0_f64.to_bits());
+        assert!(fast_exp_f64(f64::NAN).is_nan());
+        assert_eq!(fast_exp_f64(f64::INFINITY), f64::INFINITY);
+        assert_eq!(fast_exp_f64(f64::NEG_INFINITY), 0.0);
+        assert_eq!(fast_exp_f64(-800.0), 0.0);
+        assert_eq!(fast_exp_f64(800.0), f64::INFINITY);
+
+        let mut max_rel = 0.0_f64;
+        for i in -5000..=5000 {
+            let x = (i as f64) * 0.01;
+            let exact = x.exp();
+            let approx = fast_exp_f64(x);
+            let rel = (approx - exact).abs() / exact;
+            max_rel = max_rel.max(rel);
+        }
+        assert!(max_rel < 1e-13, "max_rel={max_rel}");
+
+        let batch4 = fast_exp_f64x4([-2.5, 0.0, 1.25, 12.0]);
+        let batch2 = fast_exp_f64x2([-2.5, 12.0]);
+        assert_eq!(batch4[1].to_bits(), 1.0_f64.to_bits());
+        assert_eq!(batch4[0], batch2[0]);
+        assert_eq!(batch4[3], batch2[1]);
+        for (&a, x) in batch4.iter().zip([-2.5_f64, 0.0, 1.25, 12.0]) {
+            assert!((a - x.exp()).abs() / x.exp() < 1e-13);
+        }
+    }
+
+    #[test]
+    fn fast_ln_accuracy_and_edges() {
+        assert_eq!(fast_ln_f64(1.0).to_bits(), 0.0_f64.to_bits());
+        assert!(fast_ln_f64(0.0).is_infinite() && fast_ln_f64(0.0).is_sign_negative());
+        assert!(fast_ln_f64(-1.0).is_nan());
+        assert!(fast_ln_f64(f64::NAN).is_nan());
+        assert_eq!(fast_ln_f64(f64::INFINITY), f64::INFINITY);
+        let sub = 1e-312_f64;
+        assert!((fast_ln_f64(sub) - sub.ln()).abs() == 0.0);
+
+        let mut max_rel = 0.0_f64;
+        for i in -120..=60 {
+            for k in 1..20 {
+                let x = (10.0_f64).powf((i as f64) * 0.1) * (1.0 + (k as f64) * 0.07);
+                let exact = x.ln();
+                let approx = fast_ln_f64(x);
+                let denom = exact.abs().max(1e-15);
+                let rel = (approx - exact).abs() / denom;
+                max_rel = max_rel.max(rel);
+            }
+        }
+        assert!(max_rel < 1e-13, "max_rel={max_rel}");
+
+        let xs4 = [0.5_f64, 1.0, 293.15, 1000.0];
+        let l4 = fast_ln_f64x4(xs4);
+        let l2 = fast_ln_f64x2([xs4[0], xs4[2]]);
+        assert_eq!(l4[1].to_bits(), 0.0_f64.to_bits());
+        assert_eq!(l4[0], l2[0]);
+        assert_eq!(l4[2], l2[1]);
+        for (&a, x) in l4.iter().zip(xs4) {
+            let exact = x.ln();
+            assert!((a - exact).abs() / exact.abs().max(1e-15) < 1e-13);
+        }
+    }
+
+    #[test]
+    fn fast_pow_accuracy() {
+        assert_eq!(fast_pow_f64(1.0, 0.2854), 1.0);
+        for p in [1000.0_f64, 925.0, 850.0, 700.0, 500.0, 200.0, 100.0] {
+            for pp in [1000.0_f64, 970.0, 910.0, 880.0] {
+                let exact = (p / pp).powf(287.04 / 1005.7);
+                let approx = fast_pow_f64(p / pp, 287.04 / 1005.7);
+                let rel = (approx - exact).abs() / exact;
+                assert!(rel < 1e-13, "p={p}, pp={pp}, rel={rel}");
+            }
+        }
+    }
 
     #[test]
     fn fast_hp_accuracy_and_edges() {

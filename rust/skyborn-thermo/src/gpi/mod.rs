@@ -5,7 +5,6 @@
 //! moist-adiabatic ascent and `f32` outer PI iteration, parallelized across
 //! spatial/temporal grid points via `rayon`.
 
-pub(crate) mod fast_math;
 mod gridded;
 mod pcmin;
 #[cfg(test)]
