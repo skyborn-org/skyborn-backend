@@ -1,7 +1,5 @@
 //! PyO3 bindings for `skyborn-stats::causality` (100% parity with `causality_core_module.c`).
 
-use std::mem::MaybeUninit;
-
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -10,19 +8,8 @@ use skyborn_stats::causality::{
     liang_batch_f_uninit, liang_single as rs_liang_single, CausalityError,
 };
 
+use crate::array_utils::ptr_uninit_mut;
 use crate::maybe_detach;
-
-/// # Safety
-/// `ptr` must point to a uniquely owned uninitialized buffer of at least `len` elements.
-#[inline]
-unsafe fn ptr_uninit_mut<'a, T>(ptr: *mut T, len: usize) -> &'a mut [MaybeUninit<T>] {
-    if len == 0 {
-        &mut []
-    } else {
-        // SAFETY: Caller guarantees `ptr` points to a uniquely owned buffer of `len` elements.
-        unsafe { std::slice::from_raw_parts_mut(ptr as *mut MaybeUninit<T>, len) }
-    }
-}
 
 fn causality_err_to_py(err: CausalityError, _ctx: &str) -> PyErr {
     PyValueError::new_err(err.message())

@@ -1,7 +1,5 @@
 //! PyO3 bindings for `skyborn-stats::lanczos` (parity with `_lanczos_core_module.c` + batch fast path).
 
-use std::mem::MaybeUninit;
-
 use numpy::{
     PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
     PyReadonlyArray3,
@@ -16,19 +14,8 @@ use skyborn_stats::lanczos::{
     compute_lanczos_weights as rs_weights, LanczosError, MAX_LANCZOS_WINDOW,
 };
 
+use crate::array_utils::ptr_uninit_mut;
 use crate::maybe_detach;
-
-/// # Safety
-/// `ptr` must point to a uniquely owned uninitialized buffer of at least `len` elements.
-#[inline]
-unsafe fn ptr_uninit_mut<'a, T>(ptr: *mut T, len: usize) -> &'a mut [MaybeUninit<T>] {
-    if len == 0 {
-        &mut []
-    } else {
-        // SAFETY: Caller guarantees `ptr` points to a uniquely owned buffer of `len` elements.
-        unsafe { std::slice::from_raw_parts_mut(ptr as *mut MaybeUninit<T>, len) }
-    }
-}
 
 #[pyfunction]
 fn compute_lanczos_weights<'py>(

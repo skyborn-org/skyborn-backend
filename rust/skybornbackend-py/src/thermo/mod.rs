@@ -1,6 +1,7 @@
 //! PyO3 bindings for `skyborn-thermo`.
 
 mod cape;
+mod common;
 mod dcape;
 mod gpi;
 mod srh;

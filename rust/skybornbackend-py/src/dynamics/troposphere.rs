@@ -4,8 +4,8 @@ use std::mem::MaybeUninit;
 
 use numpy::ndarray::{ArrayView2, ArrayView3, ArrayView4, Ix2, Ix3, Ix4};
 use numpy::{
-    PyArray1, PyArray2, PyArray3, PyArrayDyn, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn,
-    PyUntypedArray, PyUntypedArrayMethods,
+    PyArray1, PyArray2, PyArray3, PyArrayDyn, PyArrayMethods, PyReadonlyArrayDyn,
+    PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -22,135 +22,10 @@ use skyborn_dynamics::troposphere::{
     TropopauseScratch,
 };
 
+use crate::array_utils::{extract_f64_1d, FloatInput};
 use crate::maybe_detach;
 
 const TROPOPAUSE_PAR_THRESHOLD: usize = 65_536;
-
-enum F64Seq<'py> {
-    Borrowed(PyReadonlyArray1<'py, f64>),
-    Owned(Vec<f64>),
-}
-
-impl<'py> F64Seq<'py> {
-    #[inline]
-    fn as_slice(&self) -> &[f64] {
-        match self {
-            Self::Borrowed(a) => a.as_slice().unwrap_or(&[]),
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
-}
-
-fn extract_1d_f64<'py>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    ndim_err: &str,
-) -> PyResult<F64Seq<'py>> {
-    if let Ok(arr64) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
-        if arr64.as_slice().is_ok() {
-            return Ok(F64Seq::Borrowed(arr64));
-        }
-        return Ok(F64Seq::Owned(arr64.as_array().iter().copied().collect()));
-    }
-    if let Ok(arr32) = obj.extract::<PyReadonlyArray1<'py, f32>>() {
-        return Ok(F64Seq::Owned(
-            arr32.as_array().iter().map(|&v| v as f64).collect(),
-        ));
-    }
-    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
-        if untyped.ndim() != 1 {
-            return Err(PyValueError::new_err(ndim_err.to_string()));
-        }
-    }
-    let np = py.import("numpy")?;
-    let arr_obj = np.call_method1("asarray", (obj, np.getattr("float64")?))?;
-    let arr64 = arr_obj
-        .extract::<PyReadonlyArray1<'py, f64>>()
-        .map_err(|_| PyValueError::new_err(ndim_err.to_string()))?;
-    Ok(F64Seq::Owned(arr64.as_array().iter().copied().collect()))
-}
-
-enum FloatInput<'py> {
-    F64(PyReadonlyArrayDyn<'py, f64>),
-    F32(PyReadonlyArrayDyn<'py, f32>),
-}
-
-impl<'py> FloatInput<'py> {
-    fn extract(py: Python<'py>, obj: &Bound<'py, PyAny>, expected_ndim: usize) -> PyResult<Self> {
-        if let Ok(arr64) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
-            if arr64.ndim() != expected_ndim {
-                return Err(PyValueError::new_err(format!(
-                    "tfull must be a {expected_ndim}D array"
-                )));
-            }
-            return Ok(Self::F64(arr64));
-        }
-        if let Ok(arr32) = obj.extract::<PyReadonlyArrayDyn<'py, f32>>() {
-            if arr32.ndim() != expected_ndim {
-                return Err(PyValueError::new_err(format!(
-                    "tfull must be a {expected_ndim}D array"
-                )));
-            }
-            return Ok(Self::F32(arr32));
-        }
-        let np = py.import("numpy")?;
-        let arr_obj = np.call_method1("asarray", (obj, np.getattr("float64")?))?;
-        let arr64 = arr_obj
-            .extract::<PyReadonlyArrayDyn<'py, f64>>()
-            .map_err(|_| {
-                PyValueError::new_err(format!("tfull must be a {expected_ndim}D array"))
-            })?;
-        if arr64.ndim() != expected_ndim {
-            return Err(PyValueError::new_err(format!(
-                "tfull must be a {expected_ndim}D array"
-            )));
-        }
-        Ok(Self::F64(arr64))
-    }
-
-    fn extract_min_ndim(
-        py: Python<'py>,
-        obj: &Bound<'py, PyAny>,
-        min_ndim: usize,
-    ) -> PyResult<Self> {
-        if let Ok(arr64) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
-            if arr64.ndim() < min_ndim {
-                return Err(PyValueError::new_err(format!(
-                    "tfull must have at least {min_ndim} dimensions"
-                )));
-            }
-            return Ok(Self::F64(arr64));
-        }
-        if let Ok(arr32) = obj.extract::<PyReadonlyArrayDyn<'py, f32>>() {
-            if arr32.ndim() < min_ndim {
-                return Err(PyValueError::new_err(format!(
-                    "tfull must have at least {min_ndim} dimensions"
-                )));
-            }
-            return Ok(Self::F32(arr32));
-        }
-        let np = py.import("numpy")?;
-        let arr_obj = np.call_method1("asarray", (obj, np.getattr("float64")?))?;
-        let arr64 = arr_obj
-            .extract::<PyReadonlyArrayDyn<'py, f64>>()
-            .map_err(|_| {
-                PyValueError::new_err(format!("tfull must have at least {min_ndim} dimensions"))
-            })?;
-        if arr64.ndim() < min_ndim {
-            return Err(PyValueError::new_err(format!(
-                "tfull must have at least {min_ndim} dimensions"
-            )));
-        }
-        Ok(Self::F64(arr64))
-    }
-
-    fn shape(&self) -> &[usize] {
-        match self {
-            Self::F64(a) => a.shape(),
-            Self::F32(a) => a.shape(),
-        }
-    }
-}
 
 #[inline]
 fn validate_nlevm(nlevm: isize, nlev: usize) -> PyResult<()> {
@@ -486,8 +361,8 @@ fn tropopause_grid_2d<'py>(
     Py<PyArray1<f64>>,
     Py<PyArray1<bool>>,
 )> {
-    let p_seq = extract_1d_f64(py, pfull, "pfull must be a 1D array")?;
-    let t_in = FloatInput::extract(py, tfull, 2)?;
+    let p_seq = extract_f64_1d(py, pfull, "pfull must be a 1D array")?;
+    let t_in = FloatInput::extract(py, tfull, 2, "tfull")?;
     let t_shape = t_in.shape();
     let (nspatial, nlev) = (t_shape[0], t_shape[1]);
     let p_s = p_seq.as_slice();
@@ -616,8 +491,8 @@ fn tropopause_grid_3d<'py>(
     Py<PyArray2<f64>>,
     Py<PyArray2<bool>>,
 )> {
-    let p_seq = extract_1d_f64(py, pfull, "pfull must be a 1D array")?;
-    let t_in = FloatInput::extract(py, tfull, 3)?;
+    let p_seq = extract_f64_1d(py, pfull, "pfull must be a 1D array")?;
+    let t_in = FloatInput::extract(py, tfull, 3, "tfull")?;
     let t_shape = t_in.shape();
     let (nlat, nlon, nlev) = (t_shape[0], t_shape[1], t_shape[2]);
     let p_s = p_seq.as_slice();
@@ -775,8 +650,8 @@ fn tropopause_grid_4d<'py>(
     Py<PyArray3<f64>>,
     Py<PyArray3<bool>>,
 )> {
-    let p_seq = extract_1d_f64(py, pfull, "pfull must be a 1D array")?;
-    let t_in = FloatInput::extract(py, tfull, 4)?;
+    let p_seq = extract_f64_1d(py, pfull, "pfull must be a 1D array")?;
+    let t_in = FloatInput::extract(py, tfull, 4, "tfull")?;
     let t_shape = t_in.shape();
     let (nlat, nlon, nlev, ntime) = (t_shape[0], t_shape[1], t_shape[2], t_shape[3]);
     let p_s = p_seq.as_slice();
@@ -914,8 +789,8 @@ fn tropopause_profile_1d<'py>(
     lapsec: f64,
     punit: i32,
 ) -> PyResult<(f64, f64, i32, f64, bool)> {
-    let p_seq = extract_1d_f64(py, pfull, "pfull and tfull must be 1D arrays")?;
-    let t_seq = extract_1d_f64(py, tfull, "pfull and tfull must be 1D arrays")?;
+    let p_seq = extract_f64_1d(py, pfull, "pfull and tfull must be 1D arrays")?;
+    let t_seq = extract_f64_1d(py, tfull, "pfull and tfull must be 1D arrays")?;
     let p_s = p_seq.as_slice();
     let t_s = t_seq.as_slice();
     if p_s.len() != t_s.len() {
@@ -1075,8 +950,8 @@ fn tropopause_grid_c_order<'py>(
     Py<PyArrayDyn<f64>>,
     Py<PyArrayDyn<bool>>,
 )> {
-    let p_seq = extract_1d_f64(py, pfull, "pfull must be a 1D array")?;
-    let t_in = FloatInput::extract_min_ndim(py, tfull, 2)?;
+    let p_seq = extract_f64_1d(py, pfull, "pfull must be a 1D array")?;
+    let t_in = FloatInput::extract_min_ndim(py, tfull, 2, "tfull")?;
     let t_shape = t_in.shape();
     let ndim = t_shape.len();
     let norm_axis = if lev_axis < 0 {

@@ -3,10 +3,7 @@
 use std::mem::MaybeUninit;
 
 use numpy::ndarray::{ArrayView2, ArrayView3, ArrayView4, Ix2, Ix3, Ix4};
-use numpy::{
-    PyArray2, PyArray3, PyArray4, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn,
-    PyUntypedArray, PyUntypedArrayMethods,
-};
+use numpy::{PyArray2, PyArray3, PyArray4, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
@@ -18,97 +15,10 @@ use skyborn_dynamics::geostrophic::{
     zuvnew_uninit as rs_zuvnew_uninit, GeostrophicGrid,
 };
 
+use crate::array_utils::{extract_f64_1d, FloatInput};
 use crate::maybe_detach;
 
 const GEOSTROPHIC_PAR_THRESHOLD: usize = 65_536;
-
-enum F64Seq<'py> {
-    Borrowed(PyReadonlyArray1<'py, f64>),
-    Owned(Vec<f64>),
-}
-
-impl<'py> F64Seq<'py> {
-    #[inline]
-    fn as_slice(&self) -> &[f64] {
-        match self {
-            Self::Borrowed(a) => a.as_slice().unwrap_or(&[]),
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
-}
-
-fn extract_1d_f64<'py>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    ndim_err: &str,
-) -> PyResult<F64Seq<'py>> {
-    if let Ok(arr64) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
-        if arr64.as_slice().is_ok() {
-            return Ok(F64Seq::Borrowed(arr64));
-        }
-        return Ok(F64Seq::Owned(arr64.as_array().iter().copied().collect()));
-    }
-    if let Ok(arr32) = obj.extract::<PyReadonlyArray1<'py, f32>>() {
-        return Ok(F64Seq::Owned(
-            arr32.as_array().iter().map(|&v| v as f64).collect(),
-        ));
-    }
-    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
-        if untyped.ndim() != 1 {
-            return Err(PyValueError::new_err(ndim_err.to_string()));
-        }
-    }
-    let np = py.import("numpy")?;
-    let arr_obj = np.call_method1("asarray", (obj, np.getattr("float64")?))?;
-    let arr64 = arr_obj
-        .extract::<PyReadonlyArray1<'py, f64>>()
-        .map_err(|_| PyValueError::new_err(ndim_err.to_string()))?;
-    Ok(F64Seq::Owned(arr64.as_array().iter().copied().collect()))
-}
-
-enum FloatInput<'py> {
-    F64(PyReadonlyArrayDyn<'py, f64>),
-    F32(PyReadonlyArrayDyn<'py, f32>),
-}
-
-impl<'py> FloatInput<'py> {
-    fn extract(py: Python<'py>, obj: &Bound<'py, PyAny>, expected_ndim: usize) -> PyResult<Self> {
-        if let Ok(arr64) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
-            if arr64.ndim() != expected_ndim {
-                return Err(PyValueError::new_err(format!(
-                    "z must be a {expected_ndim}D array"
-                )));
-            }
-            return Ok(Self::F64(arr64));
-        }
-        if let Ok(arr32) = obj.extract::<PyReadonlyArrayDyn<'py, f32>>() {
-            if arr32.ndim() != expected_ndim {
-                return Err(PyValueError::new_err(format!(
-                    "z must be a {expected_ndim}D array"
-                )));
-            }
-            return Ok(Self::F32(arr32));
-        }
-        let np = py.import("numpy")?;
-        let arr_obj = np.call_method1("asarray", (obj, np.getattr("float64")?))?;
-        let arr64 = arr_obj
-            .extract::<PyReadonlyArrayDyn<'py, f64>>()
-            .map_err(|_| PyValueError::new_err(format!("z must be a {expected_ndim}D array")))?;
-        if arr64.ndim() != expected_ndim {
-            return Err(PyValueError::new_err(format!(
-                "z must be a {expected_ndim}D array"
-            )));
-        }
-        Ok(Self::F64(arr64))
-    }
-
-    fn shape(&self) -> &[usize] {
-        match self {
-            Self::F64(a) => a.shape(),
-            Self::F32(a) => a.shape(),
-        }
-    }
-}
 
 struct ParsedCall<'py> {
     z_obj: Bound<'py, PyAny>,
@@ -318,9 +228,9 @@ fn run_2d<'py>(
     mode: Mode2D,
 ) -> PyResult<PyArray2Pair> {
     let parsed = parse_call(args, kwargs, 2)?;
-    let z_in = FloatInput::extract(py, &parsed.z_obj, 2)?;
-    let glon_seq = extract_1d_f64(py, &parsed.glon_obj, "glon must be a 1D array")?;
-    let glat_seq = extract_1d_f64(py, &parsed.glat_obj, "glat must be a 1D array")?;
+    let z_in = FloatInput::extract(py, &parsed.z_obj, 2, "z")?;
+    let glon_seq = extract_f64_1d(py, &parsed.glon_obj, "glon must be a 1D array")?;
+    let glat_seq = extract_f64_1d(py, &parsed.glat_obj, "glat must be a 1D array")?;
 
     let shape = z_in.shape();
     let (nlat, mlon) = (shape[0], shape[1]);
@@ -617,9 +527,9 @@ fn z2geouv_3d<'py>(
     kwargs: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<PyArray3Pair> {
     let parsed = parse_call(args, kwargs, 3)?;
-    let z_in = FloatInput::extract(py, &parsed.z_obj, 3)?;
-    let glon_seq = extract_1d_f64(py, &parsed.glon_obj, "glon must be a 1D array")?;
-    let glat_seq = extract_1d_f64(py, &parsed.glat_obj, "glat must be a 1D array")?;
+    let z_in = FloatInput::extract(py, &parsed.z_obj, 3, "z")?;
+    let glon_seq = extract_f64_1d(py, &parsed.glon_obj, "glon must be a 1D array")?;
+    let glat_seq = extract_f64_1d(py, &parsed.glat_obj, "glat must be a 1D array")?;
 
     let shape = z_in.shape();
     let (nlat, mlon, n3rd) = (shape[0], shape[1], shape[2]);
@@ -743,9 +653,9 @@ fn z2geouv_4d<'py>(
     kwargs: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<PyArray4Pair> {
     let parsed = parse_call(args, kwargs, 4)?;
-    let z_in = FloatInput::extract(py, &parsed.z_obj, 4)?;
-    let glon_seq = extract_1d_f64(py, &parsed.glon_obj, "glon must be a 1D array")?;
-    let glat_seq = extract_1d_f64(py, &parsed.glat_obj, "glat must be a 1D array")?;
+    let z_in = FloatInput::extract(py, &parsed.z_obj, 4, "z")?;
+    let glon_seq = extract_f64_1d(py, &parsed.glon_obj, "glon must be a 1D array")?;
+    let glat_seq = extract_f64_1d(py, &parsed.glat_obj, "glat must be a 1D array")?;
 
     let shape = z_in.shape();
     let (nlat, mlon, n3rd, n4th) = (shape[0], shape[1], shape[2], shape[3]);

@@ -1,11 +1,7 @@
 //! PyO3 bindings for `skyborn-interp::isentropic` (legacy `dinterp_to_isentropic_corder_into` parity + universal `interp_to_isentropic_nd`).
 
-use std::borrow::Cow;
-
-use numpy::ndarray::{ArrayViewD, ArrayViewMutD, IxDyn};
-use numpy::{
-    PyArray1, PyArrayMethods, PyReadonlyArrayDyn, PyReadwriteArrayDyn, PyUntypedArrayMethods,
-};
+use numpy::ndarray::{ArrayViewD, IxDyn};
+use numpy::{PyArray1, PyArrayMethods, PyReadwriteArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rayon::prelude::*;
@@ -17,81 +13,9 @@ use skyborn_interp::isentropic::{
     interp_isentropic_profile_from_iter, IsentropicScratch,
 };
 
+use super::common::{decode_other_coords, extract_1d_targets, scatter_to_strided_out};
+use crate::array_utils::{extract_f64_1d, normalize_axis, FloatOut, FloatReadonly};
 use crate::maybe_detach;
-
-fn extract_1d_f64<'py>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    ndim_err: &str,
-) -> PyResult<Vec<f64>> {
-    if let Ok(arr64) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
-        if arr64.ndim() != 1 {
-            return Err(PyValueError::new_err(ndim_err.to_string()));
-        }
-        if let Ok(sl) = arr64.as_slice() {
-            return Ok(sl.to_vec());
-        }
-        return Ok(arr64.as_array().iter().copied().collect());
-    }
-    if let Ok(arr32) = obj.extract::<PyReadonlyArrayDyn<'py, f32>>() {
-        if arr32.ndim() != 1 {
-            return Err(PyValueError::new_err(ndim_err.to_string()));
-        }
-        return Ok(arr32.as_array().iter().map(|&v| v as f64).collect());
-    }
-    let np = py.import("numpy")?;
-    let arr_obj = np.call_method1("asarray", (obj, np.getattr("float64")?))?;
-    let arr64 = arr_obj.extract::<PyReadonlyArrayDyn<'_, f64>>()?;
-    if arr64.ndim() != 1 {
-        return Err(PyValueError::new_err(ndim_err.to_string()));
-    }
-    Ok(arr64.as_array().iter().copied().collect())
-}
-
-fn extract_1d_targets<'py>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    missing: MissingSpec,
-    name: &str,
-) -> PyResult<Vec<f64>> {
-    if let Ok(arr64) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
-        if arr64.ndim() != 1 {
-            return Err(PyValueError::new_err(format!("{name} must be 1D")));
-        }
-        return Ok(arr64
-            .as_array()
-            .iter()
-            .map(|&v| if missing.is_missing(v) { f64::NAN } else { v })
-            .collect());
-    }
-    if let Ok(arr32) = obj.extract::<PyReadonlyArrayDyn<'py, f32>>() {
-        if arr32.ndim() != 1 {
-            return Err(PyValueError::new_err(format!("{name} must be 1D")));
-        }
-        return Ok(arr32
-            .as_array()
-            .iter()
-            .map(|&v| {
-                if missing.is_missing(v) {
-                    f64::NAN
-                } else {
-                    v as f64
-                }
-            })
-            .collect());
-    }
-    let np = py.import("numpy")?;
-    let arr_obj = np.call_method1("asarray", (obj, np.getattr("float64")?))?;
-    let arr64 = arr_obj.extract::<PyReadonlyArrayDyn<'_, f64>>()?;
-    if arr64.ndim() != 1 {
-        return Err(PyValueError::new_err(format!("{name} must be 1D")));
-    }
-    Ok(arr64
-        .as_array()
-        .iter()
-        .map(|&v| if missing.is_missing(v) { f64::NAN } else { v })
-        .collect())
-}
 
 fn extract_bool_or_int(ob: &Bound<'_, PyAny>) -> PyResult<bool> {
     if let Ok(b) = ob.extract::<bool>() {
@@ -103,103 +27,6 @@ fn extract_bool_or_int(ob: &Bound<'_, PyAny>) -> PyResult<bool> {
     Err(PyValueError::new_err(
         "extrapolate must be a boolean or integer flag",
     ))
-}
-
-fn normalize_axis(axis: isize, ndim: usize) -> PyResult<usize> {
-    if ndim == 0 {
-        return Err(PyValueError::new_err(
-            "interp_to_isentropic_nd requires arrays with ndim >= 1",
-        ));
-    }
-    let norm = if axis < 0 { ndim as isize + axis } else { axis };
-    if norm < 0 || norm >= ndim as isize {
-        return Err(PyValueError::new_err(format!(
-            "lev_axis {axis} is out of bounds for array of dimension {ndim}"
-        )));
-    }
-    Ok(norm as usize)
-}
-
-enum FloatReadonly<'py> {
-    F64(PyReadonlyArrayDyn<'py, f64>),
-    F32(PyReadonlyArrayDyn<'py, f32>),
-}
-
-impl<'py> FloatReadonly<'py> {
-    fn extract(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<Self> {
-        if let Ok(a) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
-            return Ok(Self::F64(a));
-        }
-        if let Ok(a) = obj.extract::<PyReadonlyArrayDyn<'py, f32>>() {
-            return Ok(Self::F32(a));
-        }
-        Err(PyValueError::new_err(format!(
-            "{name} must be a float32 or float64 NumPy array"
-        )))
-    }
-
-    fn shape(&self) -> Vec<usize> {
-        match self {
-            Self::F64(a) => a.shape().to_vec(),
-            Self::F32(a) => a.shape().to_vec(),
-        }
-    }
-
-    fn ndim(&self) -> usize {
-        match self {
-            Self::F64(a) => a.ndim(),
-            Self::F32(a) => a.ndim(),
-        }
-    }
-
-    fn is_f64(&self) -> bool {
-        matches!(self, Self::F64(_))
-    }
-}
-
-enum FloatOut<'py> {
-    F64(PyReadwriteArrayDyn<'py, f64>),
-    F32(PyReadwriteArrayDyn<'py, f32>),
-}
-
-impl<'py> FloatOut<'py> {
-    fn extract(obj: &Bound<'py, PyAny>, expected_shape: &[usize]) -> PyResult<Self> {
-        if let Ok(a) = obj.extract::<PyReadwriteArrayDyn<'py, f64>>() {
-            if a.shape() != expected_shape {
-                return Err(PyValueError::new_err(format!(
-                    "out shape {:?} does not match expected shape {:?}",
-                    a.shape(),
-                    expected_shape
-                )));
-            }
-            return Ok(Self::F64(a));
-        }
-        if let Ok(a) = obj.extract::<PyReadwriteArrayDyn<'py, f32>>() {
-            if a.shape() != expected_shape {
-                return Err(PyValueError::new_err(format!(
-                    "out shape {:?} does not match expected shape {:?}",
-                    a.shape(),
-                    expected_shape
-                )));
-            }
-            return Ok(Self::F32(a));
-        }
-        Err(PyValueError::new_err(
-            "out must be a writable float32 or float64 NumPy array matching the expected shape",
-        ))
-    }
-}
-
-#[inline]
-fn decode_other_coords(mut col_idx: usize, shape: &[usize], axis: usize, idx: &mut [usize]) {
-    for d in (0..shape.len()).rev() {
-        if d == axis {
-            continue;
-        }
-        let dim = shape[d];
-        idx[d] = col_idx % dim;
-        col_idx /= dim;
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -562,17 +389,6 @@ where
     Ok(())
 }
 
-fn scatter_to_strided_out<O: BackendFloat>(
-    out_shape: &[usize],
-    buf: &[O],
-    mut dst: ArrayViewMutD<'_, O>,
-) -> PyResult<()> {
-    let src = ArrayViewD::from_shape(IxDyn(out_shape), buf)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    dst.assign(&src);
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn dispatch_typed_arrays<'py, D, T, P>(
     py: Python<'py>,
@@ -753,49 +569,10 @@ fn dinterp_to_isentropic_corder_into<'py>(
     let ninner_u = ninner as usize;
 
     let ndim_err = "isentropic kernel expects flat 1D buffers";
-    let d_arr = data_flat.extract::<PyReadonlyArrayDyn<'py, f64>>().ok();
-    let d_cow: Cow<'_, [f64]> = if let Some(ref a) = d_arr {
-        if a.ndim() != 1 {
-            return Err(PyValueError::new_err(ndim_err));
-        }
-        if let Ok(sl) = a.as_slice() {
-            Cow::Borrowed(sl)
-        } else {
-            Cow::Owned(a.as_array().iter().copied().collect())
-        }
-    } else {
-        Cow::Owned(extract_1d_f64(py, data_flat, ndim_err)?)
-    };
-
-    let t_arr = temp_flat.extract::<PyReadonlyArrayDyn<'py, f64>>().ok();
-    let t_cow: Cow<'_, [f64]> = if let Some(ref a) = t_arr {
-        if a.ndim() != 1 {
-            return Err(PyValueError::new_err(ndim_err));
-        }
-        if let Ok(sl) = a.as_slice() {
-            Cow::Borrowed(sl)
-        } else {
-            Cow::Owned(a.as_array().iter().copied().collect())
-        }
-    } else {
-        Cow::Owned(extract_1d_f64(py, temp_flat, ndim_err)?)
-    };
-
-    let p_arr = pressure_flat.extract::<PyReadonlyArrayDyn<'py, f64>>().ok();
-    let p_cow: Cow<'_, [f64]> = if let Some(ref a) = p_arr {
-        if a.ndim() != 1 {
-            return Err(PyValueError::new_err(ndim_err));
-        }
-        if let Ok(sl) = a.as_slice() {
-            Cow::Borrowed(sl)
-        } else {
-            Cow::Owned(a.as_array().iter().copied().collect())
-        }
-    } else {
-        Cow::Owned(extract_1d_f64(py, pressure_flat, ndim_err)?)
-    };
-
-    let theta_vec = extract_1d_f64(py, theta_levels, ndim_err)?;
+    let d_seq = extract_f64_1d(py, data_flat, ndim_err)?;
+    let t_seq = extract_f64_1d(py, temp_flat, ndim_err)?;
+    let p_seq = extract_f64_1d(py, pressure_flat, ndim_err)?;
+    let theta_seq = extract_f64_1d(py, theta_levels, ndim_err)?;
 
     let mut out_rw = output_flat
         .extract::<PyReadwriteArrayDyn<'py, f64>>()
@@ -807,9 +584,14 @@ fn dinterp_to_isentropic_corder_into<'py>(
     }
     let out_sl = out_rw.as_slice_mut()?;
 
+    let d_sl = d_seq.as_slice();
+    let t_sl = t_seq.as_slice();
+    let p_sl = p_seq.as_slice();
+    let theta_sl = theta_seq.as_slice();
+
     let in_expected = nouter_u * nlev_u * ninner_u;
-    let out_expected = nouter_u * theta_vec.len() * ninner_u;
-    if d_cow.len() != in_expected || t_cow.len() != in_expected || p_cow.len() != in_expected {
+    let out_expected = nouter_u * theta_sl.len() * ninner_u;
+    if d_sl.len() != in_expected || t_sl.len() != in_expected || p_sl.len() != in_expected {
         return Err(PyValueError::new_err(
             "input flat buffers must have length nouter*nlev*ninner",
         ));
@@ -820,14 +602,10 @@ fn dinterp_to_isentropic_corder_into<'py>(
         ));
     }
 
-    let d_sl: &[f64] = &d_cow;
-    let t_sl: &[f64] = &t_cow;
-    let p_sl: &[f64] = &p_cow;
-    let work = nouter_u * ninner_u * (nlev_u + theta_vec.len());
+    let work = nouter_u * ninner_u * (nlev_u + theta_sl.len());
     maybe_detach(py, work, || {
         rs_dinterp_to_isentropic_corder_into(
-            d_sl, t_sl, p_sl, &theta_vec, out_sl, p0, kappa, spvl, kxtrp, nouter_u, nlev_u,
-            ninner_u,
+            d_sl, t_sl, p_sl, theta_sl, out_sl, p0, kappa, spvl, kxtrp, nouter_u, nlev_u, ninner_u,
         )
     })
     .map_err(PyValueError::new_err)?;
@@ -862,7 +640,12 @@ fn interp_to_isentropic_nd<'py>(
     let pres_arr = FloatReadonly::extract(pressure, "pressure")?;
 
     let data_shape = data_arr.shape();
-    let axis = normalize_axis(lev_axis, data_arr.ndim())?;
+    let axis = normalize_axis(
+        lev_axis,
+        data_arr.ndim(),
+        "lev_axis",
+        Some("interp_to_isentropic_nd requires arrays with ndim >= 1"),
+    )?;
     let nlev = data_shape[axis];
 
     let pres_shape = pres_arr.shape();
