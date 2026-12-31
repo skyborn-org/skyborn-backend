@@ -19,8 +19,6 @@ on:
         description: "Build full cp310-cp315 matrix (otherwise cp312 smoke test)"
         type: boolean
         default: false
-  release:
-    types: [published]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
@@ -31,7 +29,7 @@ permissions:
 
 env:
   PYTHONDONTWRITEBYTECODE: "1"
-  FULL_MATRIX: ${{ github.event_name == 'push' || github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.full_matrix == true) }}
+  FULL_MATRIX: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.full_matrix == true) }}
 
 jobs:
   preflight:
@@ -51,13 +49,10 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
           TAG=""
-          if [[ "$EVENT_NAME" = "release" ]]; then
-            TAG="$RELEASE_TAG"
-          elif [[ "$EVENT_NAME" = "push" && "$REF" = refs/tags/v* ]]; then
+          if [[ "$EVENT_NAME" = "push" && "$REF" = refs/tags/v* ]]; then
             TAG="$REF_NAME"
           fi
           if [ -n "$TAG" ]; then
@@ -424,11 +419,12 @@ jobs:
 
   publish:
     name: Publish release & PyPI
-    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'release' && github.event.action == 'published')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [preflight, build_linux, build_macos, build_windows, build_sdist]
     runs-on: ubuntu-24.04
     environment: pypi
     permissions:
+      attestations: write
       contents: write
       id-token: write
     steps:
@@ -469,14 +465,24 @@ jobs:
           print("Publish matrix parity verified (30 wheels across 5 platforms x cp310-cp315 + 1 sdist)")
           PY
 
+      - name: Generate and verify SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd artifacts && sha256sum ./*.whl ./*.tar.gz > ../SHA256SUMS.txt)
+          (cd artifacts && sha256sum -c ../SHA256SUMS.txt)
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            artifacts/*.whl
+            artifacts/*.tar.gz
+
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: artifacts
           skip-existing: true
-
-      - name: Generate SHA256SUMS.txt
-        shell: bash
-        run: (cd artifacts && sha256sum ./* > ../SHA256SUMS.txt)
 
       - name: Prepare release notes from CHANGELOG.md
         id: notes
