@@ -11,20 +11,16 @@ mod pcmin;
 mod tests;
 
 pub use gridded::{
-    calculate_pi_4d_data_c_uninit, calculate_pi_4d_data_into, calculate_pi_4d_data_uninit,
-    calculate_pi_4d_diagnostics_c_uninit, calculate_pi_4d_diagnostics_into,
-    calculate_pi_4d_diagnostics_uninit, calculate_pi_4d_diagnostics_with_missing_c_uninit,
-    calculate_pi_4d_diagnostics_with_missing_into, calculate_pi_4d_diagnostics_with_missing_uninit,
-    calculate_pi_4d_with_missing_c_uninit, calculate_pi_4d_with_missing_into,
+    calculate_pi_4d_data_c_uninit, calculate_pi_4d_data_uninit,
+    calculate_pi_4d_diagnostics_c_uninit, calculate_pi_4d_diagnostics_uninit,
+    calculate_pi_4d_diagnostics_with_missing_c_uninit,
+    calculate_pi_4d_diagnostics_with_missing_uninit, calculate_pi_4d_with_missing_c_uninit,
     calculate_pi_4d_with_missing_uninit, calculate_pi_gridded_data_c_uninit,
-    calculate_pi_gridded_data_into, calculate_pi_gridded_data_uninit,
-    calculate_pi_gridded_diagnostics_c_uninit, calculate_pi_gridded_diagnostics_into,
+    calculate_pi_gridded_data_uninit, calculate_pi_gridded_diagnostics_c_uninit,
     calculate_pi_gridded_diagnostics_uninit,
     calculate_pi_gridded_diagnostics_with_missing_c_uninit,
-    calculate_pi_gridded_diagnostics_with_missing_into,
     calculate_pi_gridded_diagnostics_with_missing_uninit,
-    calculate_pi_gridded_with_missing_c_uninit, calculate_pi_gridded_with_missing_into,
-    calculate_pi_gridded_with_missing_uninit,
+    calculate_pi_gridded_with_missing_c_uninit, calculate_pi_gridded_with_missing_uninit,
 };
 pub use pcmin::{calculate_pi_profile_diagnostics, calculate_pi_single_profile, cape};
 

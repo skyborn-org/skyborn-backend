@@ -727,27 +727,6 @@ pub fn liang_batch_c_uninit(
     Ok(())
 }
 
-/// Column-major `(nm, nsim)` batched Liang–Kleeman computation.
-pub fn liang_batch_cols(
-    y1: &[f64],
-    y2: &[f64],
-    nm: usize,
-    nsim: usize,
-    npt: usize,
-) -> Result<(Vec<f64>, Vec<f64>), CausalityError> {
-    let mut t21 = Vec::<f64>::with_capacity(nsim);
-    let mut tau21 = Vec::<f64>::with_capacity(nsim);
-    let t_uninit = &mut t21.spare_capacity_mut()[..nsim];
-    let tau_uninit = &mut tau21.spare_capacity_mut()[..nsim];
-    liang_batch_f_uninit(y1, y2, nm, nsim, npt, t_uninit, tau_uninit)?;
-    // SAFETY: `liang_batch_f_uninit` initialized all `nsim` slots of both vectors.
-    unsafe {
-        t21.set_len(nsim);
-        tau21.set_len(nsim);
-    }
-    Ok((t21, tau21))
-}
-
 #[inline]
 fn ar1_run_col_uninit(
     in_col: &[f64],
@@ -860,28 +839,6 @@ pub fn ar1_filter_batch_c_to_f_uninit(
     Ok(())
 }
 
-/// Column-major `(nnoise, nsim) -> (nout, nsim)` AR(1) filter `x_t = g * x_{t-1} + eps_t`
-/// discarding the initial `burnin` samples (`burnin = 50` in legacy kernel).
-pub fn ar1_filter_batch_cols(
-    innovations: &[f64],
-    nnoise: usize,
-    nsim: usize,
-    nout: usize,
-    burnin: usize,
-    g: f64,
-) -> Result<Vec<f64>, CausalityError> {
-    if nnoise < 1 || nsim < 1 || nout < 1 || burnin + nout > nnoise {
-        return Err(CausalityError::InvalidAr1Dims);
-    }
-    let total = nout * nsim;
-    let mut output = Vec::<f64>::with_capacity(total);
-    let out_uninit = &mut output.spare_capacity_mut()[..total];
-    ar1_filter_batch_f_uninit(innovations, nnoise, nsim, nout, burnin, g, out_uninit)?;
-    // SAFETY: `ar1_filter_batch_f_uninit` initialized all `total` elements of `output`.
-    unsafe { output.set_len(total) };
-    Ok(output)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -955,7 +912,19 @@ mod tests {
         assert!((res.z - ref_res.z).abs() < 1e-14);
 
         let innov = vec![1.0_f64; 60 * 40];
-        let out = ar1_filter_batch_cols(&innov, 60, 40, 10, 50, 0.5).unwrap();
+        let mut out = Vec::<f64>::with_capacity(10 * 40);
+        ar1_filter_batch_f_uninit(
+            &innov,
+            60,
+            40,
+            10,
+            50,
+            0.5,
+            &mut out.spare_capacity_mut()[..10 * 40],
+        )
+        .unwrap();
+        // SAFETY: `ar1_filter_batch_f_uninit` initialized all `10 * 40` elements.
+        unsafe { out.set_len(10 * 40) };
         assert_eq!(out.len(), 400);
         assert!((out[9] - 2.0).abs() < 1e-12);
     }
@@ -979,7 +948,23 @@ mod tests {
                 y2_c[row * nsim + col] = v2;
             }
         }
-        let (tf, tauf) = liang_batch_cols(&y1_f, &y2_f, nm, nsim, 2).unwrap();
+        let mut tf = Vec::<f64>::with_capacity(nsim);
+        let mut tauf = Vec::<f64>::with_capacity(nsim);
+        liang_batch_f_uninit(
+            &y1_f,
+            &y2_f,
+            nm,
+            nsim,
+            2,
+            &mut tf.spare_capacity_mut()[..nsim],
+            &mut tauf.spare_capacity_mut()[..nsim],
+        )
+        .unwrap();
+        // SAFETY: `liang_batch_f_uninit` initialized all `nsim` elements of `tf` and `tauf`.
+        unsafe {
+            tf.set_len(nsim);
+            tauf.set_len(nsim);
+        }
 
         let mut tc = Vec::<f64>::with_capacity(nsim);
         let mut tauc = Vec::<f64>::with_capacity(nsim);
@@ -1022,7 +1007,19 @@ mod tests {
                 inn_c[row * nsim + col] = v;
             }
         }
-        let out_f = ar1_filter_batch_cols(&inn_f, nnoise, nsim, nout, burnin, 0.72).unwrap();
+        let mut out_f = Vec::<f64>::with_capacity(nout * nsim);
+        ar1_filter_batch_f_uninit(
+            &inn_f,
+            nnoise,
+            nsim,
+            nout,
+            burnin,
+            0.72,
+            &mut out_f.spare_capacity_mut()[..nout * nsim],
+        )
+        .unwrap();
+        // SAFETY: `ar1_filter_batch_f_uninit` initialized all `nout * nsim` elements.
+        unsafe { out_f.set_len(nout * nsim) };
         let mut out_c_to_f = Vec::<f64>::with_capacity(nout * nsim);
         ar1_filter_batch_c_to_f_uninit(
             &inn_c,

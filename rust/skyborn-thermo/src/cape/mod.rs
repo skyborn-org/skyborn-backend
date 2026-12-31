@@ -11,9 +11,8 @@ mod tests;
 
 pub use crate::GridInput3D;
 pub use grid::{
-    cape_grid_into_uninit, cape_grid_with_order, most_unstable_parcel_grid_into_uninit,
-    most_unstable_parcel_grid_with_order, mucape_grid_into_uninit, mucape_grid_with_order,
-    parcel_profile_grid_into_uninit, parcel_profile_grid_with_order,
+    cape_grid_with_order, most_unstable_parcel_grid_with_order, mucape_grid_with_order,
+    parcel_profile_grid_with_order,
 };
 pub use profile::{cape_profile, most_unstable_parcel, mucape_profile, parcel_profile_into_uninit};
 

@@ -130,28 +130,42 @@ fn test_gridded_3d_cold_and_missing_parity() {
     // Make column 2 have subsurface UNDEF at surface level 0 -> starts at 850 hPa
     temp[2 * num_levels] = UNDEF;
 
-    let mut min_p = vec![0.0_f32; nlat * nlon];
-    let mut max_w = vec![0.0_f32; nlat * nlon];
-    let err = calculate_pi_gridded_with_missing_into(
+    let mut min_p = vec![MaybeUninit::<f32>::uninit(); nlat * nlon];
+    let mut max_w = vec![MaybeUninit::<f32>::uninit(); nlat * nlon];
+    let err = calculate_pi_gridded_with_missing_uninit(
         &sst, &psl, &p, &temp, &mixr, nlat, nlon, num_levels, &mut min_p, &mut max_w,
     )
     .unwrap();
     assert_eq!(err, 1);
-    assert_eq!(min_p[0], UNDEF);
-    assert_eq!(max_w[0], UNDEF);
-    assert_eq!(min_p[1], UNDEF);
-    assert_eq!(max_w[1], UNDEF);
-    assert!(min_p[2] > 800.0 && min_p[2] < 1020.0);
-    assert!(min_p[3] > 800.0 && min_p[3] < 1020.0);
+    // SAFETY: `calculate_pi_gridded_with_missing_uninit` initialized all `nlat * nlon` entries.
+    let (mp0, mw0, mp1, mw1, mp2, mp3) = unsafe {
+        (
+            min_p[0].assume_init(),
+            max_w[0].assume_init(),
+            min_p[1].assume_init(),
+            max_w[1].assume_init(),
+            min_p[2].assume_init(),
+            min_p[3].assume_init(),
+        )
+    };
+    assert_eq!(mp0, UNDEF);
+    assert_eq!(mw0, UNDEF);
+    assert_eq!(mp1, UNDEF);
+    assert_eq!(mw1, UNDEF);
+    assert!(mp2 > 800.0 && mp2 < 1020.0);
+    assert!(mp3 > 800.0 && mp3 < 1020.0);
 
     // All-cold grid still reports error_flag == 1
     let cold_sst = vec![270.0_f32; nlat * nlon];
-    let cold_err = calculate_pi_gridded_data_into(
+    let cold_err = calculate_pi_gridded_data_uninit(
         &cold_sst, &psl, &p, &temp, &mixr, nlat, nlon, num_levels, &mut min_p, &mut max_w,
     )
     .unwrap();
     assert_eq!(cold_err, 1);
-    assert!(min_p.iter().all(|&v| v == UNDEF));
+    assert!(min_p.iter().all(|v| {
+        // SAFETY: `calculate_pi_gridded_data_uninit` initialized all `nlat * nlon` entries.
+        unsafe { v.assume_init() == UNDEF }
+    }));
 }
 
 #[test]
@@ -178,15 +192,15 @@ fn test_4d_parallel_matches_single_profile() {
         }
     }
 
-    let mut min_p = vec![0.0_f32; n_surf];
-    let mut max_w = vec![0.0_f32; n_surf];
-    let mut t0 = vec![0.0_f32; n_surf];
-    let mut otl = vec![0.0_f32; n_surf];
-    let mut lnpi = vec![0.0_f32; n_surf];
-    let mut lneff = vec![0.0_f32; n_surf];
-    let mut lndiseq = vec![0.0_f32; n_surf];
+    let mut min_p = vec![MaybeUninit::<f32>::uninit(); n_surf];
+    let mut max_w = vec![MaybeUninit::<f32>::uninit(); n_surf];
+    let mut t0 = vec![MaybeUninit::<f32>::uninit(); n_surf];
+    let mut otl = vec![MaybeUninit::<f32>::uninit(); n_surf];
+    let mut lnpi = vec![MaybeUninit::<f32>::uninit(); n_surf];
+    let mut lneff = vec![MaybeUninit::<f32>::uninit(); n_surf];
+    let mut lndiseq = vec![MaybeUninit::<f32>::uninit(); n_surf];
 
-    let (err, lnckcd) = calculate_pi_4d_diagnostics_with_missing_into(
+    let (err, lnckcd) = calculate_pi_4d_diagnostics_with_missing_uninit(
         &sst,
         &psl,
         &REF_PRESSURE,
@@ -210,12 +224,23 @@ fn test_4d_parallel_matches_single_profile() {
 
     assert_eq!(err, 1);
     assert!((lnckcd - 0.9_f32.ln()).abs() < 1e-6);
-    assert_eq!(min_p[0], UNDEF);
-    assert_eq!(max_w[0], UNDEF);
-    assert!((min_p[1] - 1011.89518).abs() < 2e-3);
-    assert!((max_w[1] - 5.38697).abs() < 2e-3);
-    assert!((t0[n_surf - 1] - 231.67411).abs() < 2e-3);
-    assert!((otl[n_surf - 1] - 249.97206).abs() < 2e-3);
+    // SAFETY: `calculate_pi_4d_diagnostics_with_missing_uninit` initialized all `n_surf` entries.
+    let (mp0, mw0, mp1, mw1, t0_last, otl_last) = unsafe {
+        (
+            min_p[0].assume_init(),
+            max_w[0].assume_init(),
+            min_p[1].assume_init(),
+            max_w[1].assume_init(),
+            t0[n_surf - 1].assume_init(),
+            otl[n_surf - 1].assume_init(),
+        )
+    };
+    assert_eq!(mp0, UNDEF);
+    assert_eq!(mw0, UNDEF);
+    assert!((mp1 - 1011.89518).abs() < 2e-3);
+    assert!((mw1 - 5.38697).abs() < 2e-3);
+    assert!((t0_last - 231.67411).abs() < 2e-3);
+    assert!((otl_last - 249.97206).abs() < 2e-3);
 }
 
 #[test]

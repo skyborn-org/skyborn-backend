@@ -17,12 +17,8 @@ mod tests;
 
 pub use baroc::{
     dbaroc_growth_rate_1d, dbaroc_growth_rate_profiles, dbaroc_growth_rate_profiles_layout_uninit,
-    finalize_baroc_growth,
 };
-pub use barot::{
-    apply_centered_running_mean, dbarot_growth_rate_1d, finalize_barot_growth,
-    interp_pressure_profile_no_extrap,
-};
+pub use barot::{dbarot_growth_rate_1d, finalize_barot_growth};
 pub use qz::{epslon, generalized_eig_max_imag, qzhes, qzit, qzval};
 
 use std::f64::consts::PI;

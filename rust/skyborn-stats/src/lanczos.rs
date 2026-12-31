@@ -641,23 +641,6 @@ pub fn apply_filter_2d_f_uninit(
     });
 }
 
-/// Filter column-major `data(ny, nx)`: axis `y` (stride 1, len `ny`), then axis `x` (stride `ny`, len `nx`).
-pub fn apply_filter_2d_f(
-    data: &[f64],
-    ny: usize,
-    nx: usize,
-    weights_y: &[f64],
-    weights_x: &[f64],
-    filtered: &mut [f64],
-) {
-    let total = ny * nx;
-    // SAFETY: `filtered` has `total` initialized `f64` elements and `MaybeUninit<f64>` has identical layout.
-    let uninit_out = unsafe {
-        std::slice::from_raw_parts_mut(filtered.as_mut_ptr() as *mut MaybeUninit<f64>, total)
-    };
-    apply_filter_2d_f_uninit(data, ny, nx, weights_y, weights_x, uninit_out);
-}
-
 /// Filter row-major (C-order) `data(nz, ny, nx)` along `z`, `y`, and `x` axes with reflect boundaries.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_filter_3d_c_uninit(
@@ -794,28 +777,6 @@ pub fn apply_filter_3d_f_uninit(
     filter_outer_axis_uninit(&temp2, nx, plane_zy, weights_x, filtered);
 }
 
-/// Filter column-major `data(nz, ny, nx)` along `z`, `y`, and `x` axes with reflect boundaries.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_filter_3d_f(
-    data: &[f64],
-    nz: usize,
-    ny: usize,
-    nx: usize,
-    weights_z: &[f64],
-    weights_y: &[f64],
-    weights_x: &[f64],
-    filtered: &mut [f64],
-) {
-    let total = nz * ny * nx;
-    // SAFETY: `filtered` has `total` initialized `f64` elements and `MaybeUninit<f64>` has identical layout.
-    let uninit_out = unsafe {
-        std::slice::from_raw_parts_mut(filtered.as_mut_ptr() as *mut MaybeUninit<f64>, total)
-    };
-    apply_filter_3d_f_uninit(
-        data, nz, ny, nx, weights_z, weights_y, weights_x, uninit_out,
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -894,8 +855,17 @@ mod tests {
         // SAFETY: `apply_filter_2d_c_uninit` initialized all `ny * nx` elements.
         unsafe { out_c_vec.set_len(ny * nx) };
 
-        let mut out_f_vec = vec![0.0_f64; ny * nx];
-        apply_filter_2d_f(&data_f, ny, nx, &wy, &wx, &mut out_f_vec);
+        let mut out_f_vec = Vec::<f64>::with_capacity(ny * nx);
+        apply_filter_2d_f_uninit(
+            &data_f,
+            ny,
+            nx,
+            &wy,
+            &wx,
+            &mut out_f_vec.spare_capacity_mut()[..ny * nx],
+        );
+        // SAFETY: `apply_filter_2d_f_uninit` initialized all `ny * nx` elements.
+        unsafe { out_f_vec.set_len(ny * nx) };
 
         let mut max_d2 = 0.0_f64;
         for i in 0..ny {
@@ -933,8 +903,19 @@ mod tests {
         // SAFETY: `apply_filter_3d_c_uninit` initialized all `total3` elements.
         unsafe { o3_c.set_len(total3) };
 
-        let mut o3_f = vec![0.0_f64; total3];
-        apply_filter_3d_f(&d3_f, nz, ny3, nx3, &wz, &wy, &wx, &mut o3_f);
+        let mut o3_f = Vec::<f64>::with_capacity(total3);
+        apply_filter_3d_f_uninit(
+            &d3_f,
+            nz,
+            ny3,
+            nx3,
+            &wz,
+            &wy,
+            &wx,
+            &mut o3_f.spare_capacity_mut()[..total3],
+        );
+        // SAFETY: `apply_filter_3d_f_uninit` initialized all `total3` elements.
+        unsafe { o3_f.set_len(total3) };
 
         let mut max_d3 = 0.0_f64;
         for k in 0..nz {

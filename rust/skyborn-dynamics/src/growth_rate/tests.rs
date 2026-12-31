@@ -79,70 +79,84 @@ fn test_qz_singular_b_block() {
 #[test]
 fn test_interp_pressure_profile_ier_codes() {
     let mut out = vec![0.0; 2];
+    let mut p_work = Vec::new();
+    let mut v_work = Vec::new();
     // ier=1: fewer than 2 levels
     assert_eq!(
-        interp_pressure_profile_no_extrap(&[1000.0], &[1.0], &[1000.0, 900.0], 1, &mut out)
-            .unwrap(),
+        barot::interp_pressure_profile_no_extrap_with_scratch(
+            &[1000.0],
+            &[1.0],
+            &[1000.0, 900.0],
+            1,
+            &mut out,
+            &mut p_work,
+            &mut v_work,
+        ),
         1
     );
     // ier=1: non-monotonic source
     assert_eq!(
-        interp_pressure_profile_no_extrap(
+        barot::interp_pressure_profile_no_extrap_with_scratch(
             &[1000.0, 800.0, 900.0],
             &[1.0, 2.0, 3.0],
             &[850.0, 950.0],
             1,
-            &mut out
-        )
-        .unwrap(),
+            &mut out,
+            &mut p_work,
+            &mut v_work,
+        ),
         1
     );
     // ier=2: target not strictly increasing
     assert_eq!(
-        interp_pressure_profile_no_extrap(
+        barot::interp_pressure_profile_no_extrap_with_scratch(
             &[1000.0, 500.0],
             &[10.0, 20.0],
             &[800.0, 700.0],
             1,
-            &mut out
-        )
-        .unwrap(),
+            &mut out,
+            &mut p_work,
+            &mut v_work,
+        ),
         2
     );
     // ier=3: non-positive pressure for log interp
     assert_eq!(
-        interp_pressure_profile_no_extrap(
+        barot::interp_pressure_profile_no_extrap_with_scratch(
             &[0.0, 500.0],
             &[10.0, 20.0],
             &[100.0, 400.0],
             2,
-            &mut out
-        )
-        .unwrap(),
+            &mut out,
+            &mut p_work,
+            &mut v_work,
+        ),
         3
     );
     // ier=4: out of range (extrapolation disallowed)
     assert_eq!(
-        interp_pressure_profile_no_extrap(
+        barot::interp_pressure_profile_no_extrap_with_scratch(
             &[1000.0, 500.0],
             &[10.0, 20.0],
             &[400.0, 800.0],
             1,
-            &mut out
-        )
-        .unwrap(),
+            &mut out,
+            &mut p_work,
+            &mut v_work,
+        ),
         4
     );
     // ier=0: descending source reversed automatically
     assert_eq!(
-        interp_pressure_profile_no_extrap(
+        barot::interp_pressure_profile_no_extrap_with_scratch(
             &[1000.0, 500.0],
             &[10.0, 20.0],
             &[500.0, 750.0],
             1,
-            &mut out
-        )
-        .unwrap(),
+            &mut out,
+            &mut p_work,
+            &mut v_work,
+        ),
         0
     );
     assert!((out[0] - 20.0).abs() < 1e-13);
@@ -393,12 +407,14 @@ fn test_finalize_helpers_edge_cases() {
     assert!(g.is_nan());
 
     // Monotonic increasing => no turning point => ier = 300
-    let (g, ier) = finalize_baroc_growth(&[1.0, 2.0, 3.0], 1);
+    let mut growth_scratch = [0.0; 3];
+    let (g, ier) =
+        baroc::finalize_baroc_growth_with_scratch(&[1.0, 2.0, 3.0], 1, &mut growth_scratch);
     assert_eq!(ier, 300);
     assert!(g.is_nan());
 
     let mut smoothed = [0.0; 3];
-    apply_centered_running_mean(&[1.0, f64::NAN, 3.0], 3, &mut smoothed).unwrap();
+    barot::apply_centered_running_mean_unchecked(&[1.0, f64::NAN, 3.0], 3, &mut smoothed);
     assert!((smoothed[0] - 1.0).abs() < 1e-14);
     assert!((smoothed[1] - 2.0).abs() < 1e-14);
     assert!((smoothed[2] - 3.0).abs() < 1e-14);

@@ -250,39 +250,6 @@ pub fn is_missing_value(val: f64, tmsg: f64) -> bool {
     }
 }
 
-/// Convert pressure (`hPa`) to altitude (`m`) using the US Standard Atmosphere 1976 (`DSTDATMP`/`STDP2Z`).
-#[inline]
-pub fn std_atm_p2z(p_hpa: f64) -> f64 {
-    if !(0.00373..=1013.25).contains(&p_hpa) {
-        return -999.0;
-    }
-    // Common tropopause region [85..450] hPa falls in layers 0 and 1.
-    let layer = if p_hpa >= PB[1] {
-        0
-    } else if p_hpa >= PB[2] {
-        1
-    } else if p_hpa >= PB[3] {
-        2
-    } else if p_hpa >= PB[4] {
-        3
-    } else if p_hpa >= PB[5] {
-        4
-    } else if p_hpa >= PB[6] {
-        5
-    } else if p_hpa >= PB[7] {
-        6
-    } else {
-        7
-    };
-
-    if GRAD[layer] != 0.0 {
-        STD_SCALE[layer] * (1.0 - (STD_EXP[layer] * fast_ln_pos_f64(p_hpa * INV_PB[layer])).exp())
-            + HBASE[layer]
-    } else {
-        HBASE[layer] + STD_ISO_SCALE[layer] * fast_ln_pos_f64(PB[layer] / p_hpa)
-    }
-}
-
 #[inline(always)]
 fn std_atm_p2z_fast(p_hpa: f64) -> f64 {
     if !(0.00373..=1013.25).contains(&p_hpa) {
@@ -1710,11 +1677,11 @@ mod tests {
 
     #[test]
     fn test_std_atm_layers_and_bounds() {
-        assert!((std_atm_p2z(1013.25) - 0.0).abs() < 1e-9);
-        assert!((std_atm_p2z(226.32064) - 11_000.0).abs() < 1e-3);
-        assert!((std_atm_p2z(54.748887) - 20_000.0).abs() < 1e-2);
-        assert_eq!(std_atm_p2z(1500.0), -999.0);
-        assert_eq!(std_atm_p2z(0.001), -999.0);
+        assert!((std_atm_p2z_fast(1013.25) - 0.0).abs() < 1e-9);
+        assert!((std_atm_p2z_fast(226.32064) - 11_000.0).abs() < 1e-3);
+        assert!((std_atm_p2z_fast(54.748887) - 20_000.0).abs() < 1e-2);
+        assert_eq!(std_atm_p2z_fast(1500.0), -999.0);
+        assert_eq!(std_atm_p2z_fast(0.001), -999.0);
     }
 
     #[test]
