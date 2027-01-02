@@ -1,12 +1,17 @@
 use super::*;
 
 use super::autocorr::{autocov_lags_unrolled4, RealFftPlan};
+use super::batch::MkV2Scratch;
+use super::grouped::{eval_grouped_v2_series, GroupedV2Scratch};
+use super::partial::{eval_partial_v2_series, PartialV2Scratch};
 use super::score::{
     base_variance_from_sorted, compute_k_stat, compute_k_stat_quadratic, compute_s_and_base_var,
     compute_s_ranks_and_ties,
 };
+use super::seasonal::eval_seasonal_v2_series;
 use super::slope::{
-    grouped_sen_slope_series, merge_sort_pairs_sample, sen_slope_fast, splitmix64, SenScratch,
+    grouped_sen_slope_series, grouped_sen_slope_with_x, merge_sort_pairs_sample, sen_slope_fast,
+    sen_slope_with_x, splitmix64, SenScratch,
 };
 
 fn brute_force_s(y: &[f64]) -> f64 {
@@ -927,4 +932,425 @@ fn large_512x256_batch_sen_and_autocorr_no_panic() {
             }
         }
     }
+}
+
+fn brute_force_grouped_sen_with_x(x: &[f64], y: &[f64], offsets: &[usize]) -> f64 {
+    let mut slopes = Vec::new();
+    for w in offsets.windows(2) {
+        let start = w[0];
+        let end = w[1];
+        if end <= start + 1 {
+            continue;
+        }
+        for i in start..end - 1 {
+            for j in i + 1..end {
+                slopes.push((y[j] - y[i]) / (x[j] - x[i]));
+            }
+        }
+    }
+    if slopes.is_empty() {
+        return f64::NAN;
+    }
+    slopes.sort_by(f64::total_cmp);
+    let m = slopes.len();
+    if m % 2 == 0 {
+        0.5 * (slopes[m / 2 - 1] + slopes[m / 2])
+    } else {
+        slopes[m / 2]
+    }
+}
+
+#[test]
+fn generalized_sen_slope_with_x_matches_brute_force() {
+    let mut sc = SenScratch::default();
+
+    // 1) Single-group irregular strictly increasing coordinates (below & above threshold, odd/even pairs).
+    for &(n, seed, shift) in &[
+        (2usize, 1u64, 0.0),
+        (50, 2, 0.0),
+        (155, 3, 0.0),
+        (200, 4, 0.0), // 19,900 pairs (even)
+        (201, 5, 0.0), // 20,100 pairs (even)
+        (202, 6, 0.0), // 20,301 pairs (odd)
+        (320, 7, 1.0e9),
+    ] {
+        let mut st = seed ^ 0x55aa;
+        let mut x = Vec::with_capacity(n);
+        let mut cur = shift;
+        for _ in 0..n {
+            let step = 0.25 + ((splitmix64(&mut st) % 17) as f64) * 0.5;
+            cur += step;
+            x.push(cur);
+        }
+        let y = make_pseudo_random(n, seed ^ 0x1234);
+        let got = sen_slope_with_x(&x, &y, &mut sc);
+        let expected = brute_force_grouped_sen_with_x(&x, &y, &[0, n]);
+        assert!(
+            (got - expected).abs() <= 1e-12 * (1.0 + expected.abs()),
+            "sen_slope_with_x mismatch n={n}: got={got}, expected={expected}"
+        );
+    }
+
+    // 2) Ragged groups with empty groups, single-element groups, and tied slopes.
+    let group_lens = [0usize, 1, 180, 0, 1, 215, 75, 0, 120, 1];
+    let mut x_flat = Vec::new();
+    let mut y_flat = Vec::new();
+    let mut offsets = vec![0usize];
+    let mut st = 0xabcd_1234_u64;
+    for (g, &len) in group_lens.iter().enumerate() {
+        let mut cur = 0.0;
+        for k in 0..len {
+            cur += 1.0 + ((splitmix64(&mut st) % 5) as f64);
+            x_flat.push(cur);
+            let raw = ((splitmix64(&mut st) >> 11) as f64) / ((1u64 << 53) as f64);
+            // Mix continuous and quantized/tied groups.
+            let val = if g % 2 == 0 {
+                (raw * 6.0).round() / 2.0
+            } else {
+                (raw - 0.5) * 8.0 + 0.02 * (k as f64)
+            };
+            y_flat.push(val);
+        }
+        offsets.push(x_flat.len());
+    }
+    let got = grouped_sen_slope_with_x(&x_flat, &y_flat, &offsets, &mut sc);
+    let expected = brute_force_grouped_sen_with_x(&x_flat, &y_flat, &offsets);
+    assert!(
+        (got - expected).abs() <= 1e-12 * (1.0 + expected.abs()),
+        "ragged grouped_sen_slope_with_x mismatch: got={got}, expected={expected}"
+    );
+
+    // 3) All empty/single-element groups -> NaN; non-finite fallback matches brute force.
+    assert!(grouped_sen_slope_with_x(&[1.0, 2.0], &[3.0, 4.0], &[0, 0, 1, 2], &mut sc).is_nan());
+    let x_nf = [0.0, 1.0, 2.0, 3.0];
+    let y_nf = [1.0, f64::INFINITY, 2.0, 4.0];
+    let got_nf = sen_slope_with_x(&x_nf, &y_nf, &mut sc);
+    let exp_nf = brute_force_grouped_sen_with_x(&x_nf, &y_nf, &[0, 4]);
+    assert_eq!(got_nf.to_bits(), exp_nf.to_bits());
+}
+
+#[test]
+fn nan_masked_v2_partial_seasonal_grouped_match_brute_force() {
+    let z_crit = 1.959963984540054;
+
+    // 1) Partial v2 (method_kind=0): sparse, dense, clustered, and tied NaN patterns above threshold.
+    let ntime_p = 360usize;
+    let nseries_p = 4usize;
+    let mut resp = Vec::with_capacity(ntime_p * nseries_p);
+    for s in 0..nseries_p {
+        let mut col = make_pseudo_random(ntime_p, 0x3000 + s as u64);
+        match s {
+            0 => col[ntime_p / 2] = f64::NAN, // single NaN
+            1 => {
+                // dense ~40% NaN
+                for i in (0..ntime_p).step_by(5) {
+                    col[i] = f64::NAN;
+                    if i + 2 < ntime_p {
+                        col[i + 2] = f64::NAN;
+                    }
+                }
+            }
+            2 => {
+                // clustered NaN block
+                for v in &mut col[80..140] {
+                    *v = f64::NAN;
+                }
+            }
+            _ => {
+                // tied values + scattered NaNs
+                for v in &mut col {
+                    *v = (*v * 2.0).round() / 2.0;
+                }
+                col[0] = f64::NAN;
+                col[17] = f64::NAN;
+                col[ntime_p - 1] = f64::NAN;
+            }
+        }
+        resp.extend_from_slice(&col);
+    }
+    let cov = make_pseudo_random(ntime_p, 0x3999);
+    let mut p_tr = vec![0.0; nseries_p];
+    let mut p_h = vec![false; nseries_p];
+    let mut p_p = vec![0.0; nseries_p];
+    let mut p_z = vec![0.0; nseries_p];
+    let mut p_tau = vec![0.0; nseries_p];
+    let mut p_s = vec![0.0; nseries_p];
+    let mut p_v = vec![0.0; nseries_p];
+    let mut p_i = vec![0.0; nseries_p];
+    let mut p_se = vec![0.0; nseries_p];
+    let mut p_n = vec![0.0; nseries_p];
+    let mut p_nd = vec![0.0; nseries_p];
+    mk_partial_batch_v2(
+        Matrix2D::from_f_contiguous_f64(&resp, ntime_p, nseries_p).unwrap(),
+        CovariateInput::Shared1D(Series1D::new(FloatSlice::F64(&cov), 0, ntime_p, 1).unwrap()),
+        0,
+        z_crit,
+        PartialBatchOutput {
+            trend: &mut p_tr,
+            h: &mut p_h,
+            p: &mut p_p,
+            z: &mut p_z,
+            tau: &mut p_tau,
+            s: &mut p_s,
+            var_s: &mut p_v,
+            intercept: &mut p_i,
+            std_error: &mut p_se,
+            n: &mut p_n,
+            n_dropped: &mut p_nd,
+        },
+    )
+    .unwrap();
+    for s in 0..nseries_p {
+        let col = &resp[s * ntime_p..(s + 1) * ntime_p];
+        let mut xf = Vec::new();
+        let mut yf = Vec::new();
+        for (t, &v) in col.iter().enumerate() {
+            if v.is_finite() {
+                xf.push(t as f64);
+                yf.push(v);
+            }
+        }
+        let expected = brute_force_grouped_sen_with_x(&xf, &yf, &[0, yf.len()]);
+        assert!(
+            (p_tr[s] - expected).abs() <= 1e-12 * (1.0 + expected.abs()),
+            "partial v2 trend mismatch s={s}: got={}, expected={expected}",
+            p_tr[s]
+        );
+    }
+
+    // 2) Seasonal v2 (test_kind=5, method_kind=0): sparse, clustered, and ragged-season NaNs.
+    let period = 6usize;
+    let ntime_s = 1200usize; // 200 per season => 6 * 19,900 = 119,400 slopes
+    let nseries_s = 3usize;
+    let mut s_data = Vec::with_capacity(ntime_s * nseries_s);
+    for s in 0..nseries_s {
+        let mut col = make_pseudo_random(ntime_s, 0x4000 + s as u64);
+        match s {
+            0 => col[ntime_s / 2] = f64::NAN,
+            1 => {
+                // Wipe out season 0 completely, leave only 1 point in season 1, cluster NaNs in season 2.
+                for idx in (0..ntime_s).step_by(period) {
+                    col[idx] = f64::NAN;
+                }
+                for idx in (1..ntime_s).step_by(period).skip(1) {
+                    col[idx] = f64::NAN;
+                }
+                for cyc in 40..90 {
+                    col[cyc * period + 2] = f64::NAN;
+                }
+            }
+            _ => {
+                for i in (0..ntime_s).step_by(3) {
+                    col[i] = f64::NAN;
+                }
+            }
+        }
+        s_data.extend_from_slice(&col);
+    }
+    let mut s_tr = vec![0.0; nseries_s];
+    let mut s_h = vec![false; nseries_s];
+    let mut s_p = vec![0.0; nseries_s];
+    let mut s_z = vec![0.0; nseries_s];
+    let mut s_tau = vec![0.0; nseries_s];
+    let mut s_se = vec![0.0; nseries_s];
+    mk_batch_v2(
+        Matrix2D::from_f_contiguous_f64(&s_data, ntime_s, nseries_s).unwrap(),
+        5,
+        0,
+        z_crit,
+        period as i32,
+        -1,
+        MkBatchOutput {
+            trend: &mut s_tr,
+            h: &mut s_h,
+            p: &mut s_p,
+            z: &mut s_z,
+            tau: &mut s_tau,
+            std_error: &mut s_se,
+        },
+    )
+    .unwrap();
+    for s in 0..nseries_s {
+        let col = &s_data[s * ntime_s..(s + 1) * ntime_s];
+        let mut xf = Vec::new();
+        let mut yf = Vec::new();
+        let mut offsets = vec![0usize];
+        for g in 0..period {
+            let mut cyc = 0usize;
+            let mut idx = g;
+            while idx < ntime_s {
+                if col[idx].is_finite() {
+                    xf.push(cyc as f64);
+                    yf.push(col[idx]);
+                }
+                cyc += 1;
+                idx += period;
+            }
+            offsets.push(yf.len());
+        }
+        let expected = brute_force_grouped_sen_with_x(&xf, &yf, &offsets);
+        assert!(
+            (s_tr[s] - expected).abs() <= 1e-12 * (1.0 + expected.abs()),
+            "seasonal v2 trend mismatch s={s}: got={}, expected={expected}",
+            s_tr[s]
+        );
+    }
+
+    // 3) Grouped v2 (test_kind=0 & 1, method_kind=0): sparse, clustered, and ragged-group NaNs.
+    let ntime_g = 220usize;
+    let ngroups = 4usize; // 4 * 24,090 = 96,360 slopes
+    let nseries_g = 3usize;
+    let mut g_data = Vec::with_capacity(ntime_g * ngroups * nseries_g);
+    for s in 0..nseries_g {
+        let mut block = make_pseudo_random(ntime_g * ngroups, 0x5000 + s as u64);
+        match s {
+            0 => block[(ntime_g / 2) * ngroups] = f64::NAN,
+            1 => {
+                // Empty group 0, 1-element group 1, clustered NaNs in group 2.
+                for t in 0..ntime_g {
+                    block[t * ngroups] = f64::NAN;
+                    if t > 0 {
+                        block[t * ngroups + 1] = f64::NAN;
+                    }
+                    if (50..110).contains(&t) {
+                        block[t * ngroups + 2] = f64::NAN;
+                    }
+                }
+            }
+            _ => {
+                for t in (0..ntime_g).step_by(4) {
+                    block[t * ngroups + (t % ngroups)] = f64::NAN;
+                }
+            }
+        }
+        g_data.extend_from_slice(&block);
+    }
+    let g_view = Tensor3D::new(
+        FloatSlice::F64(&g_data),
+        0,
+        ntime_g,
+        ngroups,
+        nseries_g,
+        ngroups as isize,
+        1,
+        (ntime_g * ngroups) as isize,
+    )
+    .unwrap();
+    for &tk in &[0i32, 1i32] {
+        let mut g_tr = vec![0.0; nseries_g];
+        let mut g_h = vec![false; nseries_g];
+        let mut g_p = vec![0.0; nseries_g];
+        let mut g_z = vec![0.0; nseries_g];
+        let mut g_tau = vec![0.0; nseries_g];
+        let mut g_se = vec![0.0; nseries_g];
+        mk_grouped_batch_v2(
+            g_view,
+            tk,
+            0,
+            z_crit,
+            MkBatchOutput {
+                trend: &mut g_tr,
+                h: &mut g_h,
+                p: &mut g_p,
+                z: &mut g_z,
+                tau: &mut g_tau,
+                std_error: &mut g_se,
+            },
+        )
+        .unwrap();
+        for s in 0..nseries_g {
+            let block = &g_data[s * ntime_g * ngroups..(s + 1) * ntime_g * ngroups];
+            let mut xf = Vec::new();
+            let mut yf = Vec::new();
+            let mut offsets = vec![0usize];
+            for g in 0..ngroups {
+                for t in 0..ntime_g {
+                    let v = block[t * ngroups + g];
+                    if v.is_finite() {
+                        xf.push(t as f64);
+                        yf.push(v);
+                    }
+                }
+                offsets.push(yf.len());
+            }
+            let expected = brute_force_grouped_sen_with_x(&xf, &yf, &offsets);
+            assert!(
+                (g_tr[s] - expected).abs() <= 1e-12 * (1.0 + expected.abs()),
+                "grouped v2 (tk={tk}) trend mismatch s={s}: got={}, expected={expected}",
+                g_tr[s]
+            );
+        }
+    }
+}
+
+#[test]
+fn nan_masked_sen_scratch_stays_linear_above_threshold() {
+    let z_crit = 1.959963984540054;
+
+    // 1) Partial v2: ntime = 500 with 1 NaN => 124,251 slopes >> DIRECT_SLOPE_COUNT_THRESHOLD.
+    let ntime_p = 500usize;
+    let mut rx = make_pseudo_random(ntime_p, 0x6001);
+    rx[250] = f64::NAN;
+    let ry = make_pseudo_random(ntime_p, 0x6002);
+    let inv_lag_p = build_inv_lag(ntime_p);
+    let mut p_sc = PartialV2Scratch::new(ntime_p);
+    let _ = eval_partial_v2_series(&rx, &ry, None, 0, z_crit, &inv_lag_p, &mut p_sc);
+    assert_eq!(
+        p_sc.partial.sen.slope_work.capacity(),
+        0,
+        "partial v2 should not materialize pairwise slopes above threshold"
+    );
+
+    // 2) Seasonal v2: ntime = 2400, period = 12 with 1 NaN => ~238,601 slopes >> threshold.
+    let ntime_s = 2400usize;
+    let period = 12usize;
+    let mut s_raw = make_pseudo_random(ntime_s, 0x6003);
+    s_raw[1200] = f64::NAN;
+    let mut s_sc = MkV2Scratch::new(ntime_s, period);
+    let mut y_clean = Vec::with_capacity(ntime_s);
+    s_sc.clean_idx.clear();
+    for (t, &v) in s_raw.iter().enumerate() {
+        if v.is_finite() {
+            y_clean.push(v);
+            s_sc.clean_idx.push(t as f64);
+        }
+    }
+    let inv_lag_s = build_inv_lag(ntime_s / period + 1);
+    let _ = eval_seasonal_v2_series(
+        &s_raw, &y_clean, false, 0, z_crit, period, &inv_lag_s, &mut s_sc,
+    );
+    assert_eq!(
+        s_sc.mk.sen.slope_work.capacity(),
+        0,
+        "seasonal v2 should not materialize pairwise slopes into slope_work"
+    );
+    assert!(
+        s_sc.slopes_tmp.capacity() <= 2 * ntime_s,
+        "seasonal v2 slopes_tmp capacity ({}) exceeded O(n) bound ({})",
+        s_sc.slopes_tmp.capacity(),
+        2 * ntime_s
+    );
+
+    // 3) Grouped v2: ntime = 300, ngroups = 4 with 1 NaN => ~179,101 slopes >> threshold.
+    let ntime_g = 300usize;
+    let ngroups = 4usize;
+    let total_g = ntime_g * ngroups;
+    let mut g_raw = make_pseudo_random(total_g, 0x6004);
+    g_raw[(ntime_g / 2) * ngroups] = f64::NAN;
+    let inv_lag_g = build_inv_lag(ntime_g);
+    let mut g_sc = GroupedV2Scratch::new(ntime_g, ngroups);
+    let _ = eval_grouped_v2_series(
+        &g_raw, ntime_g, ngroups, 0, 0, z_crit, &inv_lag_g, &mut g_sc,
+    );
+    assert_eq!(
+        g_sc.mk.sen.slope_work.capacity(),
+        0,
+        "grouped v2 should not materialize pairwise slopes into slope_work"
+    );
+    assert!(
+        g_sc.slopes_tmp.capacity() <= 2 * total_g,
+        "grouped v2 slopes_tmp capacity ({}) exceeded O(n) bound ({})",
+        g_sc.slopes_tmp.capacity(),
+        2 * total_g
+    );
 }

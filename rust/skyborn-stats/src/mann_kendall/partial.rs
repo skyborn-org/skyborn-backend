@@ -214,7 +214,7 @@ pub(super) fn eval_partial_v2_series(
             linregress_uniform_x(rx_raw, 1.0, 1.0)
         }
     } else if method_kind == 0 {
-        let sl = sen_slope_with_x(&sc.resp_x, &sc.resp_y, &mut sc.partial.sen.slope_work);
+        let sl = sen_slope_with_x(&sc.resp_x, &sc.resp_y, &mut sc.partial.sen);
         let med_y = median_copy(&sc.resp_y, &mut sc.med_tmp);
         let med_x = median_copy(&sc.resp_x, &mut sc.med_tmp);
         let inter = med_y - med_x * sl;

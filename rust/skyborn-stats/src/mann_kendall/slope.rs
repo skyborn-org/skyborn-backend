@@ -170,30 +170,16 @@ fn sen_slope_direct(y: &[f64], inv_lag: &[f64], slope_work: &mut [f64], all_fini
 }
 
 /// Sen slope with arbitrary increasing time coordinates `x` (used by partial MK with NaNs).
-pub(super) fn sen_slope_with_x(x: &[f64], y: &[f64], slope_work: &mut Vec<f64>) -> f64 {
-    let n = y.len();
+///
+/// Uses direct pairwise materialization up to `DIRECT_SLOPE_COUNT_THRESHOLD` slopes and
+/// switches to `O(n log^2 n)` / `O(n)`-memory inversion-bracket selection above it.
+pub(super) fn sen_slope_with_x(x: &[f64], y: &[f64], scratch: &mut SenScratch) -> f64 {
+    debug_assert_eq!(x.len(), y.len());
+    let n = x.len().min(y.len());
     if n < 2 {
         return f64::NAN;
     }
-    let nslopes = n * (n - 1) / 2;
-    if slope_work.len() < nslopes {
-        slope_work.resize(nslopes, 0.0);
-    }
-    let mut idx = 0usize;
-    for i in 0..n - 1 {
-        let xi = x[i];
-        let yi = y[i];
-        let len = n - 1 - i;
-        let xj = &x[i + 1..n];
-        let yj = &y[i + 1..n];
-        let dst = &mut slope_work[idx..idx + len];
-        for k in 0..len {
-            dst[k] = (yj[k] - yi) / (xj[k] - xi);
-        }
-        idx += len;
-    }
-    let all_finite = y.iter().all(|v| v.is_finite()) && x.iter().all(|v| v.is_finite());
-    median_from_slope_buf(&mut slope_work[..nslopes], all_finite)
+    grouped_sen_slope_with_x(&x[..n], &y[..n], &[0, n], scratch)
 }
 
 #[inline]
@@ -428,6 +414,7 @@ pub(super) struct SenScratch {
     pub(super) slope_work: Vec<f64>,
     y_flat: Vec<f64>,
     ys: Vec<f64>,
+    xs: Vec<f64>,
     z: Vec<f64>,
     p_lo: Vec<u32>,
     p_hi: Vec<u32>,
@@ -472,10 +459,18 @@ impl SenScratch {
             self.flips_per_group.resize(ngroups, 0);
         }
     }
+
+    fn ensure_xs(&mut self, n: usize) {
+        if self.xs.len() < n {
+            self.xs.resize(n, 0.0);
+        }
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_slope_cut(
     ys: &[f64],
+    xs: Option<&[f64]>,
     offsets: &[usize],
     m: f64,
     z: &mut [f64],
@@ -497,9 +492,16 @@ fn eval_slope_cut(
             }
             continue;
         }
-        for k in 0..len {
-            z[start + k] = ys[start + k] - m * (k as f64);
-            p_hi_cand[start + k] = k as u32;
+        if let Some(xs) = xs {
+            for k in 0..len {
+                z[start + k] = ys[start + k] - m * xs[start + k];
+                p_hi_cand[start + k] = k as u32;
+            }
+        } else {
+            for k in 0..len {
+                z[start + k] = ys[start + k] - m * (k as f64);
+                p_hi_cand[start + k] = k as u32;
+            }
         }
         let inv = merge_sort_idx_by_z(
             &z[start..end],
@@ -567,6 +569,7 @@ fn finish_with_pending(val: f64, pending: Option<f64>) -> f64 {
 }
 
 fn solve_single_rank_fresh(
+    x_flat: Option<&[f64]>,
     y_flat: &[f64],
     ngroups: usize,
     total_pairs: u64,
@@ -582,8 +585,13 @@ fn solve_single_rank_fresh(
     let mut sub = SenScratch::default();
     sub.ensure_fast(n, ngroups, max_len);
     sub.ys[..n].copy_from_slice(&parent.ys[..n]);
+    if x_flat.is_some() {
+        sub.ensure_xs(n);
+        sub.xs[..n].copy_from_slice(&parent.xs[..n]);
+    }
     sub.offsets[..ngroups + 1].copy_from_slice(&parent.offsets[..ngroups + 1]);
     select_rank_range_fast(
+        x_flat,
         y_flat,
         ngroups,
         total_pairs,
@@ -594,6 +602,7 @@ fn solve_single_rank_fresh(
 }
 
 fn select_rank_range_fast(
+    x_flat: Option<&[f64]>,
     y_flat: &[f64],
     ngroups: usize,
     total_pairs: u64,
@@ -671,12 +680,21 @@ fn select_rank_range_fast(
                     &mut scratch.pairs,
                 );
                 let yg = &y_flat[start..end];
-                for &(u, v) in &scratch.pairs {
-                    let a = u.min(v) as usize;
-                    let b = u.max(v) as usize;
-                    scratch
-                        .cand_slopes
-                        .push((yg[b] - yg[a]) * (1.0 / ((b - a) as f64)));
+                if let Some(xf) = x_flat {
+                    let xg = &xf[start..end];
+                    for &(u, v) in &scratch.pairs {
+                        let a = u.min(v) as usize;
+                        let b = u.max(v) as usize;
+                        scratch.cand_slopes.push((yg[b] - yg[a]) / (xg[b] - xg[a]));
+                    }
+                } else {
+                    for &(u, v) in &scratch.pairs {
+                        let a = u.min(v) as usize;
+                        let b = u.max(v) as usize;
+                        scratch
+                            .cand_slopes
+                            .push((yg[b] - yg[a]) * (1.0 / ((b - a) as f64)));
+                    }
                 }
             }
             let k1 = (rank_lo - count_lo) as usize;
@@ -712,16 +730,29 @@ fn select_rank_range_fast(
         if iter == 0 {
             // Direct O(1)-per-sample uniform pair sampling without inversion sorting.
             if ngroups == 1 {
-                let len = scratch.offsets[1] - scratch.offsets[0];
-                let yg = &y_flat[scratch.offsets[0]..scratch.offsets[1]];
-                for _ in 0..n_samples {
-                    let u = uniform_u64(&mut rng_state, len as u64) as usize;
-                    let v0 = uniform_u64(&mut rng_state, (len - 1) as u64) as usize;
-                    let v = if v0 >= u { v0 + 1 } else { v0 };
-                    let (a, b) = if u < v { (u, v) } else { (v, u) };
-                    scratch
-                        .cand_slopes
-                        .push((yg[b] - yg[a]) * (1.0 / ((b - a) as f64)));
+                let start = scratch.offsets[0];
+                let end = scratch.offsets[1];
+                let len = end - start;
+                let yg = &y_flat[start..end];
+                if let Some(xf) = x_flat {
+                    let xg = &xf[start..end];
+                    for _ in 0..n_samples {
+                        let u = uniform_u64(&mut rng_state, len as u64) as usize;
+                        let v0 = uniform_u64(&mut rng_state, (len - 1) as u64) as usize;
+                        let v = if v0 >= u { v0 + 1 } else { v0 };
+                        let (a, b) = if u < v { (u, v) } else { (v, u) };
+                        scratch.cand_slopes.push((yg[b] - yg[a]) / (xg[b] - xg[a]));
+                    }
+                } else {
+                    for _ in 0..n_samples {
+                        let u = uniform_u64(&mut rng_state, len as u64) as usize;
+                        let v0 = uniform_u64(&mut rng_state, (len - 1) as u64) as usize;
+                        let v = if v0 >= u { v0 + 1 } else { v0 };
+                        let (a, b) = if u < v { (u, v) } else { (v, u) };
+                        scratch
+                            .cand_slopes
+                            .push((yg[b] - yg[a]) * (1.0 / ((b - a) as f64)));
+                    }
                 }
             } else {
                 let mut targets = [0u64; SAMPLE_COUNT];
@@ -743,14 +774,25 @@ fn select_rank_range_fast(
                         let end = scratch.offsets[g + 1];
                         let len = end - start;
                         let yg = &y_flat[start..end];
-                        for _ in t_start..t_idx {
-                            let u = uniform_u64(&mut rng_state, len as u64) as usize;
-                            let v0 = uniform_u64(&mut rng_state, (len - 1) as u64) as usize;
-                            let v = if v0 >= u { v0 + 1 } else { v0 };
-                            let (a, b) = if u < v { (u, v) } else { (v, u) };
-                            scratch
-                                .cand_slopes
-                                .push((yg[b] - yg[a]) * (1.0 / ((b - a) as f64)));
+                        if let Some(xf) = x_flat {
+                            let xg = &xf[start..end];
+                            for _ in t_start..t_idx {
+                                let u = uniform_u64(&mut rng_state, len as u64) as usize;
+                                let v0 = uniform_u64(&mut rng_state, (len - 1) as u64) as usize;
+                                let v = if v0 >= u { v0 + 1 } else { v0 };
+                                let (a, b) = if u < v { (u, v) } else { (v, u) };
+                                scratch.cand_slopes.push((yg[b] - yg[a]) / (xg[b] - xg[a]));
+                            }
+                        } else {
+                            for _ in t_start..t_idx {
+                                let u = uniform_u64(&mut rng_state, len as u64) as usize;
+                                let v0 = uniform_u64(&mut rng_state, (len - 1) as u64) as usize;
+                                let v = if v0 >= u { v0 + 1 } else { v0 };
+                                let (a, b) = if u < v { (u, v) } else { (v, u) };
+                                scratch
+                                    .cand_slopes
+                                    .push((yg[b] - yg[a]) * (1.0 / ((b - a) as f64)));
+                            }
                         }
                     }
                     group_base = group_end;
@@ -809,12 +851,24 @@ fn select_rank_range_fast(
                         &mut scratch.pairs,
                     );
                     let yg = &y_flat[start..end];
-                    for &(u, v) in &scratch.pairs {
-                        let a = u.min(v) as usize;
-                        let b = u.max(v) as usize;
-                        let s = (yg[b] - yg[a]) * (1.0 / ((b - a) as f64));
-                        if s > m_lo && s < m_hi {
-                            scratch.cand_slopes.push(s);
+                    if let Some(xf) = x_flat {
+                        let xg = &xf[start..end];
+                        for &(u, v) in &scratch.pairs {
+                            let a = u.min(v) as usize;
+                            let b = u.max(v) as usize;
+                            let s = (yg[b] - yg[a]) / (xg[b] - xg[a]);
+                            if s > m_lo && s < m_hi {
+                                scratch.cand_slopes.push(s);
+                            }
+                        }
+                    } else {
+                        for &(u, v) in &scratch.pairs {
+                            let a = u.min(v) as usize;
+                            let b = u.max(v) as usize;
+                            let s = (yg[b] - yg[a]) * (1.0 / ((b - a) as f64));
+                            if s > m_lo && s < m_hi {
+                                scratch.cand_slopes.push(s);
+                            }
                         }
                     }
                 }
@@ -847,6 +901,7 @@ fn select_rank_range_fast(
 
         let (c_lt, c_eq) = eval_slope_cut(
             &scratch.ys,
+            x_flat.map(|_| scratch.xs.as_slice()),
             &scratch.offsets[..ngroups + 1],
             m,
             &mut scratch.z,
@@ -892,6 +947,7 @@ fn select_rank_range_fast(
             std::mem::swap(&mut scratch.p_hi, &mut scratch.p_hi_cand);
         } else {
             pending_other = Some(solve_single_rank_fresh(
+                x_flat,
                 y_flat,
                 ngroups,
                 total_pairs,
@@ -947,7 +1003,7 @@ pub(super) fn sen_slope_fast(y: &[f64], inv_lag: &[f64], scratch: &mut SenScratc
     let total = nslopes as u64;
     let rank_lo = (total - 1) / 2;
     let rank_hi = total / 2;
-    select_rank_range_fast(y, 1, total, rank_lo, rank_hi, scratch)
+    select_rank_range_fast(None, y, 1, total, rank_lo, rank_hi, scratch)
 }
 
 pub(super) fn grouped_sen_slope_series(
@@ -1018,9 +1074,146 @@ pub(super) fn grouped_sen_slope_series(
     let rank_lo = (total - 1) / 2;
     let rank_hi = total / 2;
     let y_flat = std::mem::take(&mut scratch.y_flat);
-    let ans = select_rank_range_fast(&y_flat, ngroups, total, rank_lo, rank_hi, scratch);
+    let ans = select_rank_range_fast(None, &y_flat, ngroups, total, rank_lo, rank_hi, scratch);
     scratch.y_flat = y_flat;
     ans
+}
+
+/// Exact grouped Sen / Theil-Sen slope over packed `(x_flat, y_flat)` slices partitioned by
+/// ragged group `offsets` (`offsets.len() == ngroups + 1`).
+///
+/// Uses branchless direct materialization up to `DIRECT_SLOPE_COUNT_THRESHOLD` total slopes
+/// and switches to `O(n log^2 n)` / `O(n)`-memory inversion-bracket selection above it
+/// whenever coordinates are finite and strictly increasing within every group.
+pub(super) fn grouped_sen_slope_with_x(
+    x_flat: &[f64],
+    y_flat: &[f64],
+    offsets: &[usize],
+    scratch: &mut SenScratch,
+) -> f64 {
+    if offsets.len() < 2 {
+        return f64::NAN;
+    }
+    let ngroups = offsets.len() - 1;
+    debug_assert_eq!(offsets[0], 0);
+    debug_assert!(offsets[ngroups] <= x_flat.len());
+    debug_assert!(offsets[ngroups] <= y_flat.len());
+
+    let mut total_slopes = 0u64;
+    let mut max_group_len = 0usize;
+    let mut all_finite = true;
+    let mut strictly_increasing = true;
+    for w in offsets.windows(2) {
+        let start = w[0];
+        let end = w[1];
+        let len = end.saturating_sub(start);
+        if len > max_group_len {
+            max_group_len = len;
+        }
+        if len < 2 {
+            continue;
+        }
+        let len_u64 = len as u64;
+        total_slopes = total_slopes.saturating_add(len_u64 * (len_u64 - 1) / 2);
+        let xg = &x_flat[start..end];
+        let yg = &y_flat[start..end];
+        if all_finite && (!xg[0].is_finite() || !yg[0].is_finite()) {
+            all_finite = false;
+        }
+        for k in 1..len {
+            if !xg[k].is_finite() || !yg[k].is_finite() {
+                all_finite = false;
+            }
+            if !(xg[k] > xg[k - 1]) {
+                strictly_increasing = false;
+            }
+        }
+    }
+    if total_slopes == 0 {
+        return f64::NAN;
+    }
+
+    if total_slopes <= DIRECT_SLOPE_COUNT_THRESHOLD as u64
+        || !all_finite
+        || !strictly_increasing
+        || max_group_len > u32::MAX as usize
+    {
+        let nslopes = total_slopes as usize;
+        scratch.ensure_direct(nslopes);
+        let mut idx = 0usize;
+        let mut slopes_all_finite = true;
+        for w in offsets.windows(2) {
+            let start = w[0];
+            let end = w[1];
+            let len = end.saturating_sub(start);
+            if len < 2 {
+                continue;
+            }
+            let xg = &x_flat[start..end];
+            let yg = &y_flat[start..end];
+            for i in 0..len - 1 {
+                let xi = xg[i];
+                let yi = yg[i];
+                let rem = len - 1 - i;
+                let xj = &xg[i + 1..len];
+                let yj = &yg[i + 1..len];
+                let dst = &mut scratch.slope_work[idx..idx + rem];
+                for k in 0..rem {
+                    let s = (yj[k] - yi) / (xj[k] - xi);
+                    if !s.is_finite() {
+                        slopes_all_finite = false;
+                    }
+                    dst[k] = s;
+                }
+                idx += rem;
+            }
+        }
+        return median_from_slope_buf(&mut scratch.slope_work[..nslopes], slopes_all_finite);
+    }
+
+    let n = offsets[ngroups];
+    scratch.ensure_fast(n, ngroups, max_group_len);
+    scratch.ensure_xs(n);
+    scratch.offsets[..ngroups + 1].copy_from_slice(offsets);
+
+    for w in offsets.windows(2) {
+        let start = w[0];
+        let end = w[1];
+        let len = end - start;
+        if len < 2 {
+            continue;
+        }
+        let yg = &y_flat[start..end];
+        let xg = &x_flat[start..end];
+        let mut y_min = yg[0];
+        let mut y_max = yg[0];
+        for &v in &yg[1..] {
+            if v < y_min {
+                y_min = v;
+            }
+            if v > y_max {
+                y_max = v;
+            }
+        }
+        let y_ref = 0.5 * y_min + 0.5 * y_max;
+        let x_ref = 0.5 * xg[0] + 0.5 * xg[len - 1];
+        for k in 0..len {
+            scratch.ys[start + k] = yg[k] - y_ref;
+            scratch.xs[start + k] = xg[k] - x_ref;
+        }
+    }
+
+    let rank_lo = (total_slopes - 1) / 2;
+    let rank_hi = total_slopes / 2;
+    select_rank_range_fast(
+        Some(&x_flat[..n]),
+        &y_flat[..n],
+        ngroups,
+        total_slopes,
+        rank_lo,
+        rank_hi,
+        scratch,
+    )
 }
 
 #[inline]
