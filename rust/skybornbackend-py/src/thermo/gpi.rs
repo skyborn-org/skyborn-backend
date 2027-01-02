@@ -179,7 +179,7 @@ fn extract_f32_2d_f<'py>(
         }
         let view = arr.as_array();
         return Ok(F32Grid2d::Owned {
-            buf: pack_2d_f_order_map(&view, |v| v),
+            buf: pack_2d_f_order_map(&view, |v| v)?,
             shape,
         });
     }
@@ -188,7 +188,7 @@ fn extract_f32_2d_f<'py>(
         let view = arr64.as_array();
         let shape = (view.shape()[0], view.shape()[1]);
         return Ok(F32Grid2d::Owned {
-            buf: pack_2d_f_order_map(&view, |v| v as f32),
+            buf: pack_2d_f_order_map(&view, |v| v as f32)?,
             shape,
         });
     }
@@ -199,7 +199,7 @@ fn extract_f32_2d_f<'py>(
     let view = arr.as_array();
     let shape = (view.shape()[0], view.shape()[1]);
     Ok(F32Grid2d::Owned {
-        buf: pack_2d_f_order_map(&view, |v| v),
+        buf: pack_2d_f_order_map(&view, |v| v)?,
         shape,
     })
 }

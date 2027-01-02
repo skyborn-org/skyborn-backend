@@ -1,15 +1,92 @@
 //! Shared crate-internal PyO3 array extraction, packing, axis normalization,
 //! and uninitialized-slice helpers.
 
+use std::borrow::Cow;
 use std::mem::MaybeUninit;
 
-use numpy::ndarray::ArrayView2;
+use numpy::ndarray::{ArrayView, ArrayView2, Dimension};
 use numpy::{
     PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn, PyReadwriteArrayDyn,
     PyUntypedArray, PyUntypedArrayMethods,
 };
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyMemoryError, PyOverflowError, PyValueError};
 use pyo3::prelude::*;
+use skyborn_core::alloc::{try_vec_filled, try_vec_with_capacity, AllocError};
+
+/// Map a [`skyborn_core::alloc::AllocError`] to a catchable Python exception.
+#[inline]
+pub(crate) fn alloc_err_to_py(err: AllocError, context: &str) -> PyErr {
+    match err {
+        AllocError::SizeOverflow => {
+            PyOverflowError::new_err(format!("{context}: array size overflow"))
+        }
+        AllocError::AllocationFailed => {
+            PyMemoryError::new_err(format!("{context}: failed to allocate buffer"))
+        }
+    }
+}
+
+/// Compute the checked product of `shape` dimensions, returning `PyOverflowError` on overflow.
+#[inline]
+pub(crate) fn checked_shape_product(shape: &[usize], context: &str) -> PyResult<usize> {
+    shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| alloc_err_to_py(AllocError::SizeOverflow, context))
+}
+
+/// Compute the checked product of two dimensions, returning `PyOverflowError` on overflow.
+#[inline]
+pub(crate) fn checked_mul_dims(a: usize, b: usize, context: &str) -> PyResult<usize> {
+    a.checked_mul(b)
+        .ok_or_else(|| alloc_err_to_py(AllocError::SizeOverflow, context))
+}
+
+/// Compute the checked product of three dimensions, returning `PyOverflowError` on overflow.
+#[inline]
+pub(crate) fn checked_mul_dims3(a: usize, b: usize, c: usize, context: &str) -> PyResult<usize> {
+    a.checked_mul(b)
+        .and_then(|ab| ab.checked_mul(c))
+        .ok_or_else(|| alloc_err_to_py(AllocError::SizeOverflow, context))
+}
+
+/// Fallibly allocate an empty `Vec<T>` with exact capacity `cap`.
+#[inline]
+pub(crate) fn try_vec_with_capacity_py<T>(cap: usize, context: &str) -> PyResult<Vec<T>> {
+    try_vec_with_capacity(cap).map_err(|e| alloc_err_to_py(e, context))
+}
+
+/// Fallibly allocate a `Vec<T>` of length `len` filled with `val`.
+#[inline]
+pub(crate) fn try_vec_filled_py<T: Clone>(val: T, len: usize, context: &str) -> PyResult<Vec<T>> {
+    try_vec_filled(val, len).map_err(|e| alloc_err_to_py(e, context))
+}
+
+/// Fallibly allocate a `Vec<T>` with exact capacity `len` and extend it from `iter`.
+#[inline]
+pub(crate) fn copy_iter_to_vec<T, I>(iter: I, len: usize, context: &str) -> PyResult<Vec<T>>
+where
+    I: Iterator<Item = T>,
+{
+    let mut out = try_vec_with_capacity_py(len, context)?;
+    out.extend(iter);
+    Ok(out)
+}
+
+/// Borrow a C-contiguous slice from `view` without copying, or fallibly copy elements
+/// in logical C-order into an owned `Vec<T>`.
+#[inline]
+pub(crate) fn borrow_c_contiguous<'a, T: Copy, D: Dimension>(
+    view: &'a ArrayView<'a, T, D>,
+    context: &str,
+) -> PyResult<Cow<'a, [T]>> {
+    if let Some(slice) = view.as_slice() {
+        return Ok(Cow::Borrowed(slice));
+    }
+    let len = checked_shape_product(view.shape(), context)?;
+    let out = copy_iter_to_vec(view.iter().copied(), len, context)?;
+    Ok(Cow::Owned(out))
+}
 
 /// # Safety
 /// `ptr` must point to a uniquely owned uninitialized buffer of at least `len` elements.
@@ -56,18 +133,31 @@ fn extract_f64_1d_inner<'py>(
         if ro.as_slice().is_ok() {
             return Ok(F64Seq::Borrowed(ro));
         }
-        return Ok(F64Seq::Owned(ro.as_array().iter().copied().collect()));
+        let view = ro.as_array();
+        return Ok(F64Seq::Owned(copy_iter_to_vec(
+            view.iter().copied(),
+            view.len(),
+            "extract_f64_1d",
+        )?));
     }
     if let Ok(arr64) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
         if arr64.as_slice().is_ok() {
             return Ok(F64Seq::Borrowed(arr64));
         }
-        return Ok(F64Seq::Owned(arr64.as_array().iter().copied().collect()));
+        let view = arr64.as_array();
+        return Ok(F64Seq::Owned(copy_iter_to_vec(
+            view.iter().copied(),
+            view.len(),
+            "extract_f64_1d",
+        )?));
     }
     if let Ok(arr32) = obj.extract::<PyReadonlyArray1<'py, f32>>() {
-        return Ok(F64Seq::Owned(
-            arr32.as_array().iter().map(|&v| v as f64).collect(),
-        ));
+        let view = arr32.as_array();
+        return Ok(F64Seq::Owned(copy_iter_to_vec(
+            view.iter().map(|&v| v as f64),
+            view.len(),
+            "extract_f64_1d",
+        )?));
     }
     if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
         if untyped.ndim() != 1 {
@@ -82,7 +172,12 @@ fn extract_f64_1d_inner<'py>(
     if arr64.as_slice().is_ok() {
         Ok(F64Seq::Borrowed(arr64))
     } else {
-        Ok(F64Seq::Owned(arr64.as_array().iter().copied().collect()))
+        let view = arr64.as_array();
+        Ok(F64Seq::Owned(copy_iter_to_vec(
+            view.iter().copied(),
+            view.len(),
+            "extract_f64_1d",
+        )?))
     }
 }
 
@@ -110,19 +205,20 @@ pub(crate) fn extract_f64_1d_named<'py>(
 pub(crate) fn pack_2d_f_order_map<T: Copy, U>(
     arr: &ArrayView2<'_, T>,
     cast: impl Fn(T) -> U,
-) -> Vec<U> {
+) -> PyResult<Vec<U>> {
     let (r, c) = (arr.shape()[0], arr.shape()[1]);
-    let mut out = Vec::with_capacity(r * c);
+    let total = checked_mul_dims(r, c, "pack_2d_f_order")?;
+    let mut out = try_vec_with_capacity_py(total, "pack_2d_f_order")?;
     for j in 0..c {
         for i in 0..r {
             out.push(cast(arr[[i, j]]));
         }
     }
-    out
+    Ok(out)
 }
 
 /// Pack a 2D array view into Fortran (column-major) order as `Vec<f64>`.
-pub(crate) fn pack_2d_f_order<T: Copy + Into<f64>>(arr: &ArrayView2<'_, T>) -> Vec<f64> {
+pub(crate) fn pack_2d_f_order<T: Copy + Into<f64>>(arr: &ArrayView2<'_, T>) -> PyResult<Vec<f64>> {
     pack_2d_f_order_map(arr, Into::into)
 }
 

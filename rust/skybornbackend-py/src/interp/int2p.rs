@@ -14,7 +14,10 @@ use skyborn_interp::int2p::{
 };
 
 use super::common::{decode_other_coords, extract_1d_targets, scatter_to_strided_out};
-use crate::array_utils::{extract_f64_1d, normalize_axis, FloatOut, FloatReadonly};
+use crate::array_utils::{
+    checked_shape_product, copy_iter_to_vec, extract_f64_1d, normalize_axis, try_vec_filled_py,
+    FloatOut, FloatReadonly,
+};
 use crate::maybe_detach;
 
 fn run_strided_nd_pin<P: BackendFloat, X: BackendFloat, O: BackendFloat>(
@@ -205,9 +208,11 @@ fn dispatch_compute<'py, P: BackendFloat, X: BackendFloat, O: BackendFloat>(
     out_buf: &mut [O],
 ) -> PyResult<()> {
     let nlev = xin_shape[axis];
-    let nouter: usize = xin_shape[..axis].iter().product();
-    let ninner: usize = xin_shape[axis + 1..].iter().product();
-    let work = nouter * ninner * (nlev + pout.len());
+    let nouter = checked_shape_product(&xin_shape[..axis], "interp_pressure_nd")?;
+    let ninner = checked_shape_product(&xin_shape[axis + 1..], "interp_pressure_nd")?;
+    let work = nouter
+        .saturating_mul(ninner)
+        .saturating_mul(nlev.saturating_add(pout.len()));
 
     if pin_is_1d {
         if let (Some(pin_sl), Some(xin_sl)) = (pin_view.as_slice(), xin_view.as_slice()) {
@@ -218,7 +223,11 @@ fn dispatch_compute<'py, P: BackendFloat, X: BackendFloat, O: BackendFloat>(
             })
             .map_err(PyValueError::new_err)?;
         } else {
-            let pin_owned: Vec<P> = pin_view.iter().copied().collect();
+            let pin_owned: Vec<P> = copy_iter_to_vec(
+                pin_view.iter().copied(),
+                pin_view.len(),
+                "interp_pressure_nd pin",
+            )?;
             maybe_detach(py, work, || {
                 run_strided_1d_pin(&pin_owned, xin_view, pout, axis, linlog, missing, out_buf);
             });
@@ -265,11 +274,11 @@ fn dispatch_with_output<'py, P: BackendFloat, X: BackendFloat + numpy::Element>(
     missing: MissingSpec,
     out_arg: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    let total_out: usize = out_shape.iter().product();
+    let total_out = checked_shape_product(out_shape, "interp_pressure_nd")?;
 
     match out_arg {
         None => {
-            let mut out_vec = vec![X::ZERO; total_out];
+            let mut out_vec = try_vec_filled_py(X::ZERO, total_out, "interp_pressure_nd")?;
             dispatch_compute(
                 py,
                 pin_view,
@@ -295,7 +304,7 @@ fn dispatch_with_output<'py, P: BackendFloat, X: BackendFloat + numpy::Element>(
                             missing, out_sl,
                         )?;
                     } else {
-                        let mut tmp = vec![0.0_f64; total_out];
+                        let mut tmp = try_vec_filled_py(0.0_f64, total_out, "interp_pressure_nd")?;
                         dispatch_compute(
                             py, pin_view, pin_is_1d, xin_view, xin_shape, pout, axis, linlog,
                             missing, &mut tmp,
@@ -311,7 +320,7 @@ fn dispatch_with_output<'py, P: BackendFloat, X: BackendFloat + numpy::Element>(
                             missing, out_sl,
                         )?;
                     } else {
-                        let mut tmp = vec![0.0_f32; total_out];
+                        let mut tmp = try_vec_filled_py(0.0_f32, total_out, "interp_pressure_nd")?;
                         dispatch_compute(
                             py, pin_view, pin_is_1d, xin_view, xin_shape, pout, axis, linlog,
                             missing, &mut tmp,

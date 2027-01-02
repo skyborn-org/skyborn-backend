@@ -7,6 +7,8 @@ use pyo3::prelude::*;
 use skyborn_core::BackendFloat;
 use skyborn_interp::int2p::MissingSpec;
 
+use crate::array_utils::copy_iter_to_vec;
+
 pub(super) fn extract_1d_targets<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
@@ -17,27 +19,30 @@ pub(super) fn extract_1d_targets<'py>(
         if arr64.ndim() != 1 {
             return Err(PyValueError::new_err(format!("{name} must be 1D")));
         }
-        return Ok(arr64
-            .as_array()
-            .iter()
-            .map(|&v| if missing.is_missing(v) { f64::NAN } else { v })
-            .collect());
+        let view = arr64.as_array();
+        return copy_iter_to_vec(
+            view.iter()
+                .map(|&v| if missing.is_missing(v) { f64::NAN } else { v }),
+            view.len(),
+            name,
+        );
     }
     if let Ok(arr32) = obj.extract::<PyReadonlyArrayDyn<'py, f32>>() {
         if arr32.ndim() != 1 {
             return Err(PyValueError::new_err(format!("{name} must be 1D")));
         }
-        return Ok(arr32
-            .as_array()
-            .iter()
-            .map(|&v| {
+        let view = arr32.as_array();
+        return copy_iter_to_vec(
+            view.iter().map(|&v| {
                 if missing.is_missing(v) {
                     f64::NAN
                 } else {
                     v as f64
                 }
-            })
-            .collect());
+            }),
+            view.len(),
+            name,
+        );
     }
     let np = py.import("numpy")?;
     let arr_obj = np.call_method1("asarray", (obj, np.getattr("float64")?))?;
@@ -45,11 +50,13 @@ pub(super) fn extract_1d_targets<'py>(
     if arr64.ndim() != 1 {
         return Err(PyValueError::new_err(format!("{name} must be 1D")));
     }
-    Ok(arr64
-        .as_array()
-        .iter()
-        .map(|&v| if missing.is_missing(v) { f64::NAN } else { v })
-        .collect())
+    let view = arr64.as_array();
+    copy_iter_to_vec(
+        view.iter()
+            .map(|&v| if missing.is_missing(v) { f64::NAN } else { v }),
+        view.len(),
+        name,
+    )
 }
 
 #[inline]

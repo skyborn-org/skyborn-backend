@@ -20,7 +20,11 @@ use skyborn_interp::vinth2p::{
     FloatSlice, ReductionKind,
 };
 
-use crate::array_utils::{extract_f64_1d_named as extract_f64_1d, normalize_axis};
+use crate::array_utils::{
+    checked_mul_dims, checked_mul_dims3, checked_shape_product, copy_iter_to_vec,
+    extract_f64_1d_named as extract_f64_1d, normalize_axis, try_vec_filled_py,
+    try_vec_with_capacity_py,
+};
 use crate::maybe_detach;
 
 // ============================================================================
@@ -57,17 +61,22 @@ impl<'py> ContigNdFloat<'py> {
         }
     }
 
-    fn to_f64_vec(&self) -> Vec<f64> {
+    fn to_f64_vec(&self) -> PyResult<Vec<f64>> {
         match self {
-            Self::BorrowedF32(a, _) => a
-                .as_slice()
-                .unwrap_or(&[])
-                .iter()
-                .map(|&v| v as f64)
-                .collect(),
-            Self::OwnedF32(v, _) => v.iter().map(|&x| x as f64).collect(),
-            Self::BorrowedF64(a, _) => a.as_slice().unwrap_or(&[]).to_vec(),
-            Self::OwnedF64(v, _) => v.clone(),
+            Self::BorrowedF32(a, _) => {
+                let sl = a.as_slice().unwrap_or(&[]);
+                copy_iter_to_vec(sl.iter().map(|&v| v as f64), sl.len(), "vinth2p to_f64_vec")
+            }
+            Self::OwnedF32(v, _) => {
+                copy_iter_to_vec(v.iter().map(|&x| x as f64), v.len(), "vinth2p to_f64_vec")
+            }
+            Self::BorrowedF64(a, _) => {
+                let sl = a.as_slice().unwrap_or(&[]);
+                copy_iter_to_vec(sl.iter().copied(), sl.len(), "vinth2p to_f64_vec")
+            }
+            Self::OwnedF64(v, _) => {
+                copy_iter_to_vec(v.iter().copied(), v.len(), "vinth2p to_f64_vec")
+            }
         }
     }
 }
@@ -81,7 +90,9 @@ fn extract_contig_nd_float<'py>(
         if arr32.is_c_contiguous() && arr32.as_slice().is_ok() {
             return Ok(ContigNdFloat::BorrowedF32(arr32, shape));
         }
-        let buf: Vec<f32> = arr32.as_array().iter().copied().collect();
+        let len = checked_shape_product(&shape, "extract_contig_nd_float")?;
+        let view = arr32.as_array();
+        let buf = copy_iter_to_vec(view.iter().copied(), len, "extract_contig_nd_float")?;
         return Ok(ContigNdFloat::OwnedF32(buf, shape));
     }
     if let Ok(arr64) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
@@ -89,14 +100,17 @@ fn extract_contig_nd_float<'py>(
         if arr64.is_c_contiguous() && arr64.as_slice().is_ok() {
             return Ok(ContigNdFloat::BorrowedF64(arr64, shape));
         }
-        let buf: Vec<f64> = arr64.as_array().iter().copied().collect();
+        let len = checked_shape_product(&shape, "extract_contig_nd_float")?;
+        let view = arr64.as_array();
+        let buf = copy_iter_to_vec(view.iter().copied(), len, "extract_contig_nd_float")?;
         return Ok(ContigNdFloat::OwnedF64(buf, shape));
     }
     let np = py.import("numpy")?;
     let arr_obj = np.call_method1("ascontiguousarray", (obj, np.getattr("float64")?))?;
     let arr64 = arr_obj.extract::<PyReadonlyArrayDyn<'py, f64>>()?;
     let shape = arr64.shape().to_vec();
-    let buf = arr64.as_slice()?.to_vec();
+    let sl = arr64.as_slice()?;
+    let buf = copy_iter_to_vec(sl.iter().copied(), sl.len(), "extract_contig_nd_float")?;
     Ok(ContigNdFloat::OwnedF64(buf, shape))
 }
 
@@ -159,30 +173,47 @@ fn align_to_lead_shape<'py>(
     }
 
     // Standard NumPy right-aligned broadcasting.
+    let target_len = checked_shape_product(lead_shape, name)?;
     let target_ix = IxDyn(lead_shape);
     match &raw {
         ContigNdFloat::BorrowedF32(a, _) => {
             if let Some(bcast) = a.as_array().broadcast(target_ix.clone()) {
-                return Ok(AlignedFloat::OwnedF32(bcast.iter().copied().collect()));
+                return Ok(AlignedFloat::OwnedF32(copy_iter_to_vec(
+                    bcast.iter().copied(),
+                    target_len,
+                    name,
+                )?));
             }
         }
         ContigNdFloat::OwnedF32(v, s) => {
             let view = numpy::ndarray::ArrayViewD::from_shape(IxDyn(s), v)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
             if let Some(bcast) = view.broadcast(target_ix.clone()) {
-                return Ok(AlignedFloat::OwnedF32(bcast.iter().copied().collect()));
+                return Ok(AlignedFloat::OwnedF32(copy_iter_to_vec(
+                    bcast.iter().copied(),
+                    target_len,
+                    name,
+                )?));
             }
         }
         ContigNdFloat::BorrowedF64(a, _) => {
             if let Some(bcast) = a.as_array().broadcast(target_ix.clone()) {
-                return Ok(AlignedFloat::OwnedF64(bcast.iter().copied().collect()));
+                return Ok(AlignedFloat::OwnedF64(copy_iter_to_vec(
+                    bcast.iter().copied(),
+                    target_len,
+                    name,
+                )?));
             }
         }
         ContigNdFloat::OwnedF64(v, s) => {
             let view = numpy::ndarray::ArrayViewD::from_shape(IxDyn(s), v)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
             if let Some(bcast) = view.broadcast(target_ix) {
-                return Ok(AlignedFloat::OwnedF64(bcast.iter().copied().collect()));
+                return Ok(AlignedFloat::OwnedF64(copy_iter_to_vec(
+                    bcast.iter().copied(),
+                    target_len,
+                    name,
+                )?));
             }
         }
     }
@@ -190,17 +221,19 @@ fn align_to_lead_shape<'py>(
     // Prefix match (e.g., 2D surface field `(lat, lon)` -> 3D `(lat, lon, time)`).
     if src_shape.len() < lead_shape.len() && src_shape.as_slice() == &lead_shape[..src_shape.len()]
     {
-        let tail_prod: usize = lead_shape[src_shape.len()..].iter().product();
+        let tail_prod = checked_shape_product(&lead_shape[src_shape.len()..], name)?;
         return Ok(match raw.as_float_slice() {
             FloatSlice::F32(s) => {
-                let mut out = Vec::with_capacity(s.len() * tail_prod);
+                let total = checked_mul_dims(s.len(), tail_prod, name)?;
+                let mut out = try_vec_with_capacity_py(total, name)?;
                 for &v in s {
                     out.resize(out.len() + tail_prod, v);
                 }
                 AlignedFloat::OwnedF32(out)
             }
             FloatSlice::F64(s) => {
-                let mut out = Vec::with_capacity(s.len() * tail_prod);
+                let total = checked_mul_dims(s.len(), tail_prod, name)?;
+                let mut out = try_vec_with_capacity_py(total, name)?;
                 for &v in s {
                     out.resize(out.len() + tail_prod, v);
                 }
@@ -225,7 +258,7 @@ where
     F32: FnOnce(&mut [f32]) -> PyResult<()>,
     F64: FnOnce(&mut [f64]) -> PyResult<()>,
 {
-    let out_len: usize = expected_shape.iter().product();
+    let out_len = checked_shape_product(expected_shape, "with_out_buffer")?;
     if let Ok(mut arr32) = out_obj.extract::<PyReadwriteArrayDyn<'py, f32>>() {
         if arr32.shape() != expected_shape {
             return Err(PyValueError::new_err(format!(
@@ -239,7 +272,7 @@ where
                 return f32_fn(slice);
             }
         }
-        let mut tmp = vec![0.0_f32; out_len];
+        let mut tmp = try_vec_filled_py(0.0_f32, out_len, "with_out_buffer")?;
         f32_fn(&mut tmp)?;
         let mut view = arr32.as_array_mut();
         for (dst, &src) in view.iter_mut().zip(tmp.iter()) {
@@ -260,7 +293,7 @@ where
                 return f64_fn(slice);
             }
         }
-        let mut tmp = vec![0.0_f64; out_len];
+        let mut tmp = try_vec_filled_py(0.0_f64, out_len, "with_out_buffer")?;
         f64_fn(&mut tmp)?;
         let mut view = arr64.as_array_mut();
         for (dst, &src) in view.iter_mut().zip(tmp.iter()) {
@@ -285,10 +318,7 @@ unsafe fn alloc_c_nd_uninit<'py, T: numpy::Element, F>(
 where
     F: FnOnce(&mut [MaybeUninit<T>]) -> Result<(), String>,
 {
-    let len = shape
-        .iter()
-        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-        .ok_or_else(|| PyValueError::new_err("array size overflow"))?;
+    let len = checked_shape_product(shape, "alloc_c_nd_uninit")?;
     // SAFETY: Caller guarantees `f` initializes all `len` elements before returning `Ok`.
     unsafe {
         let out_arr = PyArray::<T, IxDyn>::new(py, IxDyn(shape), false);
@@ -335,14 +365,14 @@ fn delta_pressure_hybrid_nd<'py>(
     let out_ndim = ps_shape.len() + 1;
     let ax = normalize_axis(lev_axis, out_ndim, "lev_axis", None)?;
     let nlevo = hyai_s.len() - 1;
-    let nouter: usize = ps_shape[..ax].iter().product();
-    let ninner: usize = ps_shape[ax..].iter().product();
+    let nouter = checked_shape_product(&ps_shape[..ax], "delta_pressure_hybrid_nd")?;
+    let ninner = checked_shape_product(&ps_shape[ax..], "delta_pressure_hybrid_nd")?;
 
     let mut out_shape = Vec::with_capacity(out_ndim);
     out_shape.extend_from_slice(&ps_shape[..ax]);
     out_shape.push(nlevo);
     out_shape.extend_from_slice(&ps_shape[ax..]);
-    let out_len = nlevo * nouter * ninner;
+    let out_len = checked_mul_dims3(nlevo, nouter, ninner, "delta_pressure_hybrid_nd")?;
 
     if let Some(out_obj) = out {
         let ps_fs = ps_arr.as_float_slice();
@@ -441,8 +471,8 @@ fn geopotential_height_hybrid_nd<'py>(
     }
     let ax = normalize_axis(lev_axis, t_shape.len(), "lev_axis", None)?;
     let nlev = t_shape[ax];
-    let nouter: usize = t_shape[..ax].iter().product();
-    let ninner: usize = t_shape[ax + 1..].iter().product();
+    let nouter = checked_shape_product(&t_shape[..ax], "geopotential_height_hybrid_nd")?;
+    let ninner = checked_shape_product(&t_shape[ax + 1..], "geopotential_height_hybrid_nd")?;
     let mut lead_shape = Vec::with_capacity(t_shape.len() - 1);
     lead_shape.extend_from_slice(&t_shape[..ax]);
     lead_shape.extend_from_slice(&t_shape[ax + 1..]);
@@ -461,15 +491,22 @@ fn geopotential_height_hybrid_nd<'py>(
     let phis_aligned = align_to_lead_shape(py, phis, &lead_shape, "phis")?;
     let ps_fs = ps_aligned.as_float_slice();
     let phis_fs = phis_aligned.as_float_slice();
-    let total = nouter * nlev * ninner;
+    let total = checked_mul_dims3(nouter, nlev, ninner, "geopotential_height_hybrid_nd")?;
+
+    let mixed_tq = t_arr.is_f64() != q_arr.is_f64();
+    let mixed_vecs = if mixed_tq {
+        Some((t_arr.to_f64_vec()?, q_arr.to_f64_vec()?))
+    } else {
+        None
+    };
 
     macro_rules! dispatch_tq {
         ($out_slice:expr) => {
-            match (t_arr.as_float_slice(), q_arr.as_float_slice()) {
-                (FloatSlice::F32(ts), FloatSlice::F32(qs)) => maybe_detach(py, total, || {
+            if let Some((ref t64, ref q64)) = mixed_vecs {
+                maybe_detach(py, total, || {
                     rs_geopotential_height_hybrid_nd(
-                        ts,
-                        qs,
+                        t64,
+                        q64,
                         ps_fs,
                         phis_fs,
                         hyai_s,
@@ -482,31 +519,13 @@ fn geopotential_height_hybrid_nd<'py>(
                         gravity,
                         $out_slice,
                     )
-                }),
-                (FloatSlice::F64(ts), FloatSlice::F64(qs)) => maybe_detach(py, total, || {
-                    rs_geopotential_height_hybrid_nd(
-                        ts,
-                        qs,
-                        ps_fs,
-                        phis_fs,
-                        hyai_s,
-                        hybi_s,
-                        p0,
-                        nouter,
-                        nlev,
-                        ninner,
-                        return_geopotential,
-                        gravity,
-                        $out_slice,
-                    )
-                }),
-                _ => {
-                    let t64 = t_arr.to_f64_vec();
-                    let q64 = q_arr.to_f64_vec();
-                    maybe_detach(py, total, || {
+                })
+            } else {
+                match (t_arr.as_float_slice(), q_arr.as_float_slice()) {
+                    (FloatSlice::F32(ts), FloatSlice::F32(qs)) => maybe_detach(py, total, || {
                         rs_geopotential_height_hybrid_nd(
-                            &t64,
-                            &q64,
+                            ts,
+                            qs,
                             ps_fs,
                             phis_fs,
                             hyai_s,
@@ -519,7 +538,25 @@ fn geopotential_height_hybrid_nd<'py>(
                             gravity,
                             $out_slice,
                         )
-                    })
+                    }),
+                    (FloatSlice::F64(ts), FloatSlice::F64(qs)) => maybe_detach(py, total, || {
+                        rs_geopotential_height_hybrid_nd(
+                            ts,
+                            qs,
+                            ps_fs,
+                            phis_fs,
+                            hyai_s,
+                            hybi_s,
+                            p0,
+                            nouter,
+                            nlev,
+                            ninner,
+                            return_geopotential,
+                            gravity,
+                            $out_slice,
+                        )
+                    }),
+                    _ => unreachable!(),
                 }
             }
         };
@@ -539,11 +576,11 @@ fn geopotential_height_hybrid_nd<'py>(
         // SAFETY: `rs_geopotential_height_hybrid_nd_uninit` initializes all `t_shape` elements.
         unsafe {
             alloc_c_nd_uninit::<f64, _>(py, &t_shape, |out_uninit| {
-                match (t_arr.as_float_slice(), q_arr.as_float_slice()) {
-                    (FloatSlice::F64(ts), FloatSlice::F64(qs)) => maybe_detach(py, total, || {
+                if let Some((ref t64, ref q64)) = mixed_vecs {
+                    maybe_detach(py, total, || {
                         rs_geopotential_height_hybrid_nd_uninit(
-                            ts,
-                            qs,
+                            t64,
+                            q64,
                             ps_fs,
                             phis_fs,
                             hyai_s,
@@ -556,27 +593,29 @@ fn geopotential_height_hybrid_nd<'py>(
                             gravity,
                             out_uninit,
                         )
-                    }),
-                    _ => {
-                        let t64 = t_arr.to_f64_vec();
-                        let q64 = q_arr.to_f64_vec();
-                        maybe_detach(py, total, || {
-                            rs_geopotential_height_hybrid_nd_uninit(
-                                &t64,
-                                &q64,
-                                ps_fs,
-                                phis_fs,
-                                hyai_s,
-                                hybi_s,
-                                p0,
-                                nouter,
-                                nlev,
-                                ninner,
-                                return_geopotential,
-                                gravity,
-                                out_uninit,
-                            )
-                        })
+                    })
+                } else {
+                    match (t_arr.as_float_slice(), q_arr.as_float_slice()) {
+                        (FloatSlice::F64(ts), FloatSlice::F64(qs)) => {
+                            maybe_detach(py, total, || {
+                                rs_geopotential_height_hybrid_nd_uninit(
+                                    ts,
+                                    qs,
+                                    ps_fs,
+                                    phis_fs,
+                                    hyai_s,
+                                    hybi_s,
+                                    p0,
+                                    nouter,
+                                    nlev,
+                                    ninner,
+                                    return_geopotential,
+                                    gravity,
+                                    out_uninit,
+                                )
+                            })
+                        }
+                        _ => unreachable!(),
                     }
                 }
             })
@@ -642,8 +681,8 @@ fn hybrid_hydrostatic_nd<'py>(
     }
     let ax = normalize_axis(lev_axis, t_shape.len(), "lev_axis", None)?;
     let nlev = t_shape[ax];
-    let nouter: usize = t_shape[..ax].iter().product();
-    let ninner: usize = t_shape[ax + 1..].iter().product();
+    let nouter = checked_shape_product(&t_shape[..ax], "hybrid_hydrostatic_nd")?;
+    let ninner = checked_shape_product(&t_shape[ax + 1..], "hybrid_hydrostatic_nd")?;
     let mut lead_shape = Vec::with_capacity(t_shape.len() - 1);
     lead_shape.extend_from_slice(&t_shape[..ax]);
     lead_shape.extend_from_slice(&t_shape[ax + 1..]);
@@ -662,9 +701,14 @@ fn hybrid_hydrostatic_nd<'py>(
     let phis_aligned = align_to_lead_shape(py, phis, &lead_shape, "phis")?;
     let ps_fs = ps_aligned.as_float_slice();
     let phis_fs = phis_aligned.as_float_slice();
-    let total = nouter * nlev * ninner;
+    let total = checked_mul_dims3(nouter, nlev, ninner, "hybrid_hydrostatic_nd")?;
 
     if t_arr.is_f64() || q_arr.is_f64() {
+        let mixed_vecs = if t_arr.is_f64() != q_arr.is_f64() {
+            Some((t_arr.to_f64_vec()?, q_arr.to_f64_vec()?))
+        } else {
+            None
+        };
         // SAFETY: `rs_hybrid_hydrostatic_nd_uninit` initializes every element in both buffers.
         unsafe {
             let dp_arr = PyArray::<f64, IxDyn>::new(py, IxDyn(&t_shape), false);
@@ -674,11 +718,11 @@ fn hybrid_hydrostatic_nd<'py>(
                     std::slice::from_raw_parts_mut(dp_arr.data() as *mut MaybeUninit<f64>, total);
                 let z_raw =
                     std::slice::from_raw_parts_mut(z_arr.data() as *mut MaybeUninit<f64>, total);
-                match (t_arr.as_float_slice(), q_arr.as_float_slice()) {
-                    (FloatSlice::F64(ts), FloatSlice::F64(qs)) => maybe_detach(py, total, || {
+                if let Some((ref t64, ref q64)) = mixed_vecs {
+                    maybe_detach(py, total, || {
                         rs_hybrid_hydrostatic_nd_uninit(
-                            ts,
-                            qs,
+                            t64,
+                            q64,
                             ps_fs,
                             phis_fs,
                             hyai_s,
@@ -692,28 +736,30 @@ fn hybrid_hydrostatic_nd<'py>(
                             dp_raw,
                             z_raw,
                         )
-                    }),
-                    _ => {
-                        let t64 = t_arr.to_f64_vec();
-                        let q64 = q_arr.to_f64_vec();
-                        maybe_detach(py, total, || {
-                            rs_hybrid_hydrostatic_nd_uninit(
-                                &t64,
-                                &q64,
-                                ps_fs,
-                                phis_fs,
-                                hyai_s,
-                                hybi_s,
-                                p0,
-                                nouter,
-                                nlev,
-                                ninner,
-                                return_geopotential,
-                                gravity,
-                                dp_raw,
-                                z_raw,
-                            )
-                        })
+                    })
+                } else {
+                    match (t_arr.as_float_slice(), q_arr.as_float_slice()) {
+                        (FloatSlice::F64(ts), FloatSlice::F64(qs)) => {
+                            maybe_detach(py, total, || {
+                                rs_hybrid_hydrostatic_nd_uninit(
+                                    ts,
+                                    qs,
+                                    ps_fs,
+                                    phis_fs,
+                                    hyai_s,
+                                    hybi_s,
+                                    p0,
+                                    nouter,
+                                    nlev,
+                                    ninner,
+                                    return_geopotential,
+                                    gravity,
+                                    dp_raw,
+                                    z_raw,
+                                )
+                            })
+                        }
+                        _ => unreachable!(),
                     }
                 }
                 .map_err(PyValueError::new_err)?;
@@ -788,8 +834,8 @@ fn interp_hybrid_to_pressure_nd<'py>(
     }
     let ax = normalize_axis(lev_axis, d_shape.len(), "lev_axis", None)?;
     let nlevi = d_shape[ax];
-    let nouter: usize = d_shape[..ax].iter().product();
-    let ninner: usize = d_shape[ax + 1..].iter().product();
+    let nouter = checked_shape_product(&d_shape[..ax], "interp_hybrid_to_pressure_nd")?;
+    let ninner = checked_shape_product(&d_shape[ax + 1..], "interp_hybrid_to_pressure_nd")?;
     let mut lead_shape = Vec::with_capacity(d_shape.len() - 1);
     lead_shape.extend_from_slice(&d_shape[..ax]);
     lead_shape.extend_from_slice(&d_shape[ax + 1..]);
@@ -832,7 +878,9 @@ fn interp_hybrid_to_pressure_nd<'py>(
 
     let mut out_shape = d_shape;
     out_shape[ax] = nlevo;
-    let work = nouter * ninner * nlevo.max(nlevi);
+    let work = nouter
+        .saturating_mul(ninner)
+        .saturating_mul(nlevo.max(nlevi));
 
     if let Some(out_obj) = out {
         let data_fs = data_arr.as_float_slice();
@@ -976,11 +1024,9 @@ fn interp_hybrid_to_pressure_reduce_nd<'py>(
             out_shape.push(dim);
         }
     }
-    let out_len: usize = out_shape.iter().product();
-    let cols: usize = lead_shape.iter().product();
-    let work = cols * nlevo.max(nlevi);
-
-    let _ = out_len;
+    let _out_len = checked_shape_product(&out_shape, "interp_hybrid_to_pressure_reduce_nd")?;
+    let cols = checked_shape_product(&lead_shape, "interp_hybrid_to_pressure_reduce_nd")?;
+    let work = cols.saturating_mul(nlevo.max(nlevi));
     match data_arr.as_float_slice() {
         // SAFETY: `rs_interp_hybrid_to_pressure_reduce_nd_uninit` initializes all `out_shape` elements.
         FloatSlice::F32(ds) => unsafe {
