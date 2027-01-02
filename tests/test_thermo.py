@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 
 from _oracle_helpers import (
@@ -11,8 +13,14 @@ from _oracle_helpers import (
     sample_sounding_3d,
 )
 from skybornbackend.calc.GPI.tropical_cyclone_potential_intensity import (
+    calculate_pi_4d_data,
+    calculate_pi_4d_diagnostics,
     calculate_pi_4d_diagnostics_with_missing,
+    calculate_pi_4d_with_missing,
     calculate_pi_gridded_data,
+    calculate_pi_gridded_diagnostics,
+    calculate_pi_gridded_diagnostics_with_missing,
+    calculate_pi_gridded_with_missing,
     calculate_pi_profile_diagnostics,
     calculate_pi_single_profile,
     cape as gpi_cape,
@@ -264,3 +272,125 @@ def test_differential_oracle_dcape_and_srh():
         srh_oracle.srh_grid(h3, u3, v3, 2000.0, bottom=250.0, storm_u=6.0, storm_v=8.0),
     ):
         assert np.allclose(a, b, rtol=1e-12, atol=1e-12)
+
+
+def test_gpi_downcast_warnings_and_float32_silence():
+    plevs, sst3, psl3, t3, r3, sst4, psl4, t4, r4 = sample_gpi_inputs()
+    plevs64 = plevs.astype(np.float64)
+    sst3_64, psl3_64 = sst3.astype(np.float64), psl3.astype(np.float64)
+    t3_64, r3_64 = t3.astype(np.float64), r3.astype(np.float64)
+    sst4_64, psl4_64 = sst4.astype(np.float64), psl4.astype(np.float64)
+    t4_64, r4_64 = t4.astype(np.float64), r4.astype(np.float64)
+
+    bindings = [
+        (
+            calculate_pi_single_profile,
+            (float(sst3[0, 0]), float(psl3[0, 0]), plevs, t3[:, 0, 0], r3[:, 0, 0], len(plevs)),
+            (float(sst3[0, 0]), float(psl3[0, 0]), plevs64, t3_64[:, 0, 0], r3_64[:, 0, 0], len(plevs)),
+        ),
+        (
+            calculate_pi_profile_diagnostics,
+            (float(sst3[0, 0]), float(psl3[0, 0]), plevs, t3[:, 0, 0], r3[:, 0, 0], len(plevs)),
+            (float(sst3[0, 0]), float(psl3[0, 0]), plevs64, t3_64[:, 0, 0], r3_64[:, 0, 0], len(plevs)),
+        ),
+        (
+            calculate_pi_gridded_data,
+            (sst3, psl3, plevs, t3, r3),
+            (sst3_64, psl3_64, plevs64, t3_64, r3_64),
+        ),
+        (
+            calculate_pi_gridded_with_missing,
+            (sst3, psl3, plevs, t3, r3),
+            (sst3_64, psl3_64, plevs64, t3_64, r3_64),
+        ),
+        (
+            calculate_pi_gridded_diagnostics,
+            (sst3, psl3, plevs, t3, r3),
+            (sst3_64, psl3_64, plevs64, t3_64, r3_64),
+        ),
+        (
+            calculate_pi_gridded_diagnostics_with_missing,
+            (sst3, psl3, plevs, t3, r3),
+            (sst3_64, psl3_64, plevs64, t3_64, r3_64),
+        ),
+        (
+            calculate_pi_4d_data,
+            (sst4, psl4, plevs, t4, r4),
+            (sst4_64, psl4_64, plevs64, t4_64, r4_64),
+        ),
+        (
+            calculate_pi_4d_with_missing,
+            (sst4, psl4, plevs, t4, r4),
+            (sst4_64, psl4_64, plevs64, t4_64, r4_64),
+        ),
+        (
+            calculate_pi_4d_diagnostics,
+            (sst4, psl4, plevs, t4, r4),
+            (sst4_64, psl4_64, plevs64, t4_64, r4_64),
+        ),
+        (
+            calculate_pi_4d_diagnostics_with_missing,
+            (sst4, psl4, plevs, t4, r4),
+            (sst4_64, psl4_64, plevs64, t4_64, r4_64),
+        ),
+        (
+            gpi_cape,
+            (
+                float(sst3[0, 0]),
+                float(r3[0, 0, 0]),
+                float(plevs[0]),
+                t3[:, 0, 0],
+                r3[:, 0, 0],
+                plevs,
+                len(plevs),
+                0.0,
+            ),
+            (
+                float(sst3[0, 0]),
+                float(r3[0, 0, 0]),
+                float(plevs[0]),
+                t3_64[:, 0, 0],
+                r3_64[:, 0, 0],
+                plevs64,
+                len(plevs),
+                0.0,
+            ),
+        ),
+    ]
+
+    for fn, args_f32, args_f64 in bindings:
+        with warnings.catch_warnings(record=True) as w32:
+            warnings.simplefilter("always")
+            res32 = fn(*args_f32)
+        assert len(w32) == 0, f"{fn.__name__} emitted unexpected warning for float32 inputs: {w32}"
+
+        with warnings.catch_warnings(record=True) as w64:
+            warnings.simplefilter("always")
+            res64 = fn(*args_f64)
+        assert len(w64) == 1, f"{fn.__name__} expected 1 consolidated warning for float64 inputs, got {len(w64)}"
+        assert issubclass(w64[0].category, UserWarning)
+        msg = str(w64[0].message)
+        assert "float64" in msg and "float32" in msg and "np.float32" in msg
+
+        for a, b in zip(res32, res64):
+            if isinstance(a, np.ndarray):
+                assert np.array_equal(a, b, equal_nan=True)
+            elif isinstance(a, float) and np.isnan(a):
+                assert np.isnan(b)
+            else:
+                assert a == b
+
+    # Wider integer inputs (int64) also trigger the downcast warning.
+    with warnings.catch_warnings(record=True) as w_i64:
+        warnings.simplefilter("always")
+        calculate_pi_single_profile(
+            float(sst3[0, 0]),
+            float(psl3[0, 0]),
+            plevs.astype(np.int64),
+            t3[:, 0, 0],
+            r3[:, 0, 0],
+            len(plevs),
+        )
+    assert len(w_i64) == 1
+    assert "pressure_levels (int64)" in str(w_i64[0].message)
+

@@ -79,14 +79,27 @@ fn to_fortran_2d<'a>(arr: &'a PyReadonlyArrayDyn<'_, f64>) -> Cow<'a, [f64]> {
     Cow::Owned(out)
 }
 
+fn validate_legacy_fi_ndim(ndim: usize, fn_name: &str, corder_name: &str) -> PyResult<()> {
+    if ndim > 3 {
+        return Err(PyValueError::new_err(format!(
+            "{fn_name} supports at most 3D fi arrays (got {ndim}D); \
+             use {corder_name} for arbitrary N-D C-order arrays"
+        )));
+    }
+    Ok(())
+}
+
 fn to_fortran_fi<'a>(
     arr: &'a PyReadonlyArrayDyn<'_, f64>,
     nxi: usize,
     nyi: usize,
     ngrd: usize,
+    fn_name: &str,
+    corder_name: &str,
 ) -> PyResult<Cow<'a, [f64]>> {
     let ndim = arr.ndim();
-    if ndim <= 3 && arr.is_fortran_contiguous() {
+    validate_legacy_fi_ndim(ndim, fn_name, corder_name)?;
+    if arr.is_fortran_contiguous() {
         if let Some(sl) = arr.as_array().reversed_axes().to_slice() {
             return Ok(Cow::Borrowed(sl));
         }
@@ -126,26 +139,9 @@ fn to_fortran_fi<'a>(
         return Ok(Cow::Owned(out));
     }
 
-    if arr.shape()[3..].contains(&0) {
-        return Err(PyValueError::new_err(
-            "fi cannot have zero-length trailing dimensions when ndim > 3",
-        ));
-    }
-
-    // ndim > 3: match C module behavior taking leading 3 dimensions `(nxi, nyi, ngrd)`.
-    let mut out = Vec::with_capacity(nxi * nyi * ngrd);
-    let mut idx = vec![0usize; ndim];
-    for ng in 0..ngrd {
-        idx[2] = ng;
-        for iy in 0..nyi {
-            idx[1] = iy;
-            for ix in 0..nxi {
-                idx[0] = ix;
-                out.push(view[idx.as_slice()]);
-            }
-        }
-    }
-    Ok(Cow::Owned(out))
+    Err(PyValueError::new_err(format!(
+        "{fn_name} expects a 2D or 3D fi array (got {ndim}D)"
+    )))
 }
 
 enum CContigF64<'py> {
@@ -552,6 +548,7 @@ fn drcm2points<'py>(
             "rcm2points expects 2D lat/lon grids, 1D target coords, and fi with >=2 dims",
         ));
     }
+    validate_legacy_fi_ndim(fi_arr.ndim(), "drcm2points", "drcm2points_corder")?;
 
     let nxi = lat2d_arr.shape()[0];
     let nyi = lat2d_arr.shape()[1];
@@ -580,7 +577,7 @@ fn drcm2points<'py>(
 
     let yi = to_fortran_2d(&lat2d_arr);
     let xi = to_fortran_2d(&lon2d_arr);
-    let fi_f = to_fortran_fi(&fi_arr, nxi, nyi, ngrd)?;
+    let fi_f = to_fortran_fi(&fi_arr, nxi, nyi, ngrd, "drcm2points", "drcm2points_corder")?;
     let yo = to_contiguous_1d(&lat1d_arr);
     let xo = to_contiguous_1d(&lon1d_arr);
     let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl) = (&*yi, &*xi, &*fi_f, &*yo, &*xo);
@@ -649,6 +646,7 @@ fn drcm2rgrid<'py>(
             "rcm2rgrid expects 2D lat/lon grids, 1D target coords, and fi with >=2 dims",
         ));
     }
+    validate_legacy_fi_ndim(fi_arr.ndim(), "drcm2rgrid", "drcm2rgrid_corder")?;
 
     let nxi = lat2d_arr.shape()[0];
     let nyi = lat2d_arr.shape()[1];
@@ -678,7 +676,7 @@ fn drcm2rgrid<'py>(
 
     let yi = to_fortran_2d(&lat2d_arr);
     let xi = to_fortran_2d(&lon2d_arr);
-    let fi_f = to_fortran_fi(&fi_arr, nxi, nyi, ngrd)?;
+    let fi_f = to_fortran_fi(&fi_arr, nxi, nyi, ngrd, "drcm2rgrid", "drcm2rgrid_corder")?;
     let yo = to_contiguous_1d(&lat1d_arr);
     let xo = to_contiguous_1d(&lon1d_arr);
     let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl) = (&*yi, &*xi, &*fi_f, &*yo, &*xo);
@@ -747,6 +745,7 @@ fn drgrid2rcm<'py>(
             "drgrid2rcm expects 1D source coords, 2D target coords, and fi with >=2 dims",
         ));
     }
+    validate_legacy_fi_ndim(fi_arr.ndim(), "drgrid2rcm", "drgrid2rcm_corder")?;
 
     let nyi = lat1d_arr.shape()[0];
     let nxi = lon1d_arr.shape()[0];
@@ -771,7 +770,7 @@ fn drgrid2rcm<'py>(
 
     let yi = to_contiguous_1d(&lat1d_arr);
     let xi = to_contiguous_1d(&lon1d_arr);
-    let fi_f = to_fortran_fi(&fi_arr, nxi, nyi, ngrd)?;
+    let fi_f = to_fortran_fi(&fi_arr, nxi, nyi, ngrd, "drgrid2rcm", "drgrid2rcm_corder")?;
     let yo = to_fortran_2d(&lat2d_arr);
     let xo = to_fortran_2d(&lon2d_arr);
     let (yi_sl, xi_sl, fi_sl, yo_sl, xo_sl) = (&*yi, &*xi, &*fi_f, &*yo, &*xo);
