@@ -18,7 +18,7 @@ use skyborn_interp::regrid::{
     nearest_neighbor_indices as rs_nearest_indices, nearest_regrid_apply_bytes,
 };
 
-use crate::maybe_detach;
+use crate::{borrow_1d_slice, maybe_detach};
 
 #[pyfunction]
 fn conservative_latitude_weights<'py>(
@@ -26,9 +26,9 @@ fn conservative_latitude_weights<'py>(
     src_lat: PyReadonlyArray1<'py, f64>,
     tgt_lat: PyReadonlyArray1<'py, f64>,
 ) -> PyResult<Py<PyArray2<f64>>> {
-    let s = src_lat.as_slice()?;
-    let t = tgt_lat.as_slice()?;
-    let w = rs_cons_lat_weights(s, t).map_err(PyValueError::new_err)?;
+    let s = borrow_1d_slice(&src_lat)?;
+    let t = borrow_1d_slice(&tgt_lat)?;
+    let w = rs_cons_lat_weights(&s, &t).map_err(PyValueError::new_err)?;
     let arr = PyArray1::from_vec(py, w).reshape([t.len(), s.len()])?;
     Ok(arr.unbind())
 }
@@ -39,9 +39,9 @@ fn conservative_longitude_weights<'py>(
     src_lon: PyReadonlyArray1<'py, f64>,
     tgt_lon: PyReadonlyArray1<'py, f64>,
 ) -> PyResult<Py<PyArray2<f64>>> {
-    let s = src_lon.as_slice()?;
-    let t = tgt_lon.as_slice()?;
-    let w = rs_cons_lon_weights(s, t).map_err(PyValueError::new_err)?;
+    let s = borrow_1d_slice(&src_lon)?;
+    let t = borrow_1d_slice(&tgt_lon)?;
+    let w = rs_cons_lon_weights(&s, &t).map_err(PyValueError::new_err)?;
     let arr = PyArray1::from_vec(py, w).reshape([t.len(), s.len()])?;
     Ok(arr.unbind())
 }
@@ -121,10 +121,10 @@ fn bilinear_regrid<'py>(
     tgt_lat: PyReadonlyArray1<'py, f64>,
 ) -> PyResult<Py<PyArray2<f64>>> {
     let f_arr = field.as_array();
-    let slon = src_lon.as_slice()?;
-    let slat = src_lat.as_slice()?;
-    let tlon = tgt_lon.as_slice()?;
-    let tlat = tgt_lat.as_slice()?;
+    let slon = borrow_1d_slice(&src_lon)?;
+    let slat = borrow_1d_slice(&src_lat)?;
+    let tlon = borrow_1d_slice(&tgt_lon)?;
+    let tlat = borrow_1d_slice(&tgt_lat)?;
     if f_arr.shape()[0] != slon.len() || f_arr.shape()[1] != slat.len() {
         return Err(PyValueError::new_err(
             "field shape must match source longitude/latitude lengths",
@@ -142,7 +142,7 @@ fn bilinear_regrid<'py>(
             let out_uninit =
                 std::slice::from_raw_parts_mut(py_out.data() as *mut MaybeUninit<f64>, out_len);
             maybe_detach(py, out_len, || {
-                rs_bilinear_regrid_nd_uninit(f_slice, slon, slat, tlon, tlat, 1, out_uninit)
+                rs_bilinear_regrid_nd_uninit(f_slice, &slon, &slat, &tlon, &tlat, 1, out_uninit)
             })
             .map_err(PyValueError::new_err)?;
         }
@@ -166,10 +166,10 @@ fn bilinear_regrid_nd<'py>(
             "bilinear_regrid_nd expects field ndim >= 2 and four 1D coordinate arrays",
         ));
     }
-    let slon = src_lon.as_slice()?;
-    let slat = src_lat.as_slice()?;
-    let tlon = tgt_lon.as_slice()?;
-    let tlat = tgt_lat.as_slice()?;
+    let slon = borrow_1d_slice(&src_lon)?;
+    let slat = borrow_1d_slice(&src_lat)?;
+    let tlon = borrow_1d_slice(&tgt_lon)?;
+    let tlat = borrow_1d_slice(&tgt_lat)?;
     let f_shape = f_arr.shape();
     if f_shape[ndim - 2] != slon.len() || f_shape[ndim - 1] != slat.len() {
         return Err(PyValueError::new_err(
@@ -194,7 +194,7 @@ fn bilinear_regrid_nd<'py>(
                 std::slice::from_raw_parts_mut(py_out.data() as *mut MaybeUninit<f64>, out_len);
             maybe_detach(py, out_len, || {
                 rs_bilinear_regrid_nd_uninit(
-                    f_slice, slon, slat, tlon, tlat, outer_size, out_uninit,
+                    f_slice, &slon, &slat, &tlon, &tlat, outer_size, out_uninit,
                 )
             })
             .map_err(PyValueError::new_err)?;
@@ -211,17 +211,17 @@ fn nearest_neighbor_indices<'py>(
     tgt_lon: PyReadonlyArray1<'py, f64>,
     tgt_lat: PyReadonlyArray1<'py, f64>,
 ) -> PyResult<Py<PyArray1<isize>>> {
-    let slon = src_lon.as_slice()?;
-    let slat = src_lat.as_slice()?;
-    let tlon = tgt_lon.as_slice()?;
-    let tlat = tgt_lat.as_slice()?;
+    let slon = borrow_1d_slice(&src_lon)?;
+    let slat = borrow_1d_slice(&src_lat)?;
+    let tlon = borrow_1d_slice(&tgt_lon)?;
+    let tlat = borrow_1d_slice(&tgt_lat)?;
     let lat_work_per_tgt = ((usize::BITS - slat.len().leading_zeros()) as usize).saturating_add(4);
     let work = tlon.len().saturating_mul(slon.len()).saturating_add(
         tlon.len()
             .saturating_mul(tlat.len())
             .saturating_mul(lat_work_per_tgt),
     );
-    let indices = maybe_detach(py, work, || rs_nearest_indices(slon, slat, tlon, tlat))
+    let indices = maybe_detach(py, work, || rs_nearest_indices(&slon, &slat, &tlon, &tlat))
         .map_err(PyValueError::new_err)?;
     Ok(PyArray1::from_vec(py, indices).unbind())
 }
@@ -261,7 +261,7 @@ fn nearest_regrid_apply<'py>(
             "nearest_regrid_apply expects field ndim >= 2 and a 1D indices array",
         ));
     }
-    let idx_slice = indices.as_slice()?;
+    let idx_slice = borrow_1d_slice(&indices)?;
     if idx_slice.len() != target_size {
         return Err(PyValueError::new_err(
             "nearest_regrid_apply indices length must match target longitude/latitude sizes",
@@ -292,7 +292,7 @@ fn nearest_regrid_apply<'py>(
         .ok_or_else(|| PyValueError::new_err("output buffer byte size overflow"))?;
 
     if itemsize == 0 || outer_size == 0 || source_size == 0 {
-        for &idx in idx_slice {
+        for &idx in idx_slice.iter() {
             if idx < 0 || (idx as usize) >= source_size {
                 return Err(PyValueError::new_err(
                     "nearest_regrid_apply indices are out of bounds",
@@ -324,7 +324,7 @@ fn nearest_regrid_apply<'py>(
     maybe_detach(py, out_elems, || {
         nearest_regrid_apply_bytes(
             src_bytes,
-            idx_slice,
+            &idx_slice,
             outer_size,
             source_size,
             itemsize,

@@ -15,7 +15,7 @@ use skyborn_stats::lanczos::{
 };
 
 use crate::array_utils::ptr_uninit_mut;
-use crate::maybe_detach;
+use crate::{borrow_1d_slice, maybe_detach};
 
 #[pyfunction]
 fn compute_lanczos_weights<'py>(
@@ -54,20 +54,8 @@ fn apply_filter_1d<'py>(
     if weights.as_array().is_empty() {
         return Err(PyValueError::new_err("weights must be non-empty"));
     }
-    let d_owned;
-    let d = if let Ok(sl) = data.as_slice() {
-        sl
-    } else {
-        d_owned = data.as_array().iter().copied().collect::<Vec<f64>>();
-        &d_owned
-    };
-    let w_owned;
-    let w = if let Ok(sl) = weights.as_slice() {
-        sl
-    } else {
-        w_owned = weights.as_array().iter().copied().collect::<Vec<f64>>();
-        &w_owned
-    };
+    let d = borrow_1d_slice(&data)?;
+    let w = borrow_1d_slice(&weights)?;
     let n = d.len();
     // SAFETY: `py_out` is uniquely owned with `n` elements initialized by `rs_apply_1d_uninit`.
     let (py_out, out_uninit) = unsafe {
@@ -75,7 +63,7 @@ fn apply_filter_1d<'py>(
         let u = ptr_uninit_mut(out.data(), n);
         (out, u)
     };
-    maybe_detach(py, n * w.len(), || rs_apply_1d_uninit(d, w, out_uninit));
+    maybe_detach(py, n * w.len(), || rs_apply_1d_uninit(&d, &w, out_uninit));
     Ok(py_out.unbind())
 }
 
@@ -88,20 +76,8 @@ fn apply_filter_1d_periodic<'py>(
     if weights.as_array().is_empty() {
         return Err(PyValueError::new_err("weights must be non-empty"));
     }
-    let d_owned;
-    let d = if let Ok(sl) = data.as_slice() {
-        sl
-    } else {
-        d_owned = data.as_array().iter().copied().collect::<Vec<f64>>();
-        &d_owned
-    };
-    let w_owned;
-    let w = if let Ok(sl) = weights.as_slice() {
-        sl
-    } else {
-        w_owned = weights.as_array().iter().copied().collect::<Vec<f64>>();
-        &w_owned
-    };
+    let d = borrow_1d_slice(&data)?;
+    let w = borrow_1d_slice(&weights)?;
     let n = d.len();
     // SAFETY: `py_out` is uniquely owned with `n` elements initialized by `rs_apply_1d_periodic_uninit`.
     let (py_out, out_uninit) = unsafe {
@@ -110,7 +86,7 @@ fn apply_filter_1d_periodic<'py>(
         (out, u)
     };
     maybe_detach(py, n * w.len(), || {
-        rs_apply_1d_periodic_uninit(d, w, out_uninit)
+        rs_apply_1d_periodic_uninit(&d, &w, out_uninit)
     });
     Ok(py_out.unbind())
 }
@@ -129,13 +105,7 @@ fn apply_filter_1d_batch<'py>(
     }
     let view = data.as_array();
     let (nseries, n) = (view.shape()[0], view.shape()[1]);
-    let w_owned;
-    let w = if let Ok(sl) = weights.as_slice() {
-        sl
-    } else {
-        w_owned = weights.as_array().iter().copied().collect::<Vec<f64>>();
-        &w_owned
-    };
+    let w = borrow_1d_slice(&weights)?;
     let total = nseries * n;
     // SAFETY: `py_out` is uniquely owned with `total` elements initialized by `rs_apply_1d_batch_uninit`.
     let (py_out, out_uninit) = unsafe {
@@ -145,7 +115,7 @@ fn apply_filter_1d_batch<'py>(
     };
     if let Some(d_slice) = view.as_slice() {
         maybe_detach(py, total * w.len(), || {
-            rs_apply_1d_batch_uninit(d_slice, nseries, n, w, periodic, out_uninit);
+            rs_apply_1d_batch_uninit(d_slice, nseries, n, &w, periodic, out_uninit);
         });
     } else {
         let mut packed = Vec::with_capacity(total);
@@ -155,7 +125,7 @@ fn apply_filter_1d_batch<'py>(
             }
         }
         maybe_detach(py, total * w.len(), || {
-            rs_apply_1d_batch_uninit(&packed, nseries, n, w, periodic, out_uninit);
+            rs_apply_1d_batch_uninit(&packed, nseries, n, &w, periodic, out_uninit);
         });
     }
     Ok(py_out.unbind())
@@ -175,8 +145,8 @@ fn apply_filter_2d<'py>(
     }
     let v = data.as_array();
     let (ny, nx) = (v.shape()[0], v.shape()[1]);
-    let wy = weights_y.as_slice()?;
-    let wx = weights_x.as_slice()?;
+    let wy = borrow_1d_slice(&weights_y)?;
+    let wx = borrow_1d_slice(&weights_x)?;
     let total = ny * nx;
     let work = total * (wy.len() + wx.len());
 
@@ -188,7 +158,7 @@ fn apply_filter_2d<'py>(
             (out, u)
         };
         maybe_detach(py, work, || {
-            apply_filter_2d_c_uninit(c_sl, ny, nx, wy, wx, out_uninit)
+            apply_filter_2d_c_uninit(c_sl, ny, nx, &wy, &wx, out_uninit)
         });
         Ok(py_out.unbind())
     } else if let Some(f_sl) = v.t().as_slice() {
@@ -199,7 +169,7 @@ fn apply_filter_2d<'py>(
             (out, u)
         };
         maybe_detach(py, work, || {
-            apply_filter_2d_f_uninit(f_sl, ny, nx, wy, wx, out_uninit)
+            apply_filter_2d_f_uninit(f_sl, ny, nx, &wy, &wx, out_uninit)
         });
         Ok(py_out.unbind())
     } else {
@@ -216,7 +186,7 @@ fn apply_filter_2d<'py>(
             (out, u)
         };
         maybe_detach(py, work, || {
-            apply_filter_2d_c_uninit(&packed, ny, nx, wy, wx, out_uninit)
+            apply_filter_2d_c_uninit(&packed, ny, nx, &wy, &wx, out_uninit)
         });
         Ok(py_out.unbind())
     }
@@ -240,9 +210,9 @@ fn apply_filter_3d<'py>(
     }
     let v = data.as_array();
     let (nz, ny, nx) = (v.shape()[0], v.shape()[1], v.shape()[2]);
-    let wz = weights_z.as_slice()?;
-    let wy = weights_y.as_slice()?;
-    let wx = weights_x.as_slice()?;
+    let wz = borrow_1d_slice(&weights_z)?;
+    let wy = borrow_1d_slice(&weights_y)?;
+    let wx = borrow_1d_slice(&weights_x)?;
     let total = nz * ny * nx;
     let work = total * (wz.len() + wy.len() + wx.len());
 
@@ -254,7 +224,7 @@ fn apply_filter_3d<'py>(
             (out, u)
         };
         maybe_detach(py, work, || {
-            apply_filter_3d_c_uninit(c_sl, nz, ny, nx, wz, wy, wx, out_uninit)
+            apply_filter_3d_c_uninit(c_sl, nz, ny, nx, &wz, &wy, &wx, out_uninit)
         });
         Ok(py_out.unbind())
     } else if let Some(f_sl) = v.permuted_axes([2, 1, 0]).as_slice() {
@@ -265,7 +235,7 @@ fn apply_filter_3d<'py>(
             (out, u)
         };
         maybe_detach(py, work, || {
-            apply_filter_3d_f_uninit(f_sl, nz, ny, nx, wz, wy, wx, out_uninit)
+            apply_filter_3d_f_uninit(f_sl, nz, ny, nx, &wz, &wy, &wx, out_uninit)
         });
         Ok(py_out.unbind())
     } else {
@@ -284,7 +254,7 @@ fn apply_filter_3d<'py>(
             (out, u)
         };
         maybe_detach(py, work, || {
-            apply_filter_3d_c_uninit(&packed, nz, ny, nx, wz, wy, wx, out_uninit)
+            apply_filter_3d_c_uninit(&packed, nz, ny, nx, &wz, &wy, &wx, out_uninit)
         });
         Ok(py_out.unbind())
     }

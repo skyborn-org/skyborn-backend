@@ -85,6 +85,97 @@ def test_regrid_functional():
         assert res_t.dtype == dt and res_t.shape == (2, len(tlon), len(tlat))
 
 
+def test_regrid_strided_and_reversed_1d_inputs():
+    rng = np.random.default_rng(2027)
+
+    # Reversed views ([::-1], negative stride) and strided views ([::2], stride > 1)
+    # plus contiguous slices ([1:-1]) for all 6 regrid functions with 1D array inputs.
+    slon_views = {
+        "reversed": np.linspace(355.0, 0.0, 36)[::-1],
+        "strided": np.linspace(0.0, 355.0, 72)[::2],
+        "sliced": np.linspace(-5.0, 360.0, 38)[1:-1],
+    }
+    slat_views = {
+        "reversed": np.linspace(85.0, -85.0, 18)[::-1],
+        "strided": np.linspace(-85.0, 85.0, 36)[::2],
+        "sliced": np.linspace(-88.0, 88.0, 20)[1:-1],
+    }
+    tlon_views = {
+        "reversed": np.linspace(350.0, 5.0, 20)[::-1],
+        "strided": np.linspace(5.0, 350.0, 40)[::2],
+        "sliced": np.linspace(0.0, 355.0, 22)[1:-1],
+    }
+    tlat_views = {
+        "reversed": np.linspace(80.0, -80.0, 11)[::-1],
+        "strided": np.linspace(-80.0, 80.0, 22)[::2],
+        "sliced": np.linspace(-85.0, 85.0, 13)[1:-1],
+    }
+
+    for kind in ("reversed", "strided", "sliced"):
+        slon = slon_views[kind]
+        slat = slat_views[kind]
+        tlon = tlon_views[kind]
+        tlat = tlat_views[kind]
+        if kind in ("reversed", "strided"):
+            assert not slon.flags.c_contiguous
+            assert not slat.flags.c_contiguous
+            assert not tlon.flags.c_contiguous
+            assert not tlat.flags.c_contiguous
+        else:
+            assert slon.flags.c_contiguous
+
+        slon_c = np.ascontiguousarray(slon)
+        slat_c = np.ascontiguousarray(slat)
+        tlon_c = np.ascontiguousarray(tlon)
+        tlat_c = np.ascontiguousarray(tlat)
+
+        aw = conservative_latitude_weights(slat, tlat)
+        aw_ref = conservative_latitude_weights(slat_c, tlat_c)
+        assert np.array_equal(aw, aw_ref, equal_nan=True)
+
+        lw = conservative_longitude_weights(slon, tlon)
+        lw_ref = conservative_longitude_weights(slon_c, tlon_c)
+        assert np.array_equal(lw, lw_ref, equal_nan=True)
+
+        field_2d = rng.standard_normal((len(slon), len(slat)))
+        field_3d = rng.standard_normal((3, len(slon), len(slat)))
+        field_3d[1, 2:5, 3:6] = np.nan
+
+        b2 = bilinear_regrid(field_2d, slon, slat, tlon, tlat)
+        b2_ref = bilinear_regrid(field_2d, slon_c, slat_c, tlon_c, tlat_c)
+        assert np.array_equal(b2, b2_ref, equal_nan=True)
+
+        bn = bilinear_regrid_nd(field_3d, slon, slat, tlon, tlat)
+        bn_ref = bilinear_regrid_nd(field_3d, slon_c, slat_c, tlon_c, tlat_c)
+        assert np.array_equal(bn, bn_ref, equal_nan=True)
+
+        idx = nearest_neighbor_indices(slon, slat, tlon, tlat)
+        idx_ref = nearest_neighbor_indices(slon_c, slat_c, tlon_c, tlat_c)
+        assert np.array_equal(idx, idx_ref)
+
+        # Exercise nearest_regrid_apply with reversed and strided 1D index views
+        idx_rev = idx[::-1]
+        assert not idx_rev.flags.c_contiguous
+        applied_rev = nearest_regrid_apply(field_3d, idx_rev, len(tlon), len(tlat))
+        applied_rev_ref = nearest_regrid_apply(field_3d, np.ascontiguousarray(idx_rev), len(tlon), len(tlat))
+        assert np.array_equal(applied_rev, applied_rev_ref, equal_nan=True)
+
+        idx_buf = np.empty(2 * len(idx), dtype=idx.dtype)
+        idx_buf[::2] = idx
+        idx_strided = idx_buf[::2]
+        assert not idx_strided.flags.c_contiguous
+        applied_strided = nearest_regrid_apply(field_3d, idx_strided, len(tlon), len(tlat))
+        applied_strided_ref = nearest_regrid_apply(field_3d, idx, len(tlon), len(tlat))
+        assert np.array_equal(applied_strided, applied_strided_ref, equal_nan=True)
+
+    # Also verify zero-sized outer dimension path with non-contiguous indices
+    zero_outer = np.empty((0, 4, 4), dtype=np.float64)
+    idx_zero_rev = np.array([3, 2, 1, 0], dtype=np.intp)[::-1]
+    assert not idx_zero_rev.flags.c_contiguous
+    out_zero = nearest_regrid_apply(zero_outer, idx_zero_rev, 2, 2)
+    assert out_zero.shape == (0, 2, 2)
+
+
 def test_nearest_regrid_apply_rejects_object_dtypes_and_handles_zero_sizes():
     sentinel = object()
     indices = np.array([0, 0, 0, 0], dtype=np.intp)

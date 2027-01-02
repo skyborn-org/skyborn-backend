@@ -88,6 +88,61 @@ def test_filename_and_pr_diff_guards() -> None:
         guardrails.check_diff_added_line("rust/skybornbackend-py/src/lib.rs", "20", "py.detach(|| work())")
         is None
     )
+    assert guardrails.check_diff_added_line(
+        "rust/skybornbackend-py/src/interp/regrid.rs", "29", "let s = src_lat.as_slice()?;"
+    )
+    assert guardrails.check_diff_added_line(
+        "rust/skybornbackend-py/src/stats/lanczos.rs", "164", "let wy = weights_y.as_slice()?;"
+    )
+    assert (
+        guardrails.check_diff_added_line(
+            "rust/skybornbackend-py/src/lib.rs", "29", "Ok(Cow::Borrowed(arr.as_slice()?))"
+        )
+        is None
+    )
+    assert (
+        guardrails.check_diff_added_line(
+            "rust/skybornbackend-py/src/interp/regrid.rs", "29", "// let s = src_lat.as_slice()?;"
+        )
+        is None
+    )
+    assert (
+        guardrails.check_diff_added_line(
+            "rust/skybornbackend-py/src/gridfill.rs", "326", "let g_slice = grids.as_slice_mut()?;"
+        )
+        is None
+    )
+    assert (
+        guardrails.check_diff_added_line(
+            "rust/skyborn-interp/src/regrid.rs", "29", "let s = arr.as_slice()?;"
+        )
+        is None
+    )
+
+
+def test_scan_pr_diff_rejects_raw_as_slice_outside_lib_rs(monkeypatch: pytest.MonkeyPatch) -> None:
+    bad_diff = (
+        "diff --git a/rust/skybornbackend-py/src/interp/regrid.rs b/rust/skybornbackend-py/src/interp/regrid.rs\n"
+        "--- a/rust/skybornbackend-py/src/interp/regrid.rs\n"
+        "+++ b/rust/skybornbackend-py/src/interp/regrid.rs\n"
+        "@@ -28,0 +29,1 @@\n"
+        "+    let s = src_lat.as_slice()?;\n"
+    )
+    monkeypatch.setattr(guardrails.subprocess, "check_output", lambda *a, **kw: bad_diff)
+    errs = guardrails.scan_pr_diff(REPO_ROOT, "origin/main")
+    assert len(errs) == 1
+    assert "regrid.rs:29:" in errs[0]
+    assert "borrow_1d_slice" in errs[0]
+
+    ok_diff = (
+        "diff --git a/rust/skybornbackend-py/src/lib.rs b/rust/skybornbackend-py/src/lib.rs\n"
+        "--- a/rust/skybornbackend-py/src/lib.rs\n"
+        "+++ b/rust/skybornbackend-py/src/lib.rs\n"
+        "@@ -20,0 +21,1 @@\n"
+        "+        Ok(Cow::Borrowed(arr.as_slice()?))\n"
+    )
+    monkeypatch.setattr(guardrails.subprocess, "check_output", lambda *a, **kw: ok_diff)
+    assert guardrails.scan_pr_diff(REPO_ROOT, "origin/main") == []
 
 
 def test_fast_verify_docs_and_python_plans() -> None:

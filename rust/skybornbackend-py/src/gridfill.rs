@@ -24,7 +24,7 @@ use skyborn_gridfill::{
     FillMethod, GridFillFloat, GridFillInfo, GridFillOptions, InitMode, MaxIterSpec, ToleranceSpec,
 };
 
-use crate::{detach_with_workers, maybe_detach, PAR_WORK_THRESHOLD};
+use crate::{borrow_1d_slice, detach_with_workers, maybe_detach, PAR_WORK_THRESHOLD};
 
 const DEFAULT_SCREENED_LENGTH_RAD: f64 = 2_000_000.0 / 6_371_220.0;
 
@@ -181,12 +181,8 @@ fn iter_estimate(max_iter: MaxIterSpec) -> usize {
     }
 }
 
-fn borrow_1d_f64<'py>(arr: &'py PyReadonlyArray1<'py, f64>) -> PyResult<Cow<'py, [f64]>> {
-    if arr.is_c_contiguous() {
-        Ok(Cow::Borrowed(arr.as_slice()?))
-    } else {
-        Ok(Cow::Owned(arr.as_array().iter().copied().collect()))
-    }
+fn borrow_1d_f64<'a, 'py>(arr: &'a PyReadonlyArray1<'py, f64>) -> PyResult<Cow<'a, [f64]>> {
+    borrow_1d_slice(arr)
 }
 
 fn borrow_mask_dyn<'py>(
@@ -910,11 +906,7 @@ fn spherical_poisson_fill_uv<'py>(
 }
 
 fn parse_pl(pl: PyReadonlyArray1<'_, i64>) -> PyResult<Vec<usize>> {
-    let raw: Cow<'_, [i64]> = if pl.is_c_contiguous() {
-        Cow::Borrowed(pl.as_slice()?)
-    } else {
-        Cow::Owned(pl.as_array().iter().copied().collect())
-    };
+    let raw = borrow_1d_slice(&pl)?;
     raw.iter()
         .map(|&v| usize::try_from(v).map_err(|_| PyValueError::new_err("pl entries must be >= 0")))
         .collect()
