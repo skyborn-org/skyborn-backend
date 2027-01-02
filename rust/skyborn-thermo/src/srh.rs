@@ -1004,45 +1004,6 @@ fn srh_grid_impl(
     Ok(())
 }
 
-/// Compute positive, negative, and total Storm-Relative Helicity for a 3D `(nlev, nlat, nlon)` grid
-/// directly into pre-allocated Fortran-order `(nlat, nlon)` uninitialized output buffers.
-#[allow(clippy::too_many_arguments)]
-pub fn srh_grid_into_uninit(
-    nlev: usize,
-    nlat: usize,
-    nlon: usize,
-    height: GridInput3D<'_>,
-    u: GridInput3D<'_>,
-    v: GridInput3D<'_>,
-    depth_m: f64,
-    bottom_m: f64,
-    storm_u_ms: f64,
-    storm_v_ms: f64,
-    pos_out: &mut [MaybeUninit<f64>],
-    neg_out: &mut [MaybeUninit<f64>],
-    tot_out: &mut [MaybeUninit<f64>],
-) -> Result<(), String> {
-    let params = SrhParams {
-        depth_m,
-        bottom_m,
-        storm_u_ms,
-        storm_v_ms,
-    };
-    srh_grid_impl(
-        nlev,
-        nlat,
-        nlon,
-        height.into(),
-        u,
-        v,
-        &params,
-        OutputOrder::Fortran,
-        pos_out,
-        neg_out,
-        tot_out,
-    )
-}
-
 /// Compute SRH grid with optional 1D shared height and C/Fortran output order.
 #[allow(clippy::too_many_arguments)]
 pub fn srh_grid_with_order(
@@ -1152,10 +1113,11 @@ mod tests {
         let mut pos_f = vec![MaybeUninit::<f64>::uninit(); ncols];
         let mut neg_f = vec![MaybeUninit::<f64>::uninit(); ncols];
         let mut tot_f = vec![MaybeUninit::<f64>::uninit(); ncols];
-        srh_grid_into_uninit(
+        srh_grid_with_order(
             nlev,
             nlat,
             nlon,
+            None,
             GridInput3D::Fortran(&h_f),
             GridInput3D::Fortran(&u_f),
             GridInput3D::Fortran(&v_f),
@@ -1163,6 +1125,7 @@ mod tests {
             0.0,
             7.0,
             7.0,
+            false,
             &mut pos_f,
             &mut neg_f,
             &mut tot_f,
@@ -1172,10 +1135,11 @@ mod tests {
         let mut pos_c = vec![MaybeUninit::<f64>::uninit(); ncols];
         let mut neg_c = vec![MaybeUninit::<f64>::uninit(); ncols];
         let mut tot_c = vec![MaybeUninit::<f64>::uninit(); ncols];
-        srh_grid_into_uninit(
+        srh_grid_with_order(
             nlev,
             nlat,
             nlon,
+            None,
             GridInput3D::COrder(&h_c),
             GridInput3D::COrder(&u_c),
             GridInput3D::COrder(&v_c),
@@ -1183,6 +1147,7 @@ mod tests {
             0.0,
             7.0,
             7.0,
+            false,
             &mut pos_c,
             &mut neg_c,
             &mut tot_c,
@@ -1190,7 +1155,7 @@ mod tests {
         .unwrap();
 
         for idx in 0..ncols {
-            // SAFETY: `srh_grid_into_uninit` initialized all `ncols` entries in both buffers.
+            // SAFETY: `srh_grid_with_order` initialized all `ncols` entries in both buffers.
             let (pf, pc) = unsafe { (pos_f[idx].assume_init(), pos_c[idx].assume_init()) };
             assert!((pf - expected.pos).abs() < 1e-12);
             assert!((pc - expected.pos).abs() < 1e-12);

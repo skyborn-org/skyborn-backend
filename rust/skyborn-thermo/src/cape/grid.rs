@@ -906,36 +906,6 @@ fn cape_grid_impl(
     )
 }
 
-/// Compute surface-based CAPE, CIN, LFC pressure, and EL pressure for a 3D `(nlev, nlat, nlon)`
-/// grid directly into pre-allocated Fortran-order `(nlat, nlon)` uninitialized buffers.
-#[allow(clippy::too_many_arguments)]
-pub fn cape_grid_into_uninit(
-    nlev: usize,
-    nlat: usize,
-    nlon: usize,
-    pressure: GridInput3D<'_>,
-    temperature: GridInput3D<'_>,
-    dewpoint: GridInput3D<'_>,
-    cape_out: &mut [MaybeUninit<f64>],
-    cin_out: &mut [MaybeUninit<f64>],
-    lfc_out: &mut [MaybeUninit<f64>],
-    el_out: &mut [MaybeUninit<f64>],
-) -> Result<(), String> {
-    cape_grid_impl(
-        nlev,
-        nlat,
-        nlon,
-        pressure.into(),
-        temperature,
-        dewpoint,
-        OutputOrder::Fortran,
-        cape_out,
-        cin_out,
-        lfc_out,
-        el_out,
-    )
-}
-
 /// Compute surface-based CAPE grid with optional 1D shared pressure and C/Fortran output order.
 #[allow(clippy::too_many_arguments)]
 pub fn cape_grid_with_order(
@@ -1242,30 +1212,6 @@ fn parcel_profile_grid_impl(
     Ok(())
 }
 
-/// Compute surface-based parcel temperature profiles for a 3D `(nlev, nlat, nlon)` grid
-/// directly into a Fortran-order `(nlev, nlat, nlon)` uninitialized output buffer.
-#[allow(clippy::too_many_arguments)]
-pub fn parcel_profile_grid_into_uninit(
-    nlev: usize,
-    nlat: usize,
-    nlon: usize,
-    pressure: GridInput3D<'_>,
-    temperature: GridInput3D<'_>,
-    dewpoint: GridInput3D<'_>,
-    out: &mut [MaybeUninit<f64>],
-) -> Result<(), String> {
-    parcel_profile_grid_impl(
-        nlev,
-        nlat,
-        nlon,
-        pressure.into(),
-        temperature,
-        dewpoint,
-        OutputOrder::Fortran,
-        out,
-    )
-}
-
 /// Compute surface-based parcel temperature profiles with optional 1D pressure and output order.
 #[allow(clippy::too_many_arguments)]
 pub fn parcel_profile_grid_with_order(
@@ -1431,38 +1377,6 @@ fn most_unstable_parcel_grid_impl(
     }
 
     Ok(())
-}
-
-/// Compute the most unstable parcel for every column of a 3D `(nlev, nlat, nlon)` grid
-/// directly into pre-allocated Fortran-order `(nlev, nlat, nlon)` uninitialized buffers.
-#[allow(clippy::too_many_arguments)]
-pub fn most_unstable_parcel_grid_into_uninit(
-    nlev: usize,
-    nlat: usize,
-    nlon: usize,
-    pressure: GridInput3D<'_>,
-    temperature: GridInput3D<'_>,
-    dewpoint: GridInput3D<'_>,
-    depth_hpa: f64,
-    out_p: &mut [MaybeUninit<f64>],
-    out_t: &mut [MaybeUninit<f64>],
-    out_td: &mut [MaybeUninit<f64>],
-    out_idx: &mut [MaybeUninit<i32>],
-) -> Result<(), String> {
-    most_unstable_parcel_grid_impl(
-        nlev,
-        nlat,
-        nlon,
-        pressure.into(),
-        temperature,
-        dewpoint,
-        depth_hpa,
-        OutputOrder::Fortran,
-        out_p,
-        out_t,
-        out_td,
-        out_idx,
-    )
 }
 
 /// Compute most unstable parcel grid with optional 1D pressure and C/Fortran output order.
@@ -1772,38 +1686,6 @@ fn mucape_grid_impl(
                 ws.y_ext,
             )
         },
-    )
-}
-
-/// Compute most unstable CAPE, CIN, LFC pressure, and EL pressure for a 3D `(nlev, nlat, nlon)`
-/// grid directly into pre-allocated Fortran-order `(nlat, nlon)` uninitialized buffers.
-#[allow(clippy::too_many_arguments)]
-pub fn mucape_grid_into_uninit(
-    nlev: usize,
-    nlat: usize,
-    nlon: usize,
-    pressure: GridInput3D<'_>,
-    temperature: GridInput3D<'_>,
-    dewpoint: GridInput3D<'_>,
-    depth_hpa: f64,
-    cape_out: &mut [MaybeUninit<f64>],
-    cin_out: &mut [MaybeUninit<f64>],
-    lfc_out: &mut [MaybeUninit<f64>],
-    el_out: &mut [MaybeUninit<f64>],
-) -> Result<(), String> {
-    mucape_grid_impl(
-        nlev,
-        nlat,
-        nlon,
-        pressure.into(),
-        temperature,
-        dewpoint,
-        depth_hpa,
-        OutputOrder::Fortran,
-        cape_out,
-        cin_out,
-        lfc_out,
-        el_out,
     )
 }
 

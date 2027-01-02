@@ -12,14 +12,7 @@ use super::{
     ProfileMatrixView, GAS_CONSTANT_DRY, KAPPA, REFERENCE_PRESSURE_PA, WAVENUMBER_STEP,
 };
 
-/// Smooths a baroclinic growth-rate spectrum, locates the last turning point, and returns
-/// the peak value up to that point together with status `ier` (`0`, `300`, or `301`).
-pub fn finalize_baroc_growth(growth: &[f64], smooth_window: i32) -> (f64, i32) {
-    let mut growth_used = vec![0.0_f64; growth.len()];
-    finalize_baroc_growth_with_scratch(growth, smooth_window, &mut growth_used)
-}
-
-fn finalize_baroc_growth_with_scratch(
+pub(super) fn finalize_baroc_growth_with_scratch(
     growth: &[f64],
     smooth_window: i32,
     growth_used: &mut [f64],

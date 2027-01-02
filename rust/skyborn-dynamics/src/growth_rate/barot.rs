@@ -5,38 +5,6 @@ use super::{
     WAVENUMBER_STEP,
 };
 
-/// Linearly (`interp_kind == 1`) or log-linearly (`interp_kind == 2`) interpolates one
-/// strictly monotonic pressure profile onto `target_pressure` without extrapolation.
-///
-/// Returns status `ier`: `0` on success, `1` when `source_pressure` is invalid or non-monotonic,
-/// `2` when `target_pressure` is not strictly increasing, `3` when log interpolation encounters
-/// non-positive pressure, and `4` when a target pressure lies outside the source range.
-pub fn interp_pressure_profile_no_extrap(
-    source_pressure: &[f64],
-    source_values: &[f64],
-    target_pressure: &[f64],
-    interp_kind: i32,
-    target_values: &mut [f64],
-) -> Result<i32, String> {
-    if source_pressure.len() != source_values.len() {
-        return Err("source_pressure and source_values must have the same length".to_string());
-    }
-    if target_values.len() != target_pressure.len() {
-        return Err("target_values and target_pressure must have the same length".to_string());
-    }
-    let mut p_work = Vec::with_capacity(source_pressure.len());
-    let mut v_work = Vec::with_capacity(source_values.len());
-    Ok(interp_pressure_profile_no_extrap_with_scratch(
-        source_pressure,
-        source_values,
-        target_pressure,
-        interp_kind,
-        target_values,
-        &mut p_work,
-        &mut v_work,
-    ))
-}
-
 /// Precomputed ascending source-pressure metadata shared across batched profiles.
 pub(super) struct PreparedSourcePressure {
     pub(super) valid: bool,
@@ -196,6 +164,7 @@ impl PreparedSourcePressure {
     }
 }
 
+#[cfg(test)]
 pub(super) fn interp_pressure_profile_no_extrap_with_scratch(
     source_pressure: &[f64],
     source_values: &[f64],
@@ -277,19 +246,6 @@ pub(super) fn interp_pressure_profile_no_extrap_with_scratch(
     }
 
     0
-}
-
-/// Applies a centered running mean of width `window` while ignoring `NaN` samples.
-pub fn apply_centered_running_mean(
-    values: &[f64],
-    window: i32,
-    smoothed: &mut [f64],
-) -> Result<(), String> {
-    if smoothed.len() != values.len() {
-        return Err("smoothed and values must have the same length".to_string());
-    }
-    apply_centered_running_mean_unchecked(values, window, smoothed);
-    Ok(())
 }
 
 pub(super) fn apply_centered_running_mean_unchecked(

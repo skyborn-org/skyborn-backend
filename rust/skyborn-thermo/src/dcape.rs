@@ -955,29 +955,6 @@ fn dcape_grid_impl(
     Ok(())
 }
 
-/// Compute DCAPE for a 3D `(nlev, nlat, nlon)` grid directly into a pre-allocated Fortran-order
-/// `(nlat, nlon)` uninitialized output buffer.
-pub fn dcape_grid_into_uninit(
-    nlev: usize,
-    nlat: usize,
-    nlon: usize,
-    pressure: GridInput3D<'_>,
-    temperature: GridInput3D<'_>,
-    dewpoint: GridInput3D<'_>,
-    out: &mut [MaybeUninit<f64>],
-) -> Result<(), String> {
-    dcape_grid_impl(
-        nlev,
-        nlat,
-        nlon,
-        pressure.into(),
-        temperature,
-        dewpoint,
-        OutputOrder::Fortran,
-        out,
-    )
-}
-
 /// Compute DCAPE grid with optional 1D shared pressure and C/Fortran output order.
 #[allow(clippy::too_many_arguments)]
 pub fn dcape_grid_with_order(
@@ -1072,31 +1049,35 @@ mod tests {
         let expected = dcape_profile(&p, &t, &td).unwrap();
 
         let mut out_f = vec![MaybeUninit::<f64>::uninit(); ncols];
-        dcape_grid_into_uninit(
+        dcape_grid_with_order(
             nlev,
             nlat,
             nlon,
+            None,
             GridInput3D::Fortran(&p_f),
             GridInput3D::Fortran(&t_f),
             GridInput3D::Fortran(&td_f),
+            false,
             &mut out_f,
         )
         .unwrap();
 
         let mut out_c = vec![MaybeUninit::<f64>::uninit(); ncols];
-        dcape_grid_into_uninit(
+        dcape_grid_with_order(
             nlev,
             nlat,
             nlon,
+            None,
             GridInput3D::COrder(&p_c),
             GridInput3D::COrder(&t_c),
             GridInput3D::COrder(&td_c),
+            false,
             &mut out_c,
         )
         .unwrap();
 
         for idx in 0..ncols {
-            // SAFETY: `dcape_grid_into_uninit` initialized all `ncols` entries in both buffers.
+            // SAFETY: `dcape_grid_with_order` initialized all `ncols` entries in both buffers.
             let (vf, vc) = unsafe { (out_f[idx].assume_init(), out_c[idx].assume_init()) };
             assert!((vf - expected).abs() < 1e-12);
             assert!((vc - expected).abs() < 1e-12);

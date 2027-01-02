@@ -120,13 +120,15 @@ fn grid_fortran_corder_and_parallel_parity() {
     let mut cin_f = vec![MaybeUninit::<f64>::uninit(); ncols];
     let mut lfc_f = vec![MaybeUninit::<f64>::uninit(); ncols];
     let mut el_f = vec![MaybeUninit::<f64>::uninit(); ncols];
-    cape_grid_into_uninit(
+    cape_grid_with_order(
         nlev,
         nlat,
         nlon,
+        None,
         GridInput3D::Fortran(&p_f),
         GridInput3D::Fortran(&t_f),
         GridInput3D::Fortran(&td_f),
+        false,
         &mut cape_f,
         &mut cin_f,
         &mut lfc_f,
@@ -138,13 +140,15 @@ fn grid_fortran_corder_and_parallel_parity() {
     let mut cin_c = vec![MaybeUninit::<f64>::uninit(); ncols];
     let mut lfc_c = vec![MaybeUninit::<f64>::uninit(); ncols];
     let mut el_c = vec![MaybeUninit::<f64>::uninit(); ncols];
-    cape_grid_into_uninit(
+    cape_grid_with_order(
         nlev,
         nlat,
         nlon,
+        None,
         GridInput3D::COrder(&p_c),
         GridInput3D::COrder(&t_c),
         GridInput3D::COrder(&td_c),
+        false,
         &mut cape_c,
         &mut cin_c,
         &mut lfc_c,
@@ -153,7 +157,7 @@ fn grid_fortran_corder_and_parallel_parity() {
     .unwrap();
 
     for idx in 0..ncols {
-        // SAFETY: `cape_grid_into_uninit` initialized all `ncols` elements of both buffers.
+        // SAFETY: `cape_grid_with_order` initialized all `ncols` elements of both buffers.
         let (cf, cc) = unsafe { (cape_f[idx].assume_init(), cape_c[idx].assume_init()) };
         assert!((cf - prof.cape).abs() < 1e-12);
         assert!((cc - prof.cape).abs() < 1e-12);
@@ -280,13 +284,15 @@ fn shared_pressure_fast_math_and_layout_parity() {
     let mut cin_f = vec![MaybeUninit::<f64>::uninit(); ncols];
     let mut lfc_f = vec![MaybeUninit::<f64>::uninit(); ncols];
     let mut el_f = vec![MaybeUninit::<f64>::uninit(); ncols];
-    cape_grid_into_uninit(
+    cape_grid_with_order(
         nlev,
         nlat,
         nlon,
+        None,
         GridInput3D::Fortran(&p_f),
         GridInput3D::Fortran(&t_f),
         GridInput3D::Fortran(&td_f),
+        false,
         &mut cape_f,
         &mut cin_f,
         &mut lfc_f,
@@ -318,14 +324,16 @@ fn shared_pressure_fast_math_and_layout_parity() {
     let mut mu_cin_f = vec![MaybeUninit::<f64>::uninit(); ncols];
     let mut mu_lfc_f = vec![MaybeUninit::<f64>::uninit(); ncols];
     let mut mu_el_f = vec![MaybeUninit::<f64>::uninit(); ncols];
-    mucape_grid_into_uninit(
+    mucape_grid_with_order(
         nlev,
         nlat,
         nlon,
+        None,
         GridInput3D::Fortran(&p_f),
         GridInput3D::Fortran(&t_f),
         GridInput3D::Fortran(&td_f),
         300.0,
+        false,
         &mut mu_f,
         &mut mu_cin_f,
         &mut mu_lfc_f,
@@ -450,13 +458,15 @@ fn shared_pressure_fast_math_and_layout_parity() {
     let p_rev_f: Vec<f64> = (0..ncols).flat_map(|_| p_rev.iter().copied()).collect();
     let t_rev_f: Vec<f64> = (0..ncols).flat_map(|_| t_rev.iter().copied()).collect();
     let td_rev_f: Vec<f64> = (0..ncols).flat_map(|_| td_rev.iter().copied()).collect();
-    cape_grid_into_uninit(
+    cape_grid_with_order(
         nlev,
         nlat,
         nlon,
+        None,
         GridInput3D::Fortran(&p_rev_f),
         GridInput3D::Fortran(&t_rev_f),
         GridInput3D::Fortran(&td_rev_f),
+        false,
         &mut cape_f,
         &mut cin_f,
         &mut lfc_f,
@@ -464,7 +474,7 @@ fn shared_pressure_fast_math_and_layout_parity() {
     )
     .unwrap();
     let expected_cape = cape_profile(&p, &t, &td).unwrap();
-    // SAFETY: `cape_grid_into_uninit` initialized `cape_f[0]`.
+    // SAFETY: `cape_grid_with_order` initialized `cape_f[0]`.
     let rev_cape = unsafe { cape_f[0].assume_init() };
     assert!(
         (rev_cape - expected_cape.cape).abs() <= 1e-12 + 1e-12 * expected_cape.cape.abs(),
