@@ -35,13 +35,17 @@ pub(crate) fn par_for_each_index(len: usize, f: &(dyn Fn(usize) + Sync)) {
         }
         return;
     }
+    let batch = (len / (n_workers * 8)).max(1);
     let next = AtomicUsize::new(0);
     par_run_workers(n_workers, &|| loop {
-        let idx = next.fetch_add(1, Ordering::Relaxed);
-        if idx >= len {
+        let start = next.fetch_add(batch, Ordering::Relaxed);
+        if start >= len {
             break;
         }
-        f(idx);
+        let end = start.saturating_add(batch).min(len);
+        for idx in start..end {
+            f(idx);
+        }
     });
 }
 

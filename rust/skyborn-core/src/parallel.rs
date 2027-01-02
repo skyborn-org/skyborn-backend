@@ -32,6 +32,11 @@ pub fn par_run_workers(n_workers: usize, worker: &(dyn Fn() + Sync)) {
     });
 }
 
+#[inline]
+fn claim_batch(len: usize, n_workers: usize) -> usize {
+    (len / (n_workers * 8)).max(1)
+}
+
 /// Invoke `f(idx)` for every `idx` in `0..len` using lock-free dynamic scheduling.
 ///
 /// Each index in `0..len` is guaranteed to be visited strictly once.
@@ -51,13 +56,17 @@ pub fn par_for_each_index(len: usize, f: &(dyn Fn(usize) + Sync)) {
         }
         return;
     }
+    let batch = claim_batch(len, n_workers);
     let next = AtomicUsize::new(0);
     par_run_workers(n_workers, &|| loop {
-        let idx = next.fetch_add(1, Ordering::Relaxed);
-        if idx >= len {
+        let start = next.fetch_add(batch, Ordering::Relaxed);
+        if start >= len {
             break;
         }
-        f(idx);
+        let end = start.saturating_add(batch).min(len);
+        for idx in start..end {
+            f(idx);
+        }
     });
 }
 
@@ -98,20 +107,27 @@ where
         }
         return;
     }
+    let batch = claim_batch(len, n_workers);
     let next = AtomicUsize::new(0);
     par_run_workers(n_workers, &|| {
-        let first = next.fetch_add(1, Ordering::Relaxed);
+        let first = next.fetch_add(batch, Ordering::Relaxed);
         if first >= len {
             return;
         }
         let mut scratch = init();
-        body(&mut scratch, first);
+        let first_end = first.saturating_add(batch).min(len);
+        for idx in first..first_end {
+            body(&mut scratch, idx);
+        }
         loop {
-            let idx = next.fetch_add(1, Ordering::Relaxed);
-            if idx >= len {
+            let start = next.fetch_add(batch, Ordering::Relaxed);
+            if start >= len {
                 break;
             }
-            body(&mut scratch, idx);
+            let end = start.saturating_add(batch).min(len);
+            for idx in start..end {
+                body(&mut scratch, idx);
+            }
         }
     });
 }
