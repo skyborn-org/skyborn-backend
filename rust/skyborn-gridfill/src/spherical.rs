@@ -785,7 +785,7 @@ impl SphericalGridFillPlan {
         let global_mean = global_valid_mean(&ws.work, &self.mask);
         let fallback = match init_mode {
             InitMode::Constant(v) => v,
-            InitMode::ZonalMean | InitMode::ZonalLinear => global_mean,
+            InitMode::GlobalMean | InitMode::ZonalMean | InitMode::ZonalLinear => global_mean,
         };
         for j in 0..self.nlat {
             let s = j * self.nlon;

@@ -113,6 +113,8 @@ impl GridFillFloat for f64 {
 pub enum InitMode {
     /// Fill missing cells with a constant (default `0.0`).
     Constant(f64),
+    /// Fill missing cells with the slice's global mean of unmasked finite values (or `0.0` if none exist).
+    GlobalMean,
     /// Fill missing cells on each latitude ring with that ring's valid mean.
     #[default]
     ZonalMean,
@@ -261,8 +263,8 @@ impl GridFillInfo {
     }
 }
 
-/// Compute initial-guess ring fill in cyclic or bounded mode (`ZonalMean`, `ZonalLinear`, or `Constant`)
-/// for a single slice of contiguous rings.
+/// Compute initial-guess ring fill in cyclic or bounded mode (`ZonalMean`, `GlobalMean`,
+/// `ZonalLinear`, or `Constant`) for a single slice of contiguous rings.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn initialize_ring_values(
     ring: &mut [f64],
@@ -369,6 +371,13 @@ pub(crate) fn initialize_ring_values(
                         *cell = (njj as f64) * slope + base;
                         njj += 1;
                     }
+                }
+            }
+        }
+        InitMode::GlobalMean => {
+            for (dst, &m) in ring.iter_mut().zip(mask.iter()) {
+                if m != 0 {
+                    *dst = fallback_val;
                 }
             }
         }
@@ -1475,5 +1484,245 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn global_mean_poisson_batch_bit_exact_and_edge_cases() {
+        use crate::poisson::{poisson_fill_corder, PoissonOptions};
+
+        let nlat = 32_usize;
+        let nlon = 64_usize;
+        let plane = nlat * nlon;
+        let mut mask = vec![0_i32; plane];
+        for j in 6..18 {
+            for i in 10..24 {
+                mask[j * nlon + i] = 1;
+            }
+        }
+        // Full-row missing band to verify GlobalMean differs from ZonalMean fallback.
+        mask[0..nlon].fill(1);
+
+        let opts = PoissonOptions {
+            relaxc: 0.6,
+            tolerance: 1e-6,
+            itermax: 80,
+            cyclic: true,
+            init_mode: InitMode::GlobalMean,
+        };
+
+        // nt = 10 -> 20_480 >= PAR_WORK_THRESHOLD, exercising 4-wide SIMD + Rayon + remainder.
+        let nt = 10_usize;
+        let mut base = vec![0.0_f64; nt * plane];
+        for k in 0..nt {
+            let offset = 100.0 + 17.5 * (k as f64);
+            for j in 0..nlat {
+                for i in 0..nlon {
+                    let idx = j * nlon + i;
+                    base[k * plane + idx] = if mask[idx] != 0 {
+                        f64::NAN
+                    } else {
+                        offset + 5.0 * ((j as f64) * 0.1).sin() + 2.0 * ((i as f64) * 0.1).cos()
+                    };
+                }
+            }
+        }
+
+        let mut batch = base.clone();
+        let (ni_b, rm_b) =
+            poisson_fill_corder(&mut batch, Some(&mask), nt, nlat, nlon, &opts).unwrap();
+
+        for k in 0..nt {
+            let s = k * plane;
+            let e = s + plane;
+            let mut single = base[s..e].to_vec();
+            let (ni_s, rm_s) =
+                poisson_fill_corder(&mut single, Some(&mask), 1, nlat, nlon, &opts).unwrap();
+            assert_eq!(ni_b[k], ni_s[0]);
+            assert_eq!(rm_b[k].to_bits(), rm_s[0].to_bits());
+
+            let mean_k = crate::global_valid_mean(&base[s..e], &mask);
+            let mut const_ref = base[s..e].to_vec();
+            let const_opts = PoissonOptions {
+                init_mode: InitMode::Constant(mean_k),
+                ..opts
+            };
+            let (ni_c, rm_c) =
+                poisson_fill_corder(&mut const_ref, Some(&mask), 1, nlat, nlon, &const_opts)
+                    .unwrap();
+            assert_eq!(ni_b[k], ni_c[0]);
+            assert_eq!(rm_b[k].to_bits(), rm_c[0].to_bits());
+            for idx in 0..plane {
+                assert_eq!(batch[s + idx].to_bits(), single[idx].to_bits());
+                assert_eq!(batch[s + idx].to_bits(), const_ref[idx].to_bits());
+            }
+        }
+
+        // f32 batch equivalence between nt=1 and nt=6 (widens to f64 before mean accumulation).
+        let nt_f32 = 6_usize;
+        let base_f32: Vec<f32> = base[..nt_f32 * plane].iter().map(|&v| v as f32).collect();
+        let mut batch_f32 = base_f32.clone();
+        let (ni_b32, rm_b32) =
+            poisson_fill_corder(&mut batch_f32, Some(&mask), nt_f32, nlat, nlon, &opts).unwrap();
+        for k in 0..nt_f32 {
+            let s = k * plane;
+            let e = s + plane;
+            let mut single_f32 = base_f32[s..e].to_vec();
+            let (ni_s32, rm_s32) =
+                poisson_fill_corder(&mut single_f32, Some(&mask), 1, nlat, nlon, &opts).unwrap();
+            assert_eq!(ni_b32[k], ni_s32[0]);
+            assert_eq!(rm_b32[k].to_bits(), rm_s32[0].to_bits());
+            for idx in 0..plane {
+                assert_eq!(batch_f32[s + idx].to_bits(), single_f32[idx].to_bits());
+            }
+        }
+
+        // Varying masks including an all-masked slice -> all-masked fills with 0.0.
+        let mut varying_masks = vec![0_i32; 2 * plane];
+        varying_masks[..plane].copy_from_slice(&mask);
+        varying_masks[plane..].fill(1);
+        let mut var_grids = base[..2 * plane].to_vec();
+        var_grids[plane..].fill(f64::NAN);
+        poisson_fill_corder(&mut var_grids, Some(&varying_masks), 2, nlat, nlon, &opts).unwrap();
+        assert!(var_grids[plane..].iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn global_mean_spherical_and_reduced_bit_exact_and_edge_cases() {
+        let nlat = 24_usize;
+        let nlon = 48_usize;
+        let plane = nlat * nlon;
+        let colat: Vec<f64> = (0..nlat)
+            .map(|j| PI * (j as f64 + 0.5) / (nlat as f64))
+            .collect();
+        let mut mask = vec![0_i32; plane];
+        for j in 5..15 {
+            for i in 8..22 {
+                mask[j * nlon + i] = 1;
+            }
+        }
+        let plan = SphericalGridFillPlan::new(nlat, nlon, &colat, &mask).unwrap();
+        let opts = GridFillOptions {
+            method: FillMethod::Harmonic,
+            init_mode: InitMode::GlobalMean,
+            tol: ToleranceSpec::Relative(1e-7),
+            max_iter: MaxIterSpec::Fixed(60),
+            omega: None,
+        };
+
+        // nt = 16 -> 18_432 >= PAR_WORK_THRESHOLD (parallel Rayon batch).
+        let nt = 16_usize;
+        let mut base = vec![0.0_f64; nt * plane];
+        for k in 0..nt {
+            for j in 0..nlat {
+                let th = colat[j];
+                for i in 0..nlon {
+                    let lon = 2.0 * PI * (i as f64) / (nlon as f64);
+                    let idx = j * nlon + i;
+                    base[k * plane + idx] = if mask[idx] != 0 {
+                        f64::NAN
+                    } else {
+                        200.0 + 11.0 * (k as f64) + 6.0 * th.sin() * lon.cos()
+                    };
+                }
+            }
+        }
+
+        let mut batch = base.clone();
+        let batch_infos = plan.fill_batch(&mut batch, nt, &opts).unwrap();
+        for (k, binfo) in batch_infos.iter().enumerate() {
+            let s = k * plane;
+            let e = s + plane;
+            let mut single = base[s..e].to_vec();
+            let sinfo = plan.fill_slice(&mut single, &opts).unwrap();
+            assert_eq!(*binfo, sinfo);
+
+            let mean_k = crate::global_valid_mean(&base[s..e], &mask);
+            let mut const_ref = base[s..e].to_vec();
+            let const_opts = GridFillOptions {
+                init_mode: InitMode::Constant(mean_k),
+                ..opts
+            };
+            let cinfo = plan.fill_slice(&mut const_ref, &const_opts).unwrap();
+            assert_eq!(*binfo, cinfo);
+            for idx in 0..plane {
+                assert_eq!(batch[s + idx].to_bits(), single[idx].to_bits());
+                assert_eq!(batch[s + idx].to_bits(), const_ref[idx].to_bits());
+            }
+        }
+
+        // f32 spherical batch equivalence + all-masked spherical plan.
+        let mut batch_f32: Vec<f32> = base[..4 * plane].iter().map(|&v| v as f32).collect();
+        let ref_f32_src = batch_f32.clone();
+        let infos_f32 = plan.fill_batch(&mut batch_f32, 4, &opts).unwrap();
+        for (k, binfo) in infos_f32.iter().enumerate() {
+            let s = k * plane;
+            let e = s + plane;
+            let mut single_f32 = ref_f32_src[s..e].to_vec();
+            let sinfo = plan.fill_slice(&mut single_f32, &opts).unwrap();
+            assert_eq!(*binfo, sinfo);
+            for idx in 0..plane {
+                assert_eq!(batch_f32[s + idx].to_bits(), single_f32[idx].to_bits());
+            }
+        }
+        let all_masked = vec![1_i32; plane];
+        let all_masked_plan = SphericalGridFillPlan::new(nlat, nlon, &colat, &all_masked).unwrap();
+        let mut am_grid = vec![f64::NAN; 2 * plane];
+        all_masked_plan.fill_batch(&mut am_grid, 2, &opts).unwrap();
+        assert!(am_grid.iter().all(|&v| v == 0.0));
+
+        // Reduced Gaussian grid: nt=1 vs batched nt=16 + f32 + all-masked.
+        let pl: Vec<usize> = colat
+            .iter()
+            .map(|&th| ((48.0 * th.sin()).round() as usize).clamp(12, 48))
+            .collect();
+        let npoints: usize = pl.iter().sum();
+        let mut rmask = vec![0_i32; npoints];
+        for idx in (npoints / 4)..(npoints / 2) {
+            rmask[idx] = 1;
+        }
+        let rplan = ReducedGridFillPlan::new(&pl, &colat, &rmask).unwrap();
+        let nt_r = 16_usize;
+        let mut rbase = vec![0.0_f64; nt_r * npoints];
+        for k in 0..nt_r {
+            for idx in 0..npoints {
+                rbase[k * npoints + idx] = if rmask[idx] != 0 {
+                    f64::NAN
+                } else {
+                    150.0 + 7.5 * (k as f64) + ((idx % 17) as f64)
+                };
+            }
+        }
+        let mut rbatch = rbase.clone();
+        let rinfos = rplan.fill_batch(&mut rbatch, nt_r, &opts).unwrap();
+        for (k, binfo) in rinfos.iter().enumerate() {
+            let s = k * npoints;
+            let e = s + npoints;
+            let mut single = rbase[s..e].to_vec();
+            let sinfo = rplan.fill_slice(&mut single, &opts).unwrap();
+            assert_eq!(*binfo, sinfo);
+            for idx in 0..npoints {
+                assert_eq!(rbatch[s + idx].to_bits(), single[idx].to_bits());
+            }
+        }
+
+        let mut rbatch_f32: Vec<f32> = rbase[..4 * npoints].iter().map(|&v| v as f32).collect();
+        let rsrc_f32 = rbatch_f32.clone();
+        let rinfos_f32 = rplan.fill_batch(&mut rbatch_f32, 4, &opts).unwrap();
+        for (k, binfo) in rinfos_f32.iter().enumerate() {
+            let s = k * npoints;
+            let e = s + npoints;
+            let mut single_f32 = rsrc_f32[s..e].to_vec();
+            let sinfo = rplan.fill_slice(&mut single_f32, &opts).unwrap();
+            assert_eq!(*binfo, sinfo);
+            for idx in 0..npoints {
+                assert_eq!(rbatch_f32[s + idx].to_bits(), single_f32[idx].to_bits());
+            }
+        }
+
+        let all_rmasked = vec![1_i32; npoints];
+        let all_rplan = ReducedGridFillPlan::new(&pl, &colat, &all_rmasked).unwrap();
+        let mut am_rgrid = vec![f64::NAN; 2 * npoints];
+        all_rplan.fill_batch(&mut am_rgrid, 2, &opts).unwrap();
+        assert!(am_rgrid.iter().all(|&v| v == 0.0));
     }
 }
