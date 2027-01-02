@@ -473,6 +473,96 @@ fn trunc_offset_to_usize(val: f64, offset: isize, limit: usize) -> Option<usize>
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AxisOrder {
+    Ascending,
+    Descending,
+    NonMonotonic,
+}
+
+fn classify_axis(axis: &[f64]) -> AxisOrder {
+    let Some((&first, rest)) = axis.split_first() else {
+        return AxisOrder::Ascending;
+    };
+    if first.is_nan() {
+        return AxisOrder::NonMonotonic;
+    }
+    let mut non_decreasing = true;
+    let mut non_increasing = true;
+    let mut prev = first;
+    for &cur in rest {
+        if cur.is_nan() {
+            return AxisOrder::NonMonotonic;
+        }
+        if cur < prev {
+            non_decreasing = false;
+        }
+        if cur > prev {
+            non_increasing = false;
+        }
+        if !non_decreasing && !non_increasing {
+            return AxisOrder::NonMonotonic;
+        }
+        prev = cur;
+    }
+    if non_decreasing {
+        AxisOrder::Ascending
+    } else if non_increasing {
+        AxisOrder::Descending
+    } else {
+        AxisOrder::NonMonotonic
+    }
+}
+
+#[inline]
+fn find_exact_axis(axis: &[f64], order: AxisOrder, val: f64) -> Option<usize> {
+    match order {
+        AxisOrder::Ascending => {
+            let idx = axis.partition_point(|&v| v < val);
+            (idx < axis.len() && axis[idx] == val).then_some(idx)
+        }
+        AxisOrder::Descending => {
+            let idx = axis.partition_point(|&v| v > val);
+            (idx < axis.len() && axis[idx] == val).then_some(idx)
+        }
+        AxisOrder::NonMonotonic => axis.iter().position(|&v| v == val),
+    }
+}
+
+#[inline]
+fn find_interval_axis(axis: &[f64], order: AxisOrder, val: f64) -> Option<usize> {
+    let len = axis.len();
+    if len < 2 {
+        return None;
+    }
+    match order {
+        AxisOrder::Ascending => {
+            if !(val >= axis[0] && val < axis[len - 1]) {
+                return None;
+            }
+            let hi = axis.partition_point(|&v| v <= val);
+            debug_assert!(hi >= 1 && hi < len);
+            Some(hi - 1)
+        }
+        AxisOrder::Descending => None,
+        AxisOrder::NonMonotonic => (0..len - 1).find(|&i| val >= axis[i] && val < axis[i + 1]),
+    }
+}
+
+#[inline]
+fn nearest_interval_axis(axis: &[f64], order: AxisOrder, val: f64) -> Option<(usize, f64)> {
+    let i = find_interval_axis(axis, order, val)?;
+    let loc_d = val - axis[i];
+    let slp = loc_d / (axis[i + 1] - axis[i]);
+    let pos = ((i + 1) as f64) + slp;
+    let idx = (pos.round() as isize) - 1;
+    if idx >= 0 && idx < axis.len() as isize {
+        Some((idx as usize, slp))
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn trip2grd2_core_into<S: F64OutSlot>(
     x: &[f64],
@@ -506,6 +596,12 @@ fn trip2grd2_core_into<S: F64OutSlot>(
         0.0
     };
 
+    let (x_order, y_order) = if mflag && nflag {
+        (AxisOrder::NonMonotonic, AxisOrder::NonMonotonic)
+    } else {
+        (classify_axis(gxout), classify_axis(gyout))
+    };
+
     let mut dout = vec![1.0e20_f64; mx * ny];
     fill_slice_val(gout, zmsg);
 
@@ -525,16 +621,9 @@ fn trip2grd2_core_into<S: F64OutSlot>(
             }
             None
         } else {
-            for (n, &gyn) in gyout.iter().enumerate() {
-                if yk == gyn {
-                    for (m, &gxm) in gxout.iter().enumerate() {
-                        if xk == gxm {
-                            return Some(m + n * mx);
-                        }
-                    }
-                }
-            }
-            None
+            let n = find_exact_axis(gyout, y_order, yk)?;
+            let m = find_exact_axis(gxout, x_order, xk)?;
+            Some(m + n * mx)
         }
     };
 
@@ -603,21 +692,11 @@ fn trip2grd2_core_into<S: F64OutSlot>(
             } else {
                 None
             }
+        } else if let Some((idx, slp)) = nearest_interval_axis(gyout, y_order, yk) {
+            slpy = slp;
+            Some(idx)
         } else {
-            let mut found = None;
-            for n in 0..ny - 1 {
-                if yk >= gyout[n] && yk < gyout[n + 1] {
-                    let loc_dy = yk - gyout[n];
-                    slpy = loc_dy / (gyout[n + 1] - gyout[n]);
-                    let yy = ((n + 1) as f64) + slpy;
-                    let idx = (yy.round() as isize) - 1;
-                    if idx >= 0 && idx < ny as isize {
-                        found = Some(idx as usize);
-                    }
-                    break;
-                }
-            }
-            found
+            None
         };
 
         let mut slpx = 0.0_f64;
@@ -627,21 +706,11 @@ fn trip2grd2_core_into<S: F64OutSlot>(
             } else {
                 None
             }
+        } else if let Some((idx, slp)) = nearest_interval_axis(gxout, x_order, xk) {
+            slpx = slp;
+            Some(idx)
         } else {
-            let mut found = None;
-            for m in 0..mx - 1 {
-                if xk >= gxout[m] && xk < gxout[m + 1] {
-                    let loc_dx = xk - gxout[m];
-                    slpx = loc_dx / (gxout[m + 1] - gxout[m]);
-                    let xx = ((m + 1) as f64) + slpx;
-                    let idx = (xx.round() as isize) - 1;
-                    if idx >= 0 && idx < mx as isize {
-                        found = Some(idx as usize);
-                    }
-                    break;
-                }
-            }
-            found
+            None
         };
 
         let (Some(mm), Some(nn)) = (mm_opt, nn_opt) else {
@@ -835,6 +904,12 @@ fn trip2grd3_core_into<S: F64OutSlot>(
         0.0
     };
 
+    let (x_order, y_order) = if mflag && nflag {
+        (AxisOrder::NonMonotonic, AxisOrder::NonMonotonic)
+    } else {
+        (classify_axis(gxout), classify_axis(gyout))
+    };
+
     let mut dout = vec![1.0e20_f64; mx * ny];
     let mut gvals = vec![zmsg; mx * ny];
 
@@ -856,19 +931,12 @@ fn trip2grd3_core_into<S: F64OutSlot>(
                     }
                 }
             }
-        } else {
-            'outer: for (n, &gyn) in gyout.iter().enumerate() {
-                if yk == gyn {
-                    for (m, &gxm) in gxout.iter().enumerate() {
-                        if xk == gxm {
-                            let cell = m + n * mx;
-                            gvals[cell] = z[k];
-                            dout[cell] = 0.0;
-                            ksum += 1;
-                            break 'outer;
-                        }
-                    }
-                }
+        } else if let Some(n) = find_exact_axis(gyout, y_order, yk) {
+            if let Some(m) = find_exact_axis(gxout, x_order, xk) {
+                let cell = m + n * mx;
+                gvals[cell] = z[k];
+                dout[cell] = 0.0;
+                ksum += 1;
             }
         }
     }
@@ -1393,6 +1461,12 @@ impl TripleGridPlan {
             0.0
         };
 
+        let (x_order, y_order) = if mflag && nflag {
+            (AxisOrder::NonMonotonic, AxisOrder::NonMonotonic)
+        } else {
+            (classify_axis(gxout), classify_axis(gyout))
+        };
+
         let cell_idx = |m: usize, n: usize| -> usize {
             if c_order_cells {
                 m * ny + n
@@ -1416,16 +1490,13 @@ impl TripleGridPlan {
                     }
                 }
                 usize::MAX
-            } else {
-                for (n, &gyn) in gyout.iter().enumerate() {
-                    if yk == gyn {
-                        for (m, &gxm) in gxout.iter().enumerate() {
-                            if xk == gxm {
-                                return cell_idx(m, n);
-                            }
-                        }
-                    }
+            } else if let Some(n) = find_exact_axis(gyout, y_order, yk) {
+                if let Some(m) = find_exact_axis(gxout, x_order, xk) {
+                    cell_idx(m, n)
+                } else {
+                    usize::MAX
                 }
+            } else {
                 usize::MAX
             }
         };
@@ -1452,21 +1523,11 @@ impl TripleGridPlan {
                 } else {
                     None
                 }
+            } else if let Some((idx, slp)) = nearest_interval_axis(gyout, y_order, yk) {
+                slpy = slp;
+                Some(idx)
             } else {
-                let mut found = None;
-                for n in 0..ny - 1 {
-                    if yk >= gyout[n] && yk < gyout[n + 1] {
-                        let loc_dy = yk - gyout[n];
-                        slpy = loc_dy / (gyout[n + 1] - gyout[n]);
-                        let yy = ((n + 1) as f64) + slpy;
-                        let idx = (yy.round() as isize) - 1;
-                        if idx >= 0 && idx < ny as isize {
-                            found = Some(idx as usize);
-                        }
-                        break;
-                    }
-                }
-                found
+                None
             };
 
             let mut slpx = 0.0_f64;
@@ -1476,21 +1537,11 @@ impl TripleGridPlan {
                 } else {
                     None
                 }
+            } else if let Some((idx, slp)) = nearest_interval_axis(gxout, x_order, xk) {
+                slpx = slp;
+                Some(idx)
             } else {
-                let mut found = None;
-                for m in 0..mx - 1 {
-                    if xk >= gxout[m] && xk < gxout[m + 1] {
-                        let loc_dx = xk - gxout[m];
-                        slpx = loc_dx / (gxout[m + 1] - gxout[m]);
-                        let xx = ((m + 1) as f64) + slpx;
-                        let idx = (xx.round() as isize) - 1;
-                        if idx >= 0 && idx < mx as isize {
-                            found = Some(idx as usize);
-                        }
-                        break;
-                    }
-                }
-                found
+                None
             };
 
             let (Some(mm), Some(nn)) = (mm_opt, nn_opt) else {
@@ -2383,5 +2434,393 @@ mod tests {
             dt_geo.as_secs_f64() * 1e3,
             dt_euc.as_secs_f64() * 1e3
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trip2grd2_linear_oracle(
+        x: &[f64],
+        y: &[f64],
+        z: &[f64],
+        zmsg: f64,
+        gxout: &[f64],
+        gyout: &[f64],
+        mflag: bool,
+        nflag: bool,
+        method: i32,
+        ddcrit: f64,
+    ) -> (Vec<f64>, i32) {
+        let kpts = x.len();
+        let mx = gxout.len();
+        let ny = gyout.len();
+        let dx = if mx >= 3 {
+            (gxout[2] - gxout[1]).abs()
+        } else if mx == 2 {
+            (gxout[1] - gxout[0]).abs()
+        } else {
+            0.0
+        };
+        let dy = if ny >= 3 {
+            (gyout[2] - gyout[1]).abs()
+        } else if ny == 2 {
+            (gyout[1] - gyout[0]).abs()
+        } else {
+            0.0
+        };
+        let mut dout = vec![1.0e20_f64; mx * ny];
+        let mut gout = vec![zmsg; mx * ny];
+        let mut ksum = 0usize;
+        for k in 0..kpts {
+            let (xk, yk) = (x[k], y[k]);
+            let hit = if mflag && nflag {
+                if dx > 0.0 && dy > 0.0 {
+                    round_f64_to_isize((xk - gxout[0]) / dx, mx)
+                        .zip(round_f64_to_isize((yk - gyout[0]) / dy, ny))
+                        .and_then(|(mm, nn)| {
+                            (xk == gxout[mm] && yk == gyout[nn]).then_some(mm + nn * mx)
+                        })
+                } else {
+                    None
+                }
+            } else {
+                gyout
+                    .iter()
+                    .position(|&v| yk == v)
+                    .and_then(|n| gxout.iter().position(|&v| xk == v).map(|m| m + n * mx))
+            };
+            if let Some(cell) = hit {
+                gout[cell] = z[k];
+                dout[cell] = 0.0;
+                ksum += 1;
+            }
+        }
+        if ksum == kpts {
+            return (gout, -1);
+        }
+        let re = 6371.2200_f64;
+        let rad = 4.0_f64 * 1.0_f64.atan() / 180.0_f64;
+        for k in 0..kpts {
+            let (xk, yk) = (x[k], y[k]);
+            let mut slpy = 0.0_f64;
+            let nn_opt = if nflag {
+                (dy > 0.0)
+                    .then(|| trunc_offset_to_usize((yk - gyout[0]) / dy, 1, ny))
+                    .flatten()
+            } else {
+                (0..ny - 1)
+                    .find(|&n| yk >= gyout[n] && yk < gyout[n + 1])
+                    .and_then(|n| {
+                        slpy = (yk - gyout[n]) / (gyout[n + 1] - gyout[n]);
+                        let idx = ((((n + 1) as f64) + slpy).round() as isize) - 1;
+                        (idx >= 0 && idx < ny as isize).then_some(idx as usize)
+                    })
+            };
+            let mut slpx = 0.0_f64;
+            let mm_opt = if mflag {
+                (dx > 0.0)
+                    .then(|| trunc_offset_to_usize((xk - gxout[0]) / dx, 1, mx))
+                    .flatten()
+            } else {
+                (0..mx - 1)
+                    .find(|&m| xk >= gxout[m] && xk < gxout[m + 1])
+                    .and_then(|m| {
+                        slpx = (xk - gxout[m]) / (gxout[m + 1] - gxout[m]);
+                        let idx = ((((m + 1) as f64) + slpx).round() as isize) - 1;
+                        (idx >= 0 && idx < mx as isize).then_some(idx as usize)
+                    })
+            };
+            let (Some(mm), Some(nn)) = (mm_opt, nn_opt) else {
+                continue;
+            };
+            let dd = if method == 0 {
+                (slpx * slpx + slpy * slpy).sqrt()
+            } else {
+                let (sin_ylat, cos_ylat) = (yk * rad).sin_cos();
+                let atmp = (sin_ylat * (gxout[mm] * rad).sin()
+                    + cos_ylat * (gyout[nn] * rad).cos() * ((xk - gxout[mm]) * rad).cos())
+                .clamp(-1.0, 1.0);
+                atmp.acos() * re
+            };
+            let cell = mm + nn * mx;
+            if dd < dout[cell] && dd < ddcrit {
+                gout[cell] = z[k];
+                dout[cell] = dd;
+            }
+        }
+        (gout, 0)
+    }
+
+    #[test]
+    fn axis_order_and_binary_search_helpers_match_linear_scan() {
+        let cases: &[(&str, &[f64], AxisOrder)] = &[
+            ("empty", &[], AxisOrder::Ascending),
+            ("single", &[4.0], AxisOrder::Ascending),
+            ("single_nan", &[f64::NAN], AxisOrder::NonMonotonic),
+            ("all_equal", &[2.0, 2.0, 2.0], AxisOrder::Ascending),
+            ("asc", &[-5.0, -1.0, 0.0, 2.5, 10.0], AxisOrder::Ascending),
+            (
+                "asc_dups",
+                &[-2.0, 1.0, 1.0, 1.0, 4.0, 4.0],
+                AxisOrder::Ascending,
+            ),
+            ("desc", &[10.0, 5.0, 2.0, -1.0], AxisOrder::Descending),
+            (
+                "desc_dups",
+                &[10.0, 5.0, 5.0, 5.0, 1.0],
+                AxisOrder::Descending,
+            ),
+            ("non_mono", &[0.0, 3.0, 1.0, 4.0], AxisOrder::NonMonotonic),
+            (
+                "nan_mid",
+                &[0.0, 1.0, f64::NAN, 3.0],
+                AxisOrder::NonMonotonic,
+            ),
+            (
+                "infs",
+                &[f64::NEG_INFINITY, -0.0, 0.0, f64::INFINITY],
+                AxisOrder::Ascending,
+            ),
+        ];
+        let queries = [
+            f64::NEG_INFINITY,
+            -10.0,
+            -5.0,
+            -2.0,
+            -1.0,
+            -0.5,
+            -0.0,
+            0.0,
+            1.0,
+            2.0,
+            2.5,
+            3.0,
+            4.0,
+            5.0,
+            9.9,
+            10.0,
+            15.0,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        for &(name, axis, expected_order) in cases {
+            let order = classify_axis(axis);
+            assert_eq!(order, expected_order, "classify_axis failed for {name}");
+            for &q in &queries {
+                let want_exact = axis.iter().position(|&v| v == q);
+                let got_exact = find_exact_axis(axis, order, q);
+                assert_eq!(
+                    got_exact, want_exact,
+                    "find_exact_axis mismatch on {name} for q={q}"
+                );
+                let want_interval = if axis.len() >= 2 {
+                    (0..axis.len() - 1).find(|&i| q >= axis[i] && q < axis[i + 1])
+                } else {
+                    None
+                };
+                let got_interval = find_interval_axis(axis, order, q);
+                assert_eq!(
+                    got_interval, want_interval,
+                    "find_interval_axis mismatch on {name} for q={q}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_uniform_and_edge_grids_match_linear_oracle_for_single_batch_and_loop_mode_1() {
+        let zmsg = -999.0;
+        let gx_uniform: Vec<f64> = (0..18).map(|i| (i as f64) * 20.0).collect();
+        let gy_gauss: Vec<f64> = (0..12)
+            .map(|j| {
+                let t = ((j as f64) + 0.5) / 12.0;
+                -90.0 * (std::f64::consts::PI * t).cos()
+            })
+            .collect();
+        let gx_stretched: Vec<f64> = (0..16)
+            .map(|i| {
+                let u = (i as f64) / 15.0;
+                360.0 * (0.65 * u + 0.35 * u * u)
+            })
+            .collect();
+        let gy_stretched: Vec<f64> = (0..11)
+            .map(|j| {
+                let v = (j as f64) / 10.0;
+                -85.0 + 170.0 * (0.55 * v + 0.45 * v * v)
+            })
+            .collect();
+        let gx_desc: Vec<f64> = (0..8).rev().map(|i| (i as f64) * 10.0).collect();
+        let gy_desc: Vec<f64> = (0..6).rev().map(|j| -50.0 + (j as f64) * 20.0).collect();
+        let gx_dups = vec![0.0, 5.0, 5.0, 5.0, 12.0, 20.0, 20.0];
+        let gy_dups = vec![-10.0, -10.0, 0.0, 3.0, 3.0, 15.0];
+        let gx_nan = vec![0.0, 5.0, f64::NAN, 15.0, 25.0];
+        let gy_nan = vec![-20.0, 0.0, 10.0, 20.0];
+        let gx_nonmono = vec![0.0, 10.0, 4.0, 12.0, 20.0];
+        let gy_nonmono = vec![-10.0, 5.0, -2.0, 8.0, 15.0];
+
+        let grid_cases: Vec<(&str, &[f64], &[f64], bool, bool)> = vec![
+            ("gaussian_lat", &gx_uniform, &gy_gauss, true, false),
+            ("stretched_2d", &gx_stretched, &gy_stretched, false, false),
+            ("descending", &gx_desc, &gy_desc, false, false),
+            ("duplicates", &gx_dups, &gy_dups, false, false),
+            ("nan_axis", &gx_nan, &gy_nan, false, false),
+            ("non_monotonic", &gx_nonmono, &gy_nonmono, false, false),
+        ];
+
+        for (name, gx, gy, mflag, nflag) in grid_cases {
+            let mx = gx.len();
+            let ny = gy.len();
+            // Build observations covering exact grid nodes, interval interiors, boundaries, and out-of-range.
+            let mut xi = Vec::new();
+            let mut yi = Vec::new();
+            let mut zi = Vec::new();
+            for n in 0..ny {
+                for m in 0..mx {
+                    if (m + n) % 3 == 0 {
+                        xi.push(gx[m]);
+                        yi.push(gy[n]);
+                        zi.push((m * 100 + n) as f64 + 1.0);
+                    }
+                    if m + 1 < mx && n + 1 < ny {
+                        let xm = 0.5 * (gx[m] + gx[m + 1]);
+                        let yn = 0.25 * gy[n] + 0.75 * gy[n + 1];
+                        xi.push(xm);
+                        yi.push(yn);
+                        zi.push((m * 10 + n) as f64 + 0.5);
+                    }
+                }
+            }
+            // Add an out-of-bounds observation and a missing-value observation.
+            xi.push(-500.0);
+            yi.push(500.0);
+            zi.push(777.0);
+            xi.push(gx[0]);
+            yi.push(gy[0]);
+            zi.push(zmsg);
+
+            // 1. Direct trip2grd2_core_into and trip2grd3_core_into parity against linear oracles.
+            let valid_x: Vec<f64> = xi
+                .iter()
+                .zip(zi.iter())
+                .filter(|(_, &zv)| zv != zmsg)
+                .map(|(&xv, _)| xv)
+                .collect();
+            let valid_y: Vec<f64> = yi
+                .iter()
+                .zip(zi.iter())
+                .filter(|(_, &zv)| zv != zmsg)
+                .map(|(&yv, _)| yv)
+                .collect();
+            let valid_z: Vec<f64> = zi.iter().copied().filter(|&zv| zv != zmsg).collect();
+
+            for method in [0, 1] {
+                let mut got2 = vec![0.0_f64; mx * ny];
+                let ier2 = trip2grd2_core_into(
+                    &valid_x, &valid_y, &valid_z, zmsg, gx, gy, mflag, nflag, method, 1.0e20,
+                    &mut got2,
+                );
+                let (want2, want_ier2) = trip2grd2_linear_oracle(
+                    &valid_x, &valid_y, &valid_z, zmsg, gx, gy, mflag, nflag, method, 1.0e20,
+                );
+                assert_eq!(ier2, want_ier2, "{name} trip2grd2 ier method={method}");
+                assert_f64_slice_bit_eq(
+                    &got2,
+                    &want2,
+                    &format!("{name} trip2grd2 method={method}"),
+                );
+
+                let mut got3 = vec![0.0_f64; mx * ny];
+                let ier3 = trip2grd3_core_into(
+                    &valid_x, &valid_y, &valid_z, zmsg, gx, gy, mflag, nflag, method, 500.0,
+                    &mut got3,
+                );
+                let (want3, want_ier3) = trip2grd3_brute_force_oracle(
+                    &valid_x, &valid_y, &valid_z, zmsg, gx, gy, mflag, nflag, method, 500.0,
+                );
+                assert_eq!(ier3, want_ier3, "{name} trip2grd3 ier method={method}");
+                assert_f64_slice_bit_eq(
+                    &got3,
+                    &want3,
+                    &format!("{name} trip2grd3 method={method}"),
+                );
+
+                // 2. End-to-end triple2grid1_into vs triple2grid1_batch_into_uninit
+                //    across domain > 0, domain == 0, and domain < 0 (triggers gbigx/gbigy).
+                for domain in [1.0_f64, 0.0_f64, -0.5_f64] {
+                    let mut single_out = vec![0.0_f64; mx * ny];
+                    triple2grid1_into(
+                        &xi,
+                        &yi,
+                        &zi,
+                        zmsg,
+                        gx,
+                        gy,
+                        domain,
+                        0,
+                        method,
+                        1.0e20,
+                        &mut single_out,
+                    )
+                    .unwrap();
+
+                    // Second batch slice has the out-of-bounds point masked out (kout == 0).
+                    let mut zi_in = zi.clone();
+                    let oob_idx = zi.len() - 2;
+                    zi_in[oob_idx] = zmsg;
+                    let mut single_in = vec![0.0_f64; mx * ny];
+                    triple2grid1_into(
+                        &xi,
+                        &yi,
+                        &zi_in,
+                        zmsg,
+                        gx,
+                        gy,
+                        domain,
+                        0,
+                        method,
+                        1.0e20,
+                        &mut single_in,
+                    )
+                    .unwrap();
+
+                    let mut zi_batch = Vec::with_capacity(2 * zi.len());
+                    zi_batch.extend_from_slice(&zi);
+                    zi_batch.extend_from_slice(&zi_in);
+                    let mut batch_out = vec![MaybeUninit::uninit(); 2 * mx * ny];
+                    triple2grid1_batch_into_uninit(
+                        &xi,
+                        &yi,
+                        &zi_batch,
+                        2,
+                        zmsg,
+                        gx,
+                        gy,
+                        domain,
+                        0,
+                        method,
+                        1.0e20,
+                        &mut batch_out,
+                    )
+                    .unwrap();
+
+                    for (b, expected_f) in [single_out.as_slice(), single_in.as_slice()]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        for m in 0..mx {
+                            for n in 0..ny {
+                                // SAFETY: `triple2grid1_batch_into_uninit` initializes all output elements.
+                                let got =
+                                    unsafe { batch_out[b * mx * ny + m * ny + n].assume_init() };
+                                let want = expected_f[n * mx + m];
+                                assert_eq!(
+                                    got.to_bits(),
+                                    want.to_bits(),
+                                    "{name} batch mismatch domain={domain} method={method} b={b} m={m} n={n}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
