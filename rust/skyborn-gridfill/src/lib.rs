@@ -399,17 +399,17 @@ pub(crate) fn global_valid_mean(grid: &[f64], mask: &[i32]) -> f64 {
     }
 }
 
-/// Compute per-ring latitude-aware zonal-mean background `u_bg(phi)`, falling back
-/// to `global_mean` on all-missing latitude rings.
+/// Compute per-ring latitude-aware zonal-mean background `u_bg(phi)` into `out`,
+/// falling back to `global_mean` on all-missing latitude rings.
 pub(crate) fn compute_zonal_background_regular(
     grid: &[f64],
     mask: &[i32],
     nlat: usize,
     nlon: usize,
     global_mean: f64,
-) -> Vec<f64> {
-    let mut u_bg = Vec::with_capacity(nlat);
-    for j in 0..nlat {
+    out: &mut [f64],
+) {
+    for (j, dst) in out.iter_mut().enumerate().take(nlat) {
         let off = j * nlon;
         let mut sum = 0.0_f64;
         let mut cnt = 0usize;
@@ -422,13 +422,12 @@ pub(crate) fn compute_zonal_background_regular(
                 cnt += 1;
             }
         }
-        u_bg.push(if cnt > 0 {
+        *dst = if cnt > 0 {
             sum / (cnt as f64)
         } else {
             global_mean
-        });
+        };
     }
-    u_bg
 }
 
 pub(crate) fn compute_zonal_background_reduced(
@@ -436,10 +435,10 @@ pub(crate) fn compute_zonal_background_reduced(
     mask: &[i32],
     offsets: &[usize],
     global_mean: f64,
-) -> Vec<f64> {
+    out: &mut [f64],
+) {
     let nlat = offsets.len() - 1;
-    let mut u_bg = Vec::with_capacity(nlat);
-    for j in 0..nlat {
+    for (j, dst) in out.iter_mut().enumerate().take(nlat) {
         let s = offsets[j];
         let e = offsets[j + 1];
         let mut sum = 0.0_f64;
@@ -450,13 +449,12 @@ pub(crate) fn compute_zonal_background_reduced(
                 cnt += 1;
             }
         }
-        u_bg.push(if cnt > 0 {
+        *dst = if cnt > 0 {
             sum / (cnt as f64)
         } else {
             global_mean
-        });
+        };
     }
-    u_bg
 }
 
 /// Conservative finite-volume ring metrics:
@@ -1262,5 +1260,220 @@ mod tests {
         .unwrap();
         assert_eq!(binfos.len(), 2);
         assert!(binfos.iter().all(|i| i.converged));
+    }
+
+    #[test]
+    fn spherical_batch_worker_reuse_exact_equivalence_all_methods_and_geometries() {
+        let methods = [
+            FillMethod::Harmonic,
+            FillMethod::Screened {
+                length_scale_rad: 0.25,
+            },
+            FillMethod::Biharmonic,
+            FillMethod::Blend {
+                alpha: 0.5,
+                length_scale_rad: 0.1,
+            },
+        ];
+
+        // (label, nlat, nlon, include_poles, nt_seq, nt_par)
+        let geometries = [
+            ("polar_even", 25_usize, 36_usize, true, 4_usize, 24_usize),
+            ("non_polar_even", 24, 36, false, 4, 24),
+            ("polar_odd_nlon", 21, 35, true, 4, 28),
+            ("non_polar_odd_nlon", 22, 35, false, 4, 28),
+        ];
+
+        for &(label, nlat, nlon, include_poles, nt_seq, nt_par) in &geometries {
+            let plane = nlat * nlon;
+            let colat: Vec<f64> = if include_poles {
+                (0..nlat)
+                    .map(|j| PI * (j as f64) / ((nlat - 1) as f64))
+                    .collect()
+            } else {
+                (0..nlat)
+                    .map(|j| PI * (j as f64 + 0.5) / (nlat as f64))
+                    .collect()
+            };
+
+            // Large gap (radius > 5 to force PCG) spanning the wraparound seam `i = nlon - 1, 0, 1`
+            // plus polar cells when poles are present.
+            let mut mask = vec![0_i32; plane];
+            for j in 4..16 {
+                for di in 0..12 {
+                    let i = (nlon - 4 + di) % nlon;
+                    mask[j * nlon + i] = 1;
+                }
+            }
+            if include_poles {
+                mask[0..nlon].fill(1);
+                mask[(nlat - 1) * nlon..plane].fill(1);
+                for i in 0..6 {
+                    mask[nlon + i] = 1;
+                    mask[(nlat - 2) * nlon + (nlon - 1 - i)] = 1;
+                }
+            }
+
+            let plan = SphericalGridFillPlan::new(nlat, nlon, &colat, &mask).unwrap();
+            assert!(
+                plan.gap_radius() > 5,
+                "{label}: expected gap_radius > 5 to exercise PCG, got {}",
+                plan.gap_radius()
+            );
+
+            let make_batch = |nt: usize| -> Vec<f64> {
+                let mut data = vec![0.0_f64; nt * plane];
+                for k in 0..nt {
+                    let phase = 0.23 * (k as f64);
+                    let amp = 10.0 + (k as f64) * 1.5;
+                    for j in 0..nlat {
+                        let th = colat[j];
+                        for i in 0..nlon {
+                            let lon = 2.0 * PI * (i as f64) / (nlon as f64);
+                            let idx = j * nlon + i;
+                            data[k * plane + idx] = if mask[idx] != 0 {
+                                -999.0 - (k as f64)
+                            } else {
+                                250.0 + amp * th.sin() * (lon + phase).cos() + 3.0 * th.cos()
+                            };
+                        }
+                    }
+                }
+                data
+            };
+
+            for &method in &methods {
+                for &init_mode in &[InitMode::ZonalMean, InitMode::ZonalLinear] {
+                    let opts = GridFillOptions {
+                        method,
+                        init_mode,
+                        tol: ToleranceSpec::Relative(1e-7),
+                        max_iter: MaxIterSpec::Fixed(60),
+                        omega: None,
+                    };
+
+                    for &nt in &[nt_seq, nt_par] {
+                        let base = make_batch(nt);
+                        let mut batch = base.clone();
+                        let batch_infos = plan.fill_batch(&mut batch, nt, &opts).unwrap();
+                        assert_eq!(batch_infos.len(), nt);
+
+                        // Reference: independent single-slice `fill_slice` calls with fresh workspaces.
+                        let mut ref_data = base;
+                        for (k, binfo) in batch_infos.iter().enumerate() {
+                            let s = k * plane;
+                            let e = s + plane;
+                            let rinfo = plan.fill_slice(&mut ref_data[s..e], &opts).unwrap();
+                            assert_eq!(
+                                *binfo, rinfo,
+                                "{label} {method:?} {init_mode:?} nt={nt} slice={k}: GridFillInfo mismatch"
+                            );
+                            for idx in 0..plane {
+                                assert_eq!(
+                                    batch[s + idx].to_bits(),
+                                    ref_data[s + idx].to_bits(),
+                                    "{label} {method:?} {init_mode:?} nt={nt} slice={k} idx={idx}: bit mismatch"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reduced_batch_worker_reuse_exact_equivalence_all_methods() {
+        let nlat = 48_usize;
+        let colat: Vec<f64> = (0..nlat)
+            .map(|j| PI * (j as f64 + 0.5) / (nlat as f64))
+            .collect();
+        let pl: Vec<usize> = colat
+            .iter()
+            .map(|&th| ((96.0 * th.sin()).round() as usize).clamp(16, 96))
+            .collect();
+        let npoints: usize = pl.iter().sum();
+        let mut offsets = Vec::with_capacity(nlat + 1);
+        offsets.push(0);
+        for &p in &pl {
+            offsets.push(offsets.last().copied().unwrap() + p);
+        }
+
+        // Large gap forcing gap_radius > 12 (PCG path on reduced grids).
+        let mut mask = vec![0_i32; npoints];
+        for j in 8..40 {
+            let p = pl[j];
+            let off = offsets[j];
+            for i in (p / 5)..(4 * p / 5) {
+                mask[off + i] = 1;
+            }
+        }
+
+        let plan = ReducedGridFillPlan::new(&pl, &colat, &mask).unwrap();
+        assert!(
+            plan.gap_radius() > 12,
+            "expected gap_radius > 12 to exercise reduced PCG, got {}",
+            plan.gap_radius()
+        );
+
+        let methods = [
+            FillMethod::Harmonic,
+            FillMethod::Screened {
+                length_scale_rad: 0.25,
+            },
+            FillMethod::Biharmonic,
+            FillMethod::Blend {
+                alpha: 0.5,
+                length_scale_rad: 0.1,
+            },
+        ];
+
+        for &nt in &[3_usize, 12_usize] {
+            let mut base = vec![0.0_f64; nt * npoints];
+            for k in 0..nt {
+                let phase = 0.19 * (k as f64);
+                for j in 0..nlat {
+                    let th = colat[j];
+                    let p = pl[j];
+                    let off = offsets[j];
+                    for i in 0..p {
+                        let lon = 2.0 * PI * (i as f64) / (p as f64);
+                        let idx = off + i;
+                        base[k * npoints + idx] = if mask[idx] != 0 {
+                            f64::NAN
+                        } else {
+                            270.0 + (12.0 + k as f64) * th.sin() * (lon + phase).cos()
+                        };
+                    }
+                }
+            }
+
+            for &method in &methods {
+                let opts = GridFillOptions {
+                    method,
+                    init_mode: InitMode::ZonalMean,
+                    tol: ToleranceSpec::Relative(1e-7),
+                    max_iter: MaxIterSpec::Fixed(50),
+                    omega: None,
+                };
+                let mut batch = base.clone();
+                let batch_infos = plan.fill_batch(&mut batch, nt, &opts).unwrap();
+
+                let mut ref_data = base.clone();
+                for (k, binfo) in batch_infos.iter().enumerate() {
+                    let s = k * npoints;
+                    let e = s + npoints;
+                    let rinfo = plan.fill_slice(&mut ref_data[s..e], &opts).unwrap();
+                    assert_eq!(*binfo, rinfo, "reduced {method:?} nt={nt} slice={k}");
+                    for idx in 0..npoints {
+                        assert_eq!(
+                            batch[s + idx].to_bits(),
+                            ref_data[s + idx].to_bits(),
+                            "reduced {method:?} nt={nt} slice={k} idx={idx}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
