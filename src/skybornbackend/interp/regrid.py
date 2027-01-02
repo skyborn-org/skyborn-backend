@@ -12,7 +12,10 @@ from skybornbackend._backend_rs.regrid import (
     nearest_regrid_apply,
 )
 
+SUPPORTS_EXTENDED_REGRID = True
+
 __all__ = [
+    "SUPPORTS_EXTENDED_REGRID",
     "conservative_latitude_weights",
     "conservative_longitude_weights",
     "conservative_regrid",
