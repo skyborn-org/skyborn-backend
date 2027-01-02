@@ -435,47 +435,92 @@ fn cape_shared_scalar_col(
     )
 }
 
-#[inline(always)]
-unsafe fn write_cape_at(
-    idx: usize,
-    res: CapeResult,
-    cape_ptr: SyncPtr,
-    cin_ptr: SyncPtr,
-    lfc_ptr: SyncPtr,
-    el_ptr: SyncPtr,
-) {
-    // SAFETY: Caller guarantees `idx` is in bounds and disjoint across concurrent writes.
-    unsafe {
-        cape_ptr.write_at(idx, res.cape);
-        cin_ptr.write_at(idx, res.cin);
-        lfc_ptr.write_at(idx, res.lfc_p);
-        el_ptr.write_at(idx, res.el_p);
+#[derive(Clone, Copy)]
+struct CapeOutPtrs {
+    cape: SyncPtr,
+    cin: SyncPtr,
+    lfc: SyncPtr,
+    el: SyncPtr,
+}
+
+impl CapeOutPtrs {
+    #[inline(always)]
+    fn new(
+        cape_out: &mut [MaybeUninit<f64>],
+        cin_out: &mut [MaybeUninit<f64>],
+        lfc_out: &mut [MaybeUninit<f64>],
+        el_out: &mut [MaybeUninit<f64>],
+    ) -> Self {
+        Self {
+            cape: SyncPtr(cape_out.as_mut_ptr() as *mut f64),
+            cin: SyncPtr(cin_out.as_mut_ptr() as *mut f64),
+            lfc: SyncPtr(lfc_out.as_mut_ptr() as *mut f64),
+            el: SyncPtr(el_out.as_mut_ptr() as *mut f64),
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn write_at(self, idx: usize, res: CapeResult) {
+        // SAFETY: Caller guarantees `idx` is in bounds and disjoint across concurrent writes.
+        unsafe {
+            self.cape.write_at(idx, res.cape);
+            self.cin.write_at(idx, res.cin);
+            self.lfc.write_at(idx, res.lfc_p);
+            self.el.write_at(idx, res.el_p);
+        }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_cape_shared_range(
-    plan: &SharedPressurePlan,
+#[inline(always)]
+fn shared_out_idx(
+    col: usize,
     nlat: usize,
     nlon: usize,
     is_c_input: bool,
-    out_order: OutputOrder,
-    p: PressureGrid<'_>,
-    t_g: GridInput3D<'_>,
-    td_g: GridInput3D<'_>,
-    t_slice: &[f64],
-    td_slice: &[f64],
-    start_col: usize,
-    end_col: usize,
-    cape_ptr: SyncPtr,
-    cin_ptr: SyncPtr,
-    lfc_ptr: SyncPtr,
-    el_ptr: SyncPtr,
-) {
-    let nlev = plan.nlev;
-    let ncols = nlat * nlon;
-    let same_order = is_c_input == (out_order == OutputOrder::COrder);
+    same_order: bool,
+) -> usize {
+    if same_order {
+        col
+    } else if is_c_input {
+        c_to_f_col(col, nlat, nlon)
+    } else {
+        grid_col_indices(col, nlat, nlon)
+    }
+}
 
+#[inline(always)]
+fn shared_col_f_and_out_idx(
+    col: usize,
+    nlat: usize,
+    nlon: usize,
+    is_c_input: bool,
+    same_order: bool,
+) -> (usize, usize) {
+    if is_c_input {
+        let cf = c_to_f_col(col, nlat, nlon);
+        (cf, if same_order { col } else { cf })
+    } else {
+        (
+            col,
+            if same_order {
+                col
+            } else {
+                grid_col_indices(col, nlat, nlon)
+            },
+        )
+    }
+}
+
+fn with_shared_cape_scratch<F>(nlev: usize, f: F)
+where
+    F: FnOnce(
+        &mut CapeWorkspace<'_>,
+        &mut [[f64; 8]],
+        &mut [[f64; 8]],
+        &mut [[f64; 8]],
+        &mut [[f64; 8]],
+    ),
+{
     let mut bufs = if nlev <= STACK_LEVELS {
         None
     } else {
@@ -518,139 +563,11 @@ fn run_cape_shared_range(
         )
     };
 
-    let mut col = start_col;
-    while col + 8 <= end_col {
-        if load_batch8_shared(
-            nlev,
-            ncols,
-            plan.is_reversed,
-            is_c_input,
-            col,
-            t_slice,
-            td_slice,
-            t_lanes,
-            td_lanes,
-        ) {
-            let res8 = run_cape_batch8_from_level(
-                plan,
-                0,
-                t_lanes,
-                td_lanes,
-                t_par_lanes,
-                y_lanes,
-                &mut ws,
-            );
-            for (l, res) in res8.iter().enumerate() {
-                let c = col + l;
-                let out_idx = if same_order {
-                    c
-                } else if is_c_input {
-                    c_to_f_col(c, nlat, nlon)
-                } else {
-                    grid_col_indices(c, nlat, nlon)
-                };
-                // SAFETY: `out_idx` is unique to column `c` and `< ncols`.
-                unsafe {
-                    write_cape_at(out_idx, *res, cape_ptr, cin_ptr, lfc_ptr, el_ptr);
-                }
-            }
-        } else {
-            for l in 0..8 {
-                let c = col + l;
-                let (col_f, out_idx) = if is_c_input {
-                    let cf = c_to_f_col(c, nlat, nlon);
-                    (cf, if same_order { c } else { cf })
-                } else {
-                    (
-                        c,
-                        if same_order {
-                            c
-                        } else {
-                            grid_col_indices(c, nlat, nlon)
-                        },
-                    )
-                };
-                let m = clean_and_sort_grid_col_g(
-                    nlev, nlat, nlon, col_f, p, t_g, td_g, ws.p, ws.t, ws.td,
-                );
-                let res = if m < 2 {
-                    CapeResult::default()
-                } else {
-                    cape_from_clean_sorted(
-                        &ws.p[..m],
-                        ws.ln_p,
-                        &ws.t[..m],
-                        &ws.td[..m],
-                        ws.t_par_k,
-                        ws.y,
-                        ws.p_ext,
-                        ws.lnp_ext,
-                        ws.y_ext,
-                    )
-                };
-                // SAFETY: `out_idx` is unique to column `c` and `< ncols`.
-                unsafe {
-                    write_cape_at(out_idx, res, cape_ptr, cin_ptr, lfc_ptr, el_ptr);
-                }
-            }
-        }
-        col += 8;
-    }
-
-    while col < end_col {
-        let out_idx = if same_order {
-            col
-        } else if is_c_input {
-            c_to_f_col(col, nlat, nlon)
-        } else {
-            grid_col_indices(col, nlat, nlon)
-        };
-        let res = if load_col_shared(
-            nlev,
-            ncols,
-            plan.is_reversed,
-            is_c_input,
-            col,
-            t_slice,
-            td_slice,
-            ws.t,
-            ws.td,
-        ) {
-            cape_shared_scalar_col(plan, 0, &mut ws)
-        } else {
-            let col_f = if is_c_input {
-                c_to_f_col(col, nlat, nlon)
-            } else {
-                col
-            };
-            let m =
-                clean_and_sort_grid_col_g(nlev, nlat, nlon, col_f, p, t_g, td_g, ws.p, ws.t, ws.td);
-            if m < 2 {
-                CapeResult::default()
-            } else {
-                cape_from_clean_sorted(
-                    &ws.p[..m],
-                    ws.ln_p,
-                    &ws.t[..m],
-                    &ws.td[..m],
-                    ws.t_par_k,
-                    ws.y,
-                    ws.p_ext,
-                    ws.lnp_ext,
-                    ws.y_ext,
-                )
-            }
-        };
-        // SAFETY: `out_idx` is unique to `col` and `< ncols`.
-        unsafe {
-            write_cape_at(out_idx, res, cape_ptr, cin_ptr, lfc_ptr, el_ptr);
-        }
-        col += 1;
-    }
+    f(&mut ws, t_lanes, td_lanes, t_par_lanes, y_lanes);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cape_grid_impl(
+fn run_cape_grid_driver<FShared, FCol>(
     nlev: usize,
     nlat: usize,
     nlon: usize,
@@ -662,7 +579,14 @@ fn cape_grid_impl(
     cin_out: &mut [MaybeUninit<f64>],
     lfc_out: &mut [MaybeUninit<f64>],
     el_out: &mut [MaybeUninit<f64>],
-) -> Result<(), String> {
+    seq_chunk_cols: Option<usize>,
+    run_shared_range: FShared,
+    run_col: FCol,
+) -> Result<(), String>
+where
+    FShared: Fn(&SharedPressurePlan, bool, &[f64], &[f64], usize, usize, CapeOutPtrs) + Sync,
+    FCol: Fn(usize, &mut CapeWorkspace<'_>) -> CapeResult + Sync,
+{
     let ncols = validate_3d_shapes(nlev, nlat, nlon, p, temperature, dewpoint)?;
     if cape_out.len() != ncols
         || cin_out.len() != ncols
@@ -691,10 +615,7 @@ fn cape_grid_impl(
     }
 
     let work_elems = nlev.saturating_mul(ncols);
-    let cape_ptr = SyncPtr(cape_out.as_mut_ptr() as *mut f64);
-    let cin_ptr = SyncPtr(cin_out.as_mut_ptr() as *mut f64);
-    let lfc_ptr = SyncPtr(lfc_out.as_mut_ptr() as *mut f64);
-    let el_ptr = SyncPtr(el_out.as_mut_ptr() as *mut f64);
+    let out_ptrs = CapeOutPtrs::new(cape_out, cin_out, lfc_out, el_out);
 
     if let Some(plan) = detect_shared_pressure(nlev, ncols, p) {
         let matching_slices = match (temperature, dewpoint) {
@@ -709,78 +630,19 @@ fn cape_grid_impl(
                 (0..nchunks).into_par_iter().for_each(|chunk_idx| {
                     let start = chunk_idx * chunk_cols;
                     let end = (start + chunk_cols).min(ncols);
-                    run_cape_shared_range(
-                        &plan,
-                        nlat,
-                        nlon,
-                        is_c_input,
-                        out_order,
-                        p,
-                        temperature,
-                        dewpoint,
-                        ts,
-                        tds,
-                        start,
-                        end,
-                        cape_ptr,
-                        cin_ptr,
-                        lfc_ptr,
-                        el_ptr,
-                    );
+                    run_shared_range(&plan, is_c_input, ts, tds, start, end, out_ptrs);
                 });
+            } else if let Some(step) = seq_chunk_cols {
+                for chunk_start in (0..ncols).step_by(step) {
+                    let chunk_end = (chunk_start + step).min(ncols);
+                    run_shared_range(&plan, is_c_input, ts, tds, chunk_start, chunk_end, out_ptrs);
+                }
             } else {
-                run_cape_shared_range(
-                    &plan,
-                    nlat,
-                    nlon,
-                    is_c_input,
-                    out_order,
-                    p,
-                    temperature,
-                    dewpoint,
-                    ts,
-                    tds,
-                    0,
-                    ncols,
-                    cape_ptr,
-                    cin_ptr,
-                    lfc_ptr,
-                    el_ptr,
-                );
+                run_shared_range(&plan, is_c_input, ts, tds, 0, ncols, out_ptrs);
             }
             return Ok(());
         }
     }
-
-    let run_col = |col_f: usize, ws: &mut CapeWorkspace<'_>| -> CapeResult {
-        let m = clean_and_sort_grid_col_g(
-            nlev,
-            nlat,
-            nlon,
-            col_f,
-            p,
-            temperature,
-            dewpoint,
-            ws.p,
-            ws.t,
-            ws.td,
-        );
-        if m < 2 {
-            CapeResult::default()
-        } else {
-            cape_from_clean_sorted(
-                &ws.p[..m],
-                ws.ln_p,
-                &ws.t[..m],
-                &ws.td[..m],
-                ws.t_par_k,
-                ws.y,
-                ws.p_ext,
-                ws.lnp_ext,
-                ws.y_ext,
-            )
-        }
-    };
 
     let write_col_f = |col_f: usize, res: CapeResult| {
         let idx = if out_order == OutputOrder::Fortran {
@@ -790,7 +652,7 @@ fn cape_grid_impl(
         };
         // SAFETY: `idx` is unique to `col_f` and `< ncols`.
         unsafe {
-            write_cape_at(idx, res, cape_ptr, cin_ptr, lfc_ptr, el_ptr);
+            out_ptrs.write_at(idx, res);
         }
     };
 
@@ -835,6 +697,213 @@ fn cape_grid_impl(
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cape_shared_range(
+    plan: &SharedPressurePlan,
+    nlat: usize,
+    nlon: usize,
+    is_c_input: bool,
+    out_order: OutputOrder,
+    p: PressureGrid<'_>,
+    t_g: GridInput3D<'_>,
+    td_g: GridInput3D<'_>,
+    t_slice: &[f64],
+    td_slice: &[f64],
+    start_col: usize,
+    end_col: usize,
+    out_ptrs: CapeOutPtrs,
+) {
+    let nlev = plan.nlev;
+    let ncols = nlat * nlon;
+    let same_order = is_c_input == (out_order == OutputOrder::COrder);
+
+    with_shared_cape_scratch(nlev, |ws, t_lanes, td_lanes, t_par_lanes, y_lanes| {
+        let mut col = start_col;
+        while col + 8 <= end_col {
+            if load_batch8_shared(
+                nlev,
+                ncols,
+                plan.is_reversed,
+                is_c_input,
+                col,
+                t_slice,
+                td_slice,
+                t_lanes,
+                td_lanes,
+            ) {
+                let res8 = run_cape_batch8_from_level(
+                    plan,
+                    0,
+                    t_lanes,
+                    td_lanes,
+                    t_par_lanes,
+                    y_lanes,
+                    ws,
+                );
+                for (l, res) in res8.iter().enumerate() {
+                    let c = col + l;
+                    let out_idx = shared_out_idx(c, nlat, nlon, is_c_input, same_order);
+                    // SAFETY: `out_idx` is unique to column `c` and `< ncols`.
+                    unsafe {
+                        out_ptrs.write_at(out_idx, *res);
+                    }
+                }
+            } else {
+                for l in 0..8 {
+                    let c = col + l;
+                    let (col_f, out_idx) =
+                        shared_col_f_and_out_idx(c, nlat, nlon, is_c_input, same_order);
+                    let m = clean_and_sort_grid_col_g(
+                        nlev, nlat, nlon, col_f, p, t_g, td_g, ws.p, ws.t, ws.td,
+                    );
+                    let res = if m < 2 {
+                        CapeResult::default()
+                    } else {
+                        cape_from_clean_sorted(
+                            &ws.p[..m],
+                            ws.ln_p,
+                            &ws.t[..m],
+                            &ws.td[..m],
+                            ws.t_par_k,
+                            ws.y,
+                            ws.p_ext,
+                            ws.lnp_ext,
+                            ws.y_ext,
+                        )
+                    };
+                    // SAFETY: `out_idx` is unique to column `c` and `< ncols`.
+                    unsafe {
+                        out_ptrs.write_at(out_idx, res);
+                    }
+                }
+            }
+            col += 8;
+        }
+
+        while col < end_col {
+            let out_idx = shared_out_idx(col, nlat, nlon, is_c_input, same_order);
+            let res = if load_col_shared(
+                nlev,
+                ncols,
+                plan.is_reversed,
+                is_c_input,
+                col,
+                t_slice,
+                td_slice,
+                ws.t,
+                ws.td,
+            ) {
+                cape_shared_scalar_col(plan, 0, ws)
+            } else {
+                let col_f = if is_c_input {
+                    c_to_f_col(col, nlat, nlon)
+                } else {
+                    col
+                };
+                let m = clean_and_sort_grid_col_g(
+                    nlev, nlat, nlon, col_f, p, t_g, td_g, ws.p, ws.t, ws.td,
+                );
+                if m < 2 {
+                    CapeResult::default()
+                } else {
+                    cape_from_clean_sorted(
+                        &ws.p[..m],
+                        ws.ln_p,
+                        &ws.t[..m],
+                        &ws.td[..m],
+                        ws.t_par_k,
+                        ws.y,
+                        ws.p_ext,
+                        ws.lnp_ext,
+                        ws.y_ext,
+                    )
+                }
+            };
+            // SAFETY: `out_idx` is unique to `col` and `< ncols`.
+            unsafe {
+                out_ptrs.write_at(out_idx, res);
+            }
+            col += 1;
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cape_grid_impl(
+    nlev: usize,
+    nlat: usize,
+    nlon: usize,
+    p: PressureGrid<'_>,
+    temperature: GridInput3D<'_>,
+    dewpoint: GridInput3D<'_>,
+    out_order: OutputOrder,
+    cape_out: &mut [MaybeUninit<f64>],
+    cin_out: &mut [MaybeUninit<f64>],
+    lfc_out: &mut [MaybeUninit<f64>],
+    el_out: &mut [MaybeUninit<f64>],
+) -> Result<(), String> {
+    run_cape_grid_driver(
+        nlev,
+        nlat,
+        nlon,
+        p,
+        temperature,
+        dewpoint,
+        out_order,
+        cape_out,
+        cin_out,
+        lfc_out,
+        el_out,
+        None,
+        |plan, is_c_input, ts, tds, start, end, out_ptrs| {
+            run_cape_shared_range(
+                plan,
+                nlat,
+                nlon,
+                is_c_input,
+                out_order,
+                p,
+                temperature,
+                dewpoint,
+                ts,
+                tds,
+                start,
+                end,
+                out_ptrs,
+            );
+        },
+        |col_f, ws| {
+            let m = clean_and_sort_grid_col_g(
+                nlev,
+                nlat,
+                nlon,
+                col_f,
+                p,
+                temperature,
+                dewpoint,
+                ws.p,
+                ws.t,
+                ws.td,
+            );
+            if m < 2 {
+                CapeResult::default()
+            } else {
+                cape_from_clean_sorted(
+                    &ws.p[..m],
+                    ws.ln_p,
+                    &ws.t[..m],
+                    &ws.td[..m],
+                    ws.t_par_k,
+                    ws.y,
+                    ws.p_ext,
+                    ws.lnp_ext,
+                    ws.y_ext,
+                )
+            }
+        },
+    )
 }
 
 /// Compute surface-based CAPE, CIN, LFC pressure, and EL pressure for a 3D `(nlev, nlat, nlon)`
@@ -1453,10 +1522,7 @@ fn run_mucape_shared_range(
     depth_hpa: f64,
     start_col: usize,
     end_col: usize,
-    cape_ptr: SyncPtr,
-    cin_ptr: SyncPtr,
-    lfc_ptr: SyncPtr,
-    el_ptr: SyncPtr,
+    out_ptrs: CapeOutPtrs,
 ) {
     let nlev = plan.nlev;
     let ncols = nlat * nlon;
@@ -1469,230 +1535,155 @@ fn run_mucape_shared_range(
         k_search_end += 1;
     }
 
-    let mut bufs = if nlev <= STACK_LEVELS {
-        None
-    } else {
-        Some(HeapCapeBuffers::new(nlev))
-    };
-    let mut stack_bufs = StackCapeBuffers::new();
-    let mut ws = if let Some(ref mut hb) = bufs {
-        hb.as_workspace()
-    } else {
-        stack_bufs.as_workspace(nlev)
-    };
+    with_shared_cape_scratch(nlev, |ws, t_lanes, td_lanes, t_par_lanes, y_lanes| {
+        let count = end_col - start_col;
+        debug_assert!(count <= 512);
+        let mut col_k0 = [-1_i16; 512];
 
-    let mut t_lanes_stack = [[0.0_f64; 8]; STACK_LEVELS];
-    let mut td_lanes_stack = [[0.0_f64; 8]; STACK_LEVELS];
-    let mut t_par_lanes_stack = [[0.0_f64; 8]; STACK_LEVELS];
-    let mut y_lanes_stack = [[0.0_f64; 8]; STACK_LEVELS];
-    let mut lanes_heap = if nlev <= STACK_LEVELS {
-        None
-    } else {
-        Some((
-            vec![[0.0_f64; 8]; nlev],
-            vec![[0.0_f64; 8]; nlev],
-            vec![[0.0_f64; 8]; nlev],
-            vec![[0.0_f64; 8]; nlev],
-        ))
-    };
-    let (t_lanes, td_lanes, t_par_lanes, y_lanes) = if let Some(ref mut lh) = lanes_heap {
-        (
-            lh.0.as_mut_slice(),
-            lh.1.as_mut_slice(),
-            lh.2.as_mut_slice(),
-            lh.3.as_mut_slice(),
-        )
-    } else {
-        (
-            &mut t_lanes_stack[..nlev],
-            &mut td_lanes_stack[..nlev],
-            &mut t_par_lanes_stack[..nlev],
-            &mut y_lanes_stack[..nlev],
-        )
-    };
-
-    let count = end_col - start_col;
-    debug_assert!(count <= 512);
-    let mut col_k0 = [-1_i16; 512];
-
-    for (offset, k0_slot) in col_k0[..count].iter_mut().enumerate() {
-        let col = start_col + offset;
-        if load_col_shared(
-            nlev,
-            ncols,
-            plan.is_reversed,
-            is_c_input,
-            col,
-            t_slice,
-            td_slice,
-            ws.t,
-            ws.td,
-        ) {
-            let mut te_max = -f64::MAX;
-            let mut best: i16 = -1;
-            for k in 0..k_search_end {
-                let te = thetae_bolton_like_metpy(p_hpa[k], ws.t[k], ws.td[k]);
-                if te > te_max {
-                    te_max = te;
-                    best = k as i16;
-                }
-            }
-            if best >= 0 && (nlev - (best as usize)) >= 2 {
-                *k0_slot = best;
-            } else {
-                let out_idx = if same_order {
-                    col
-                } else if is_c_input {
-                    c_to_f_col(col, nlat, nlon)
-                } else {
-                    grid_col_indices(col, nlat, nlon)
-                };
-                // SAFETY: `out_idx` is unique to `col` and `< ncols`.
-                unsafe {
-                    write_cape_at(
-                        out_idx,
-                        CapeResult::default(),
-                        cape_ptr,
-                        cin_ptr,
-                        lfc_ptr,
-                        el_ptr,
-                    );
-                }
-            }
-        } else {
-            let (col_f, out_idx) = if is_c_input {
-                let cf = c_to_f_col(col, nlat, nlon);
-                (cf, if same_order { col } else { cf })
-            } else {
-                (
-                    col,
-                    if same_order {
-                        col
-                    } else {
-                        grid_col_indices(col, nlat, nlon)
-                    },
-                )
-            };
-            let m =
-                clean_and_sort_grid_col_g(nlev, nlat, nlon, col_f, p, t_g, td_g, ws.p, ws.t, ws.td);
-            let res = if m < 2 {
-                CapeResult::default()
-            } else if let Some(k0) =
-                most_unstable_search(&ws.p[..m], &ws.t[..m], &ws.td[..m], depth_hpa)
-            {
-                if m - k0 < 2 {
-                    CapeResult::default()
-                } else {
-                    if ws.p[k0] < ws.p[m - 1] {
-                        ws.p[k0..m].reverse();
-                        ws.t[k0..m].reverse();
-                        ws.td[k0..m].reverse();
-                    }
-                    cape_from_clean_sorted(
-                        &ws.p[k0..m],
-                        ws.ln_p,
-                        &ws.t[k0..m],
-                        &ws.td[k0..m],
-                        ws.t_par_k,
-                        ws.y,
-                        ws.p_ext,
-                        ws.lnp_ext,
-                        ws.y_ext,
-                    )
-                }
-            } else {
-                CapeResult::default()
-            };
-            // SAFETY: `out_idx` is unique to `col` and `< ncols`.
-            unsafe {
-                write_cape_at(out_idx, res, cape_ptr, cin_ptr, lfc_ptr, el_ptr);
-            }
-        }
-    }
-
-    // Batch columns sharing the same k0 into 8-wide lockstep SIMD CAPE evaluations.
-    let mut batch_cols = [0usize; 8];
-    for k0 in 0..k_search_end {
-        if nlev - k0 < 2 {
-            break;
-        }
-        let target = k0 as i16;
-        let mut n_batch = 0usize;
-        for (offset, &bk) in col_k0[..count].iter().enumerate() {
-            if bk != target {
-                continue;
-            }
-            batch_cols[n_batch] = start_col + offset;
-            n_batch += 1;
-            if n_batch == 8 {
-                for (l, &c) in batch_cols.iter().enumerate() {
-                    if is_c_input {
-                        for k in k0..nlev {
-                            let k_src = if plan.is_reversed { nlev - 1 - k } else { k };
-                            let off = k_src * ncols + c;
-                            t_lanes[k][l] = t_slice[off];
-                            td_lanes[k][l] = td_slice[off];
-                        }
-                    } else {
-                        let off = c * nlev;
-                        for k in k0..nlev {
-                            let k_src = if plan.is_reversed { nlev - 1 - k } else { k };
-                            t_lanes[k][l] = t_slice[off + k_src];
-                            td_lanes[k][l] = td_slice[off + k_src];
-                        }
-                    }
-                }
-                let res8 = run_cape_batch8_from_level(
-                    plan,
-                    k0,
-                    t_lanes,
-                    td_lanes,
-                    t_par_lanes,
-                    y_lanes,
-                    &mut ws,
-                );
-                for (l, &c) in batch_cols.iter().enumerate() {
-                    let out_idx = if same_order {
-                        c
-                    } else if is_c_input {
-                        c_to_f_col(c, nlat, nlon)
-                    } else {
-                        grid_col_indices(c, nlat, nlon)
-                    };
-                    // SAFETY: `out_idx` is unique to `c` and `< ncols`.
-                    unsafe {
-                        write_cape_at(out_idx, res8[l], cape_ptr, cin_ptr, lfc_ptr, el_ptr);
-                    }
-                }
-                n_batch = 0;
-            }
-        }
-        for &c in &batch_cols[..n_batch] {
-            load_col_shared(
+        for (offset, k0_slot) in col_k0[..count].iter_mut().enumerate() {
+            let col = start_col + offset;
+            if load_col_shared(
                 nlev,
                 ncols,
                 plan.is_reversed,
                 is_c_input,
-                c,
+                col,
                 t_slice,
                 td_slice,
                 ws.t,
                 ws.td,
-            );
-            let res = cape_shared_scalar_col(plan, k0, &mut ws);
-            let out_idx = if same_order {
-                c
-            } else if is_c_input {
-                c_to_f_col(c, nlat, nlon)
+            ) {
+                let mut te_max = -f64::MAX;
+                let mut best: i16 = -1;
+                for k in 0..k_search_end {
+                    let te = thetae_bolton_like_metpy(p_hpa[k], ws.t[k], ws.td[k]);
+                    if te > te_max {
+                        te_max = te;
+                        best = k as i16;
+                    }
+                }
+                if best >= 0 && (nlev - (best as usize)) >= 2 {
+                    *k0_slot = best;
+                } else {
+                    let out_idx = shared_out_idx(col, nlat, nlon, is_c_input, same_order);
+                    // SAFETY: `out_idx` is unique to `col` and `< ncols`.
+                    unsafe {
+                        out_ptrs.write_at(out_idx, CapeResult::default());
+                    }
+                }
             } else {
-                grid_col_indices(c, nlat, nlon)
-            };
-            // SAFETY: `out_idx` is unique to `c` and `< ncols`.
-            unsafe {
-                write_cape_at(out_idx, res, cape_ptr, cin_ptr, lfc_ptr, el_ptr);
+                let (col_f, out_idx) =
+                    shared_col_f_and_out_idx(col, nlat, nlon, is_c_input, same_order);
+                let m = clean_and_sort_grid_col_g(
+                    nlev, nlat, nlon, col_f, p, t_g, td_g, ws.p, ws.t, ws.td,
+                );
+                let res = if m < 2 {
+                    CapeResult::default()
+                } else if let Some(k0) =
+                    most_unstable_search(&ws.p[..m], &ws.t[..m], &ws.td[..m], depth_hpa)
+                {
+                    if m - k0 < 2 {
+                        CapeResult::default()
+                    } else {
+                        if ws.p[k0] < ws.p[m - 1] {
+                            ws.p[k0..m].reverse();
+                            ws.t[k0..m].reverse();
+                            ws.td[k0..m].reverse();
+                        }
+                        cape_from_clean_sorted(
+                            &ws.p[k0..m],
+                            ws.ln_p,
+                            &ws.t[k0..m],
+                            &ws.td[k0..m],
+                            ws.t_par_k,
+                            ws.y,
+                            ws.p_ext,
+                            ws.lnp_ext,
+                            ws.y_ext,
+                        )
+                    }
+                } else {
+                    CapeResult::default()
+                };
+                // SAFETY: `out_idx` is unique to `col` and `< ncols`.
+                unsafe {
+                    out_ptrs.write_at(out_idx, res);
+                }
             }
         }
-    }
+
+        // Batch columns sharing the same k0 into 8-wide lockstep SIMD CAPE evaluations.
+        let mut batch_cols = [0usize; 8];
+        for k0 in 0..k_search_end {
+            if nlev - k0 < 2 {
+                break;
+            }
+            let target = k0 as i16;
+            let mut n_batch = 0usize;
+            for (offset, &bk) in col_k0[..count].iter().enumerate() {
+                if bk != target {
+                    continue;
+                }
+                batch_cols[n_batch] = start_col + offset;
+                n_batch += 1;
+                if n_batch == 8 {
+                    for (l, &c) in batch_cols.iter().enumerate() {
+                        if is_c_input {
+                            for k in k0..nlev {
+                                let k_src = if plan.is_reversed { nlev - 1 - k } else { k };
+                                let off = k_src * ncols + c;
+                                t_lanes[k][l] = t_slice[off];
+                                td_lanes[k][l] = td_slice[off];
+                            }
+                        } else {
+                            let off = c * nlev;
+                            for k in k0..nlev {
+                                let k_src = if plan.is_reversed { nlev - 1 - k } else { k };
+                                t_lanes[k][l] = t_slice[off + k_src];
+                                td_lanes[k][l] = td_slice[off + k_src];
+                            }
+                        }
+                    }
+                    let res8 = run_cape_batch8_from_level(
+                        plan,
+                        k0,
+                        t_lanes,
+                        td_lanes,
+                        t_par_lanes,
+                        y_lanes,
+                        ws,
+                    );
+                    for (l, &c) in batch_cols.iter().enumerate() {
+                        let out_idx = shared_out_idx(c, nlat, nlon, is_c_input, same_order);
+                        // SAFETY: `out_idx` is unique to `c` and `< ncols`.
+                        unsafe {
+                            out_ptrs.write_at(out_idx, res8[l]);
+                        }
+                    }
+                    n_batch = 0;
+                }
+            }
+            for &c in &batch_cols[..n_batch] {
+                load_col_shared(
+                    nlev,
+                    ncols,
+                    plan.is_reversed,
+                    is_c_input,
+                    c,
+                    t_slice,
+                    td_slice,
+                    ws.t,
+                    ws.td,
+                );
+                let res = cape_shared_scalar_col(plan, k0, ws);
+                let out_idx = shared_out_idx(c, nlat, nlon, is_c_input, same_order);
+                // SAFETY: `out_idx` is unique to `c` and `< ncols`.
+                unsafe {
+                    out_ptrs.write_at(out_idx, res);
+                }
+            }
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1710,193 +1701,78 @@ fn mucape_grid_impl(
     lfc_out: &mut [MaybeUninit<f64>],
     el_out: &mut [MaybeUninit<f64>],
 ) -> Result<(), String> {
-    let ncols = validate_3d_shapes(nlev, nlat, nlon, p, temperature, dewpoint)?;
-    if cape_out.len() != ncols
-        || cin_out.len() != ncols
-        || lfc_out.len() != ncols
-        || el_out.len() != ncols
-    {
-        return Err("output buffers must have length nlat * nlon".to_string());
-    }
-    if ncols == 0 {
-        return Ok(());
-    }
-    if nlev < 2 {
-        for slot in cape_out.iter_mut() {
-            slot.write(f64::NAN);
-        }
-        for slot in cin_out.iter_mut() {
-            slot.write(f64::NAN);
-        }
-        for slot in lfc_out.iter_mut() {
-            slot.write(f64::NAN);
-        }
-        for slot in el_out.iter_mut() {
-            slot.write(f64::NAN);
-        }
-        return Ok(());
-    }
-
-    let work_elems = nlev.saturating_mul(ncols);
-    let cape_ptr = SyncPtr(cape_out.as_mut_ptr() as *mut f64);
-    let cin_ptr = SyncPtr(cin_out.as_mut_ptr() as *mut f64);
-    let lfc_ptr = SyncPtr(lfc_out.as_mut_ptr() as *mut f64);
-    let el_ptr = SyncPtr(el_out.as_mut_ptr() as *mut f64);
-
-    if let Some(plan) = detect_shared_pressure(nlev, ncols, p) {
-        let matching_slices = match (temperature, dewpoint) {
-            (GridInput3D::Fortran(ts), GridInput3D::Fortran(tds)) => Some((false, ts, tds)),
-            (GridInput3D::COrder(ts), GridInput3D::COrder(tds)) => Some((true, ts, tds)),
-            _ => None,
-        };
-        if let Some((is_c_input, ts, tds)) = matching_slices {
-            if work_elems >= PAR_WORK_THRESHOLD {
-                let chunk_cols = adaptive_chunk_cols(ncols);
-                let nchunks = ncols.div_ceil(chunk_cols);
-                (0..nchunks).into_par_iter().for_each(|chunk_idx| {
-                    let start = chunk_idx * chunk_cols;
-                    let end = (start + chunk_cols).min(ncols);
-                    run_mucape_shared_range(
-                        &plan,
-                        nlat,
-                        nlon,
-                        is_c_input,
-                        out_order,
-                        p,
-                        temperature,
-                        dewpoint,
-                        ts,
-                        tds,
-                        depth_hpa,
-                        start,
-                        end,
-                        cape_ptr,
-                        cin_ptr,
-                        lfc_ptr,
-                        el_ptr,
-                    );
-                });
-            } else {
-                for chunk_start in (0..ncols).step_by(512) {
-                    let chunk_end = (chunk_start + 512).min(ncols);
-                    run_mucape_shared_range(
-                        &plan,
-                        nlat,
-                        nlon,
-                        is_c_input,
-                        out_order,
-                        p,
-                        temperature,
-                        dewpoint,
-                        ts,
-                        tds,
-                        depth_hpa,
-                        chunk_start,
-                        chunk_end,
-                        cape_ptr,
-                        cin_ptr,
-                        lfc_ptr,
-                        el_ptr,
-                    );
-                }
-            }
-            return Ok(());
-        }
-    }
-
-    let run_col = |col_f: usize, ws: &mut CapeWorkspace<'_>| -> CapeResult {
-        let m = clean_and_sort_grid_col_g(
-            nlev,
-            nlat,
-            nlon,
-            col_f,
-            p,
-            temperature,
-            dewpoint,
-            ws.p,
-            ws.t,
-            ws.td,
-        );
-        if m < 2 {
-            return CapeResult::default();
-        }
-        let Some(k0) = most_unstable_search(&ws.p[..m], &ws.t[..m], &ws.td[..m], depth_hpa) else {
-            return CapeResult::default();
-        };
-        if m - k0 < 2 {
-            return CapeResult::default();
-        }
-        if ws.p[k0] < ws.p[m - 1] {
-            ws.p[k0..m].reverse();
-            ws.t[k0..m].reverse();
-            ws.td[k0..m].reverse();
-        }
-        cape_from_clean_sorted(
-            &ws.p[k0..m],
-            ws.ln_p,
-            &ws.t[k0..m],
-            &ws.td[k0..m],
-            ws.t_par_k,
-            ws.y,
-            ws.p_ext,
-            ws.lnp_ext,
-            ws.y_ext,
-        )
-    };
-
-    let write_col_f = |col_f: usize, res: CapeResult| {
-        let idx = if out_order == OutputOrder::Fortran {
-            col_f
-        } else {
-            grid_col_indices(col_f, nlat, nlon)
-        };
-        // SAFETY: `idx` is unique to `col_f` and `< ncols`.
-        unsafe {
-            write_cape_at(idx, res, cape_ptr, cin_ptr, lfc_ptr, el_ptr);
-        }
-    };
-
-    if work_elems >= PAR_WORK_THRESHOLD {
-        let chunk_cols = adaptive_chunk_cols(ncols);
-        let nchunks = ncols.div_ceil(chunk_cols);
-        if nlev <= STACK_LEVELS {
-            (0..nchunks).into_par_iter().for_each(|chunk_idx| {
-                let mut bufs = StackCapeBuffers::new();
-                let mut ws = bufs.as_workspace(nlev);
-                let start = chunk_idx * chunk_cols;
-                let end = (start + chunk_cols).min(ncols);
-                for col_f in start..end {
-                    write_col_f(col_f, run_col(col_f, &mut ws));
-                }
-            });
-        } else {
-            (0..nchunks).into_par_iter().for_each_init(
-                || HeapCapeBuffers::new(nlev),
-                |bufs, chunk_idx| {
-                    let mut ws = bufs.as_workspace();
-                    let start = chunk_idx * chunk_cols;
-                    let end = (start + chunk_cols).min(ncols);
-                    for col_f in start..end {
-                        write_col_f(col_f, run_col(col_f, &mut ws));
-                    }
-                },
+    run_cape_grid_driver(
+        nlev,
+        nlat,
+        nlon,
+        p,
+        temperature,
+        dewpoint,
+        out_order,
+        cape_out,
+        cin_out,
+        lfc_out,
+        el_out,
+        Some(512),
+        |plan, is_c_input, ts, tds, start, end, out_ptrs| {
+            run_mucape_shared_range(
+                plan,
+                nlat,
+                nlon,
+                is_c_input,
+                out_order,
+                p,
+                temperature,
+                dewpoint,
+                ts,
+                tds,
+                depth_hpa,
+                start,
+                end,
+                out_ptrs,
             );
-        }
-    } else if nlev <= STACK_LEVELS {
-        let mut bufs = StackCapeBuffers::new();
-        let mut ws = bufs.as_workspace(nlev);
-        for col_f in 0..ncols {
-            write_col_f(col_f, run_col(col_f, &mut ws));
-        }
-    } else {
-        let mut bufs = HeapCapeBuffers::new(nlev);
-        let mut ws = bufs.as_workspace();
-        for col_f in 0..ncols {
-            write_col_f(col_f, run_col(col_f, &mut ws));
-        }
-    }
-
-    Ok(())
+        },
+        |col_f, ws| {
+            let m = clean_and_sort_grid_col_g(
+                nlev,
+                nlat,
+                nlon,
+                col_f,
+                p,
+                temperature,
+                dewpoint,
+                ws.p,
+                ws.t,
+                ws.td,
+            );
+            if m < 2 {
+                return CapeResult::default();
+            }
+            let Some(k0) = most_unstable_search(&ws.p[..m], &ws.t[..m], &ws.td[..m], depth_hpa)
+            else {
+                return CapeResult::default();
+            };
+            if m - k0 < 2 {
+                return CapeResult::default();
+            }
+            if ws.p[k0] < ws.p[m - 1] {
+                ws.p[k0..m].reverse();
+                ws.t[k0..m].reverse();
+                ws.td[k0..m].reverse();
+            }
+            cape_from_clean_sorted(
+                &ws.p[k0..m],
+                ws.ln_p,
+                &ws.t[k0..m],
+                &ws.td[k0..m],
+                ws.t_par_k,
+                ws.y,
+                ws.p_ext,
+                ws.lnp_ext,
+                ws.y_ext,
+            )
+        },
+    )
 }
 
 /// Compute most unstable CAPE, CIN, LFC pressure, and EL pressure for a 3D `(nlev, nlat, nlon)`

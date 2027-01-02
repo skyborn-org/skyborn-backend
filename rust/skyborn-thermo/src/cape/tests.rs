@@ -512,3 +512,279 @@ fn shared_pressure_fast_math_and_layout_parity() {
     assert!((pos_100 - srh_exp.pos).abs() < 1e-12);
     assert!((tot_100 - srh_exp.total).abs() < 1e-12);
 }
+
+#[test]
+fn cape_and_mucape_grid_driver_edge_cases() {
+    let (p, _, _) = sample_profile();
+    let nlev = p.len();
+
+    // 1. ncols == 0 early return
+    let mut empty_cape: Vec<MaybeUninit<f64>> = Vec::new();
+    let mut empty_cin: Vec<MaybeUninit<f64>> = Vec::new();
+    let mut empty_lfc: Vec<MaybeUninit<f64>> = Vec::new();
+    let mut empty_el: Vec<MaybeUninit<f64>> = Vec::new();
+    cape_grid_with_order(
+        nlev,
+        0,
+        4,
+        Some(&p),
+        GridInput3D::COrder(&[]),
+        GridInput3D::COrder(&[]),
+        GridInput3D::COrder(&[]),
+        true,
+        &mut empty_cape,
+        &mut empty_cin,
+        &mut empty_lfc,
+        &mut empty_el,
+    )
+    .unwrap();
+    mucape_grid_with_order(
+        nlev,
+        4,
+        0,
+        Some(&p),
+        GridInput3D::Fortran(&[]),
+        GridInput3D::Fortran(&[]),
+        GridInput3D::Fortran(&[]),
+        300.0,
+        false,
+        &mut empty_cape,
+        &mut empty_cin,
+        &mut empty_lfc,
+        &mut empty_el,
+    )
+    .unwrap();
+
+    // 2. nlev < 2 fills all four output buffers with NaN
+    let nlat = 2usize;
+    let nlon = 3usize;
+    let ncols = nlat * nlon;
+    for small_nlev in [0usize, 1usize] {
+        let p_small = vec![1000.0; small_nlev];
+        let t_small = vec![25.0; small_nlev * ncols];
+        let td_small = vec![20.0; small_nlev * ncols];
+
+        let mut cape_out = vec![MaybeUninit::new(0.0); ncols];
+        let mut cin_out = vec![MaybeUninit::new(0.0); ncols];
+        let mut lfc_out = vec![MaybeUninit::new(0.0); ncols];
+        let mut el_out = vec![MaybeUninit::new(0.0); ncols];
+        cape_grid_with_order(
+            small_nlev,
+            nlat,
+            nlon,
+            Some(&p_small),
+            GridInput3D::COrder(&[]),
+            GridInput3D::COrder(&t_small),
+            GridInput3D::COrder(&td_small),
+            true,
+            &mut cape_out,
+            &mut cin_out,
+            &mut lfc_out,
+            &mut el_out,
+        )
+        .unwrap();
+        for idx in 0..ncols {
+            // SAFETY: `cape_grid_with_order` filled all four output buffers with NaN.
+            unsafe {
+                assert!(cape_out[idx].assume_init().is_nan());
+                assert!(cin_out[idx].assume_init().is_nan());
+                assert!(lfc_out[idx].assume_init().is_nan());
+                assert!(el_out[idx].assume_init().is_nan());
+            }
+        }
+
+        let mut mu_cape = vec![MaybeUninit::new(0.0); ncols];
+        let mut mu_cin = vec![MaybeUninit::new(0.0); ncols];
+        let mut mu_lfc = vec![MaybeUninit::new(0.0); ncols];
+        let mut mu_el = vec![MaybeUninit::new(0.0); ncols];
+        mucape_grid_with_order(
+            small_nlev,
+            nlat,
+            nlon,
+            Some(&p_small),
+            GridInput3D::Fortran(&[]),
+            GridInput3D::Fortran(&t_small),
+            GridInput3D::Fortran(&td_small),
+            300.0,
+            false,
+            &mut mu_cape,
+            &mut mu_cin,
+            &mut mu_lfc,
+            &mut mu_el,
+        )
+        .unwrap();
+        for idx in 0..ncols {
+            // SAFETY: `mucape_grid_with_order` filled all four output buffers with NaN.
+            unsafe {
+                assert!(mu_cape[idx].assume_init().is_nan());
+                assert!(mu_cin[idx].assume_init().is_nan());
+                assert!(mu_lfc[idx].assume_init().is_nan());
+                assert!(mu_el[idx].assume_init().is_nan());
+            }
+        }
+    }
+
+    // 3. Output buffer length errors
+    let t_valid = vec![20.0; nlev * ncols];
+    let td_valid = vec![15.0; nlev * ncols];
+    let expected_err = "output buffers must have length nlat * nlon";
+    for bad_buf in 0..4 {
+        let len_for = |idx: usize| if idx == bad_buf { ncols - 1 } else { ncols };
+        let mut b0 = vec![MaybeUninit::<f64>::uninit(); len_for(0)];
+        let mut b1 = vec![MaybeUninit::<f64>::uninit(); len_for(1)];
+        let mut b2 = vec![MaybeUninit::<f64>::uninit(); len_for(2)];
+        let mut b3 = vec![MaybeUninit::<f64>::uninit(); len_for(3)];
+
+        let err_cape = cape_grid_with_order(
+            nlev,
+            nlat,
+            nlon,
+            Some(&p),
+            GridInput3D::COrder(&[]),
+            GridInput3D::COrder(&t_valid),
+            GridInput3D::COrder(&td_valid),
+            true,
+            &mut b0,
+            &mut b1,
+            &mut b2,
+            &mut b3,
+        )
+        .unwrap_err();
+        assert_eq!(err_cape, expected_err);
+
+        let err_mucape = mucape_grid_with_order(
+            nlev,
+            nlat,
+            nlon,
+            Some(&p),
+            GridInput3D::COrder(&[]),
+            GridInput3D::COrder(&t_valid),
+            GridInput3D::COrder(&td_valid),
+            300.0,
+            true,
+            &mut b0,
+            &mut b1,
+            &mut b2,
+            &mut b3,
+        )
+        .unwrap_err();
+        assert_eq!(err_mucape, expected_err);
+    }
+}
+
+#[test]
+fn mucape_shared_pressure_sequential_over_512_cols() {
+    let (p, t, td) = sample_profile();
+    let nlev = p.len(); // 19
+    let nlat = 20usize;
+    let nlon = 30usize;
+    let ncols = nlat * nlon; // 600 > 512, and 19 * 600 = 11_400 < PAR_WORK_THRESHOLD (16_384)
+    assert!(ncols > 512);
+    assert!(nlev * ncols < skyborn_core::PAR_WORK_THRESHOLD);
+
+    let mut t_c = vec![0.0; nlev * ncols];
+    let mut td_c = vec![0.0; nlev * ncols];
+    let mut t_f = vec![0.0; nlev * ncols];
+    let mut td_f = vec![0.0; nlev * ncols];
+
+    for j in 0..nlat {
+        for i in 0..nlon {
+            let col_c = j * nlon + i;
+            let col_f = i * nlat + j;
+            let dt = ((col_c % 13) as f64 - 6.0) * 0.2;
+            let dtd = ((col_c % 7) as f64 - 3.0) * 0.15;
+            for lev in 0..nlev {
+                let tv = t[lev] + dt;
+                let tdv = (td[lev] + dtd).min(tv - 0.5);
+                t_c[lev * ncols + col_c] = tv;
+                td_c[lev * ncols + col_c] = tdv;
+                t_f[col_f * nlev + lev] = tv;
+                td_f[col_f * nlev + lev] = tdv;
+            }
+        }
+    }
+
+    let mut cape_c = vec![MaybeUninit::<f64>::uninit(); ncols];
+    let mut cin_c = vec![MaybeUninit::<f64>::uninit(); ncols];
+    let mut lfc_c = vec![MaybeUninit::<f64>::uninit(); ncols];
+    let mut el_c = vec![MaybeUninit::<f64>::uninit(); ncols];
+    mucape_grid_with_order(
+        nlev,
+        nlat,
+        nlon,
+        Some(&p),
+        GridInput3D::COrder(&[]),
+        GridInput3D::COrder(&t_c),
+        GridInput3D::COrder(&td_c),
+        300.0,
+        true,
+        &mut cape_c,
+        &mut cin_c,
+        &mut lfc_c,
+        &mut el_c,
+    )
+    .unwrap();
+
+    // Also test mismatched layout: C-order inputs into Fortran-order outputs
+    let mut cape_f = vec![MaybeUninit::<f64>::uninit(); ncols];
+    let mut cin_f = vec![MaybeUninit::<f64>::uninit(); ncols];
+    let mut lfc_f = vec![MaybeUninit::<f64>::uninit(); ncols];
+    let mut el_f = vec![MaybeUninit::<f64>::uninit(); ncols];
+    mucape_grid_with_order(
+        nlev,
+        nlat,
+        nlon,
+        Some(&p),
+        GridInput3D::COrder(&[]),
+        GridInput3D::COrder(&t_c),
+        GridInput3D::COrder(&td_c),
+        300.0,
+        false,
+        &mut cape_f,
+        &mut cin_f,
+        &mut lfc_f,
+        &mut el_f,
+    )
+    .unwrap();
+
+    for j in 0..nlat {
+        for i in 0..nlon {
+            let col_c = j * nlon + i;
+            let col_f = i * nlat + j;
+            // SAFETY: Both `mucape_grid_with_order` calls initialized all `ncols` entries.
+            let (cc, cf, cinc, cinf) = unsafe {
+                (
+                    cape_c[col_c].assume_init(),
+                    cape_f[col_f].assume_init(),
+                    cin_c[col_c].assume_init(),
+                    cin_f[col_f].assume_init(),
+                )
+            };
+            assert!(
+                (cc - cf).abs() <= 1e-12 + 1e-12 * cc.abs(),
+                "col_c={col_c}, cc={cc}, cf={cf}"
+            );
+            assert!(
+                (cinc - cinf).abs() <= 1e-12 + 1e-12 * cinc.abs(),
+                "col_c={col_c}, cinc={cinc}, cinf={cinf}"
+            );
+
+            // Spot-check columns before, around, and after the 512-column chunk boundary
+            if col_c < 8 || (508..520).contains(&col_c) || col_c >= ncols - 8 {
+                let s = col_f * nlev;
+                let expected =
+                    mucape_profile(&p, &t_f[s..s + nlev], &td_f[s..s + nlev], 300.0).unwrap();
+                assert!(
+                    (cc - expected.cape).abs() <= 1e-12 + 1e-12 * expected.cape.abs(),
+                    "col_c={col_c}, cc={cc}, expected={}",
+                    expected.cape
+                );
+                assert!(
+                    (cinc - expected.cin).abs() <= 1e-12 + 1e-12 * expected.cin.abs(),
+                    "col_c={col_c}, cinc={cinc}, expected={}",
+                    expected.cin
+                );
+            }
+        }
+    }
+}
