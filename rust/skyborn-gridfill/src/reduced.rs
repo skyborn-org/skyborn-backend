@@ -3,7 +3,9 @@
 
 use std::collections::HashMap;
 
-use crate::parallel::{par_try_for_each_index, DisjointChunksMut};
+use crate::parallel::{
+    current_num_threads, par_try_for_each_index, par_try_for_each_range, DisjointChunksMut,
+};
 
 use crate::convergence::{
     angular_pair_indices, compute_field_scale, compute_gap_radius_reduced, optimal_sor_omega,
@@ -13,7 +15,8 @@ use crate::spherical::SphericalOptions;
 use crate::{
     cartesian_to_uv, compute_spherical_ring_metrics, compute_zonal_background_reduced,
     global_valid_mean, initialize_ring_values, uv_to_cartesian, FillMethod, GridFillFloat,
-    GridFillInfo, GridFillOptions, InitMode, SphericalRingMetrics, PAR_WORK_THRESHOLD,
+    GridFillInfo, GridFillOptions, InitMode, SphericalRingMetrics, WorkspacePool,
+    PAR_WORK_THRESHOLD,
 };
 
 /// Precompiled neighbor indices & normalized spherical weights for one missing reduced-grid point.
@@ -43,6 +46,131 @@ struct ActiveLapStencil {
     nbr_idx: [usize; 6],
     nbr_c: [f64; 6],
     n_nbr: usize,
+}
+
+struct ReducedWorkerWorkspace {
+    work: Vec<f64>,
+    u_bg: Vec<f64>,
+    seg_s: Vec<usize>,
+    seg_s_val: Vec<f64>,
+    seg_e: Vec<usize>,
+    seg_e_val: Vec<f64>,
+    diag_m: Vec<f64>,
+    b_scr: Vec<f64>,
+    s_diag: Vec<f64>,
+    aw_buf: Vec<f64>,
+    ksym_tmp: Vec<f64>,
+    p_grid: Vec<f64>,
+    r_m: Vec<f64>,
+    z_m: Vec<f64>,
+    p_m: Vec<f64>,
+    ap_m: Vec<f64>,
+}
+
+impl ReducedWorkerWorkspace {
+    fn new(plan: &ReducedGridFillPlan, opts: &GridFillOptions) -> Self {
+        let is_screened = matches!(opts.method, FillMethod::Screened { .. });
+        let u_bg = if is_screened {
+            vec![0.0_f64; plan.nlat]
+        } else {
+            Vec::new()
+        };
+
+        if plan.uses_sor(opts) {
+            return Self {
+                work: vec![0.0_f64; plan.npoints],
+                u_bg,
+                seg_s: Vec::new(),
+                seg_s_val: Vec::new(),
+                seg_e: Vec::new(),
+                seg_e_val: Vec::new(),
+                diag_m: Vec::new(),
+                b_scr: Vec::new(),
+                s_diag: Vec::new(),
+                aw_buf: Vec::new(),
+                ksym_tmp: Vec::new(),
+                p_grid: Vec::new(),
+                r_m: Vec::new(),
+                z_m: Vec::new(),
+                p_m: Vec::new(),
+                ap_m: Vec::new(),
+            };
+        }
+
+        let nm = plan.n_missing;
+        let mut diag_m = vec![0.0_f64; nm];
+        let mut s_diag = if is_screened {
+            vec![0.0_f64; nm]
+        } else {
+            Vec::new()
+        };
+
+        match opts.method {
+            FillMethod::Harmonic => {
+                diag_m.copy_from_slice(&plan.ksym_diag);
+            }
+            FillMethod::Screened { length_scale_rad } => {
+                let inv_l2 = 1.0 / (length_scale_rad * length_scale_rad);
+                for m_id in 0..nm {
+                    let row = plan.nodes[m_id].row;
+                    let s_j = plan.area_full[row] * inv_l2;
+                    s_diag[m_id] = s_j;
+                    diag_m[m_id] = (plan.ksym_diag[m_id] + s_j).max(1e-30);
+                }
+            }
+            FillMethod::Biharmonic => {
+                diag_m.copy_from_slice(&plan.diag_bih);
+            }
+            FillMethod::Blend {
+                alpha,
+                length_scale_rad,
+            } => {
+                let w_h = 1.0 - alpha;
+                let w_b = alpha * length_scale_rad * length_scale_rad;
+                for m_id in 0..nm {
+                    diag_m[m_id] =
+                        (w_h * plan.ksym_diag[m_id] + w_b * plan.diag_bih[m_id]).max(1e-30);
+                }
+            }
+        }
+
+        let needs_aw = matches!(
+            opts.method,
+            FillMethod::Biharmonic | FillMethod::Blend { .. }
+        );
+        let needs_ksym_tmp = matches!(opts.method, FillMethod::Blend { .. });
+
+        Self {
+            work: vec![0.0_f64; plan.npoints],
+            u_bg,
+            seg_s: Vec::new(),
+            seg_s_val: Vec::new(),
+            seg_e: Vec::new(),
+            seg_e_val: Vec::new(),
+            diag_m,
+            b_scr: if is_screened {
+                vec![0.0_f64; nm]
+            } else {
+                Vec::new()
+            },
+            s_diag,
+            aw_buf: if needs_aw {
+                vec![0.0_f64; plan.active_stencils.len()]
+            } else {
+                Vec::new()
+            },
+            ksym_tmp: if needs_ksym_tmp {
+                vec![0.0_f64; nm]
+            } else {
+                Vec::new()
+            },
+            p_grid: vec![0.0_f64; plan.npoints],
+            r_m: vec![0.0_f64; nm],
+            z_m: vec![0.0_f64; nm],
+            p_m: vec![0.0_f64; nm],
+            ap_m: vec![0.0_f64; nm],
+        }
+    }
 }
 
 /// Reusable precomputed solver plan for a packed reduced Gaussian grid `(pl, colat_rad, mask)`.
@@ -467,6 +595,29 @@ impl ReducedGridFillPlan {
         Ok(())
     }
 
+    fn uses_sor(&self, opts: &GridFillOptions) -> bool {
+        matches!(
+            opts.method,
+            FillMethod::Harmonic | FillMethod::Screened { .. }
+        ) && (opts.omega.is_some() || self.gap_radius <= 12)
+    }
+
+    fn fill_slice_with_workspace<T: GridFillFloat>(
+        &self,
+        g_slice: &mut [T],
+        opts: &GridFillOptions,
+        ws: &mut ReducedWorkerWorkspace,
+    ) -> Result<GridFillInfo, String> {
+        for (dst, &src) in ws.work.iter_mut().zip(g_slice[..self.npoints].iter()) {
+            *dst = src.to_f64();
+        }
+        let info = self.solve_work_slice(ws, opts)?;
+        for &idx in &self.missing_cells {
+            g_slice[idx] = T::from_f64(ws.work[idx]);
+        }
+        Ok(info)
+    }
+
     /// Fill a single packed `(sum(pl),)` reduced Gaussian slice in-place.
     pub fn fill_slice<T: GridFillFloat>(
         &self,
@@ -480,12 +631,8 @@ impl ReducedGridFillPlan {
         if self.n_missing == 0 {
             return Ok(GridFillInfo::empty());
         }
-        let mut work: Vec<f64> = grid[..self.npoints].iter().map(|v| v.to_f64()).collect();
-        let info = self.solve_work_slice(&mut work, opts)?;
-        for &idx in &self.missing_cells {
-            grid[idx] = T::from_f64(work[idx]);
-        }
-        Ok(info)
+        let mut ws = ReducedWorkerWorkspace::new(self, opts);
+        self.fill_slice_with_workspace(grid, opts, &mut ws)
     }
 
     /// Fill a C-order `(nt, sum(pl))` batch sharing this plan's mask in parallel.
@@ -508,29 +655,25 @@ impl ReducedGridFillPlan {
 
         let mut infos = vec![GridFillInfo::empty(); nt];
         if nt >= 2 && nt * self.npoints >= PAR_WORK_THRESHOLD {
+            let pool = WorkspacePool::new(current_num_threads().min(nt));
             let g_c = DisjointChunksMut::new(&mut grids[..nt * self.npoints], self.npoints);
             let i_c = DisjointChunksMut::new(&mut infos, 1);
-            par_try_for_each_index(nt, |k| {
-                let g_slice = g_c.take(k);
-                let mut work: Vec<f64> = g_slice.iter().map(|v| v.to_f64()).collect();
-                let info = self.solve_work_slice(&mut work, opts)?;
-                for &idx in &self.missing_cells {
-                    g_slice[idx] = T::from_f64(work[idx]);
+            par_try_for_each_range(nt, |start, end| -> Result<(), String> {
+                let mut ws = pool.checkout(|| ReducedWorkerWorkspace::new(self, opts));
+                for k in start..end {
+                    let g_slice = g_c.take(k);
+                    let dst = i_c.take_one(k);
+                    *dst = self.fill_slice_with_workspace(g_slice, opts, &mut ws)?;
                 }
-                *i_c.take_one(k) = info;
-                Ok::<(), String>(())
+                Ok(())
             })?;
         } else {
+            let mut ws = ReducedWorkerWorkspace::new(self, opts);
             for (g_slice, dst) in grids[..nt * self.npoints]
                 .chunks_mut(self.npoints)
                 .zip(infos.iter_mut())
             {
-                let mut work: Vec<f64> = g_slice.iter().map(|v| v.to_f64()).collect();
-                let info = self.solve_work_slice(&mut work, opts)?;
-                for &idx in &self.missing_cells {
-                    g_slice[idx] = T::from_f64(work[idx]);
-                }
-                *dst = info;
+                *dst = self.fill_slice_with_workspace(g_slice, opts, &mut ws)?;
             }
         }
 
@@ -659,29 +802,25 @@ impl ReducedGridFillPlan {
         Ok(infos)
     }
 
-    fn initialize_work(&self, work: &mut [f64], init_mode: InitMode) -> f64 {
-        let global_mean = global_valid_mean(work, &self.mask);
+    fn initialize_work(&self, ws: &mut ReducedWorkerWorkspace, init_mode: InitMode) -> f64 {
+        let global_mean = global_valid_mean(&ws.work, &self.mask);
         let fallback = match init_mode {
             InitMode::Constant(v) => v,
             InitMode::ZonalMean | InitMode::ZonalLinear => global_mean,
         };
-        let mut seg_s = Vec::new();
-        let mut seg_s_val = Vec::new();
-        let mut seg_e = Vec::new();
-        let mut seg_e_val = Vec::new();
         for j in 0..self.nlat {
             let s = self.offsets[j];
             let e = self.offsets[j + 1];
             initialize_ring_values(
-                &mut work[s..e],
+                &mut ws.work[s..e],
                 &self.mask[s..e],
                 init_mode,
                 true,
                 fallback,
-                &mut seg_s,
-                &mut seg_s_val,
-                &mut seg_e,
-                &mut seg_e_val,
+                &mut ws.seg_s,
+                &mut ws.seg_s_val,
+                &mut ws.seg_e,
+                &mut ws.seg_e_val,
             );
         }
         global_mean
@@ -689,12 +828,12 @@ impl ReducedGridFillPlan {
 
     fn solve_work_slice(
         &self,
-        work: &mut [f64],
+        ws: &mut ReducedWorkerWorkspace,
         opts: &GridFillOptions,
     ) -> Result<GridFillInfo, String> {
-        let (scale, n_valid) = compute_field_scale(work, &self.mask);
+        let (scale, n_valid) = compute_field_scale(&ws.work, &self.mask);
         let tol = resolve_tolerance(opts.tol, scale)?;
-        let global_mean = self.initialize_work(work, opts.init_mode);
+        let global_mean = self.initialize_work(ws, opts.init_mode);
 
         if n_valid == 0 {
             return Ok(GridFillInfo {
@@ -709,22 +848,18 @@ impl ReducedGridFillPlan {
             });
         }
 
-        let u_bg = match opts.method {
-            FillMethod::Screened { .. } => Some(compute_zonal_background_reduced(
-                work,
+        let has_u_bg = matches!(opts.method, FillMethod::Screened { .. });
+        if has_u_bg {
+            compute_zonal_background_reduced(
+                &ws.work,
                 &self.mask,
                 &self.offsets,
                 global_mean,
-            )),
-            _ => None,
-        };
+                &mut ws.u_bg,
+            );
+        }
 
-        let use_sor = matches!(
-            opts.method,
-            FillMethod::Harmonic | FillMethod::Screened { .. }
-        ) && (opts.omega.is_some() || self.gap_radius <= 12);
-
-        if use_sor {
+        if self.uses_sor(opts) {
             let inv_l2 = match opts.method {
                 FillMethod::Screened { length_scale_rad } => {
                     1.0 / (length_scale_rad * length_scale_rad)
@@ -736,19 +871,16 @@ impl ReducedGridFillPlan {
                 .unwrap_or_else(|| optimal_sor_omega(self.gap_radius));
             let max_iter =
                 resolve_max_iter(opts.max_iter, opts.method, self.gap_radius, tol.rtol, false);
-            Ok(self.solve_multicolor_sor(
-                work,
-                omega,
-                inv_l2,
-                u_bg.as_deref(),
-                scale,
-                tol,
-                max_iter,
-            ))
+            let u_bg = if has_u_bg {
+                Some(ws.u_bg.as_slice())
+            } else {
+                None
+            };
+            Ok(self.solve_multicolor_sor(&mut ws.work, omega, inv_l2, u_bg, scale, tol, max_iter))
         } else {
             let max_iter =
                 resolve_max_iter(opts.max_iter, opts.method, self.gap_radius, tol.rtol, true);
-            Ok(self.solve_pcg(work, opts.method, u_bg.as_deref(), scale, tol, max_iter))
+            Ok(self.solve_pcg(ws, opts.method, scale, tol, max_iter))
         }
     }
 
@@ -897,55 +1029,36 @@ impl ReducedGridFillPlan {
 
     fn solve_pcg(
         &self,
-        work: &mut [f64],
+        ws: &mut ReducedWorkerWorkspace,
         method: FillMethod,
-        u_bg: Option<&[f64]>,
         scale: f64,
         tol: ResolvedTolerance,
         max_iter: u32,
     ) -> GridFillInfo {
         let nm = self.n_missing;
-        let mut diag_m = vec![0.0_f64; nm];
-        let mut b_scr = vec![0.0_f64; nm];
-        let mut s_diag = vec![0.0_f64; nm];
+        let ReducedWorkerWorkspace {
+            work,
+            u_bg,
+            diag_m,
+            b_scr,
+            s_diag,
+            aw_buf,
+            ksym_tmp,
+            p_grid,
+            r_m,
+            z_m,
+            p_m,
+            ap_m,
+            ..
+        } = ws;
 
-        match method {
-            FillMethod::Harmonic => {
-                diag_m.copy_from_slice(&self.ksym_diag);
-            }
-            FillMethod::Screened { length_scale_rad } => {
-                let inv_l2 = 1.0 / (length_scale_rad * length_scale_rad);
-                for m_id in 0..nm {
-                    let row = self.nodes[m_id].row;
-                    let s_j = self.area_full[row] * inv_l2;
-                    s_diag[m_id] = s_j;
-                    diag_m[m_id] = (self.ksym_diag[m_id] + s_j).max(1e-30);
-                    b_scr[m_id] = u_bg.map_or(0.0, |bg| s_j * bg[row]);
-                }
-            }
-            FillMethod::Biharmonic => {
-                diag_m.copy_from_slice(&self.diag_bih);
-            }
-            FillMethod::Blend {
-                alpha,
-                length_scale_rad,
-            } => {
-                let w_h = 1.0 - alpha;
-                let w_b = alpha * length_scale_rad * length_scale_rad;
-                for m_id in 0..nm {
-                    diag_m[m_id] =
-                        (w_h * self.ksym_diag[m_id] + w_b * self.diag_bih[m_id]).max(1e-30);
-                }
+        let is_screened = matches!(method, FillMethod::Screened { .. });
+        if is_screened {
+            for m_id in 0..nm {
+                let row = self.nodes[m_id].row;
+                b_scr[m_id] = s_diag[m_id] * u_bg[row];
             }
         }
-
-        let mut aw_buf = vec![0.0_f64; self.active_stencils.len()];
-        let mut ksym_tmp = vec![0.0_f64; nm];
-        let mut p_grid = vec![0.0_f64; self.npoints];
-        let mut r_m = vec![0.0_f64; nm];
-        let mut z_m = vec![0.0_f64; nm];
-        let mut p_m = vec![0.0_f64; nm];
-        let mut ap_m = vec![0.0_f64; nm];
 
         let eval_op = |grid: &[f64],
                        out_m: &mut [f64],
@@ -984,7 +1097,11 @@ impl ReducedGridFillPlan {
                 eval_op(work, r_m, aw_buf, ksym_tmp);
                 let mut abs_res = 0.0_f64;
                 for m_id in 0..nm {
-                    let r = b_scr[m_id] - r_m[m_id];
+                    let r = if is_screened {
+                        b_scr[m_id] - r_m[m_id]
+                    } else {
+                        0.0 - r_m[m_id]
+                    };
                     r_m[m_id] = r;
                     let nr = (r / diag_m[m_id]).abs();
                     if nr > abs_res {
@@ -1035,7 +1152,7 @@ impl ReducedGridFillPlan {
             tol.rtol * scale
         };
 
-        let mut abs_residual = compute_res(work, &mut r_m, &mut aw_buf, &mut ksym_tmp);
+        let mut abs_residual = compute_res(work, r_m, aw_buf, ksym_tmp);
         if max_iter == 0 {
             return GridFillInfo {
                 converged: abs_residual <= tol_target,
@@ -1061,7 +1178,7 @@ impl ReducedGridFillPlan {
             };
         }
 
-        apply_precond(&r_m, &mut z_m);
+        apply_precond(r_m, z_m);
         let mut rz = 0.0_f64;
         for m_id in 0..nm {
             let v = z_m[m_id];
@@ -1076,14 +1193,14 @@ impl ReducedGridFillPlan {
 
         while iter < max_iter {
             iter += 1;
-            eval_op(&p_grid, &mut ap_m, &mut aw_buf, &mut ksym_tmp);
+            eval_op(p_grid, ap_m, aw_buf, ksym_tmp);
 
             let mut p_ap = 0.0_f64;
             for m_id in 0..nm {
                 p_ap += p_m[m_id] * ap_m[m_id];
             }
             if !p_ap.is_finite() || p_ap <= 1e-300 * rz.abs().max(1.0) {
-                abs_residual = compute_res(work, &mut r_m, &mut aw_buf, &mut ksym_tmp);
+                abs_residual = compute_res(work, r_m, aw_buf, ksym_tmp);
                 converged = abs_residual <= tol_target;
                 break;
             }
@@ -1108,7 +1225,7 @@ impl ReducedGridFillPlan {
             abs_residual = max_nr;
 
             let refreshed = if iter.is_multiple_of(50) || abs_residual <= tol_target {
-                abs_residual = compute_res(work, &mut r_m, &mut aw_buf, &mut ksym_tmp);
+                abs_residual = compute_res(work, r_m, aw_buf, ksym_tmp);
                 true
             } else {
                 false
@@ -1119,14 +1236,14 @@ impl ReducedGridFillPlan {
                 break;
             }
 
-            apply_precond(&r_m, &mut z_m);
+            apply_precond(r_m, z_m);
             let mut rz_new = 0.0_f64;
             for m_id in 0..nm {
                 rz_new += r_m[m_id] * z_m[m_id];
             }
             if !rz_new.is_finite() || rz_new <= 0.0 {
                 if !refreshed {
-                    abs_residual = compute_res(work, &mut r_m, &mut aw_buf, &mut ksym_tmp);
+                    abs_residual = compute_res(work, r_m, aw_buf, ksym_tmp);
                 }
                 converged = abs_residual <= tol_target;
                 break;
@@ -1141,7 +1258,7 @@ impl ReducedGridFillPlan {
         }
 
         if !converged {
-            abs_residual = compute_res(work, &mut r_m, &mut aw_buf, &mut ksym_tmp);
+            abs_residual = compute_res(work, r_m, aw_buf, ksym_tmp);
             converged = abs_residual <= tol_target;
         }
 

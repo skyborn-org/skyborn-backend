@@ -19,6 +19,11 @@ fn split_range(start: usize, end: usize, grain: usize, f: &(dyn Fn(usize, usize)
     );
 }
 
+#[inline]
+pub(crate) fn current_num_threads() -> usize {
+    rayon::current_num_threads().max(1)
+}
+
 #[inline(never)]
 pub(crate) fn par_for_each_index(len: usize, f: &(dyn Fn(usize) + Sync)) {
     if len == 0 {
@@ -41,6 +46,60 @@ pub(crate) fn par_for_each_index(len: usize, f: &(dyn Fn(usize) + Sync)) {
             f(idx);
         }
     });
+}
+
+#[inline(never)]
+fn par_try_for_each_range_erased(len: usize, f: &(dyn Fn(usize, usize) -> bool + Sync)) {
+    if len == 0 {
+        return;
+    }
+    if len == 1 {
+        let _ = f(0, 1);
+        return;
+    }
+    let n_workers = current_num_threads().min(len);
+    if n_workers <= 1 {
+        let _ = f(0, len);
+        return;
+    }
+    let aborted = AtomicBool::new(false);
+    let grain = len.div_ceil(n_workers.saturating_mul(2)).max(1);
+    split_range(0, len, grain, &|start, end| {
+        if aborted.load(Ordering::Acquire) {
+            return;
+        }
+        if !f(start, end) {
+            aborted.store(true, Ordering::Release);
+        }
+    });
+}
+
+pub(crate) fn par_try_for_each_range<E, F>(len: usize, f: F) -> Result<(), E>
+where
+    E: Send,
+    F: Fn(usize, usize) -> Result<(), E> + Sync,
+{
+    if len == 0 {
+        return Ok(());
+    }
+    if len == 1 {
+        return f(0, 1);
+    }
+    let first_err: Mutex<Option<E>> = Mutex::new(None);
+    par_try_for_each_range_erased(len, &|start, end| match f(start, end) {
+        Ok(()) => true,
+        Err(err) => {
+            let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(err);
+            }
+            false
+        }
+    });
+    match first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn par_try_for_each_index<E, F>(len: usize, f: F) -> Result<(), E>

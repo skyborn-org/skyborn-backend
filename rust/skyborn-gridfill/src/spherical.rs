@@ -1,7 +1,9 @@
 //! True spherical-metric conservative solver and reusable [`SphericalGridFillPlan`]
 //! for regular (with or without poles) and full Gaussian latitude-longitude grids.
 
-use crate::parallel::{par_try_for_each_index, DisjointChunksMut};
+use crate::parallel::{
+    current_num_threads, par_try_for_each_index, par_try_for_each_range, DisjointChunksMut,
+};
 
 use crate::convergence::{
     compute_field_scale, compute_gap_radius_2d, optimal_sor_omega, resolve_max_iter,
@@ -11,7 +13,7 @@ use crate::{
     cartesian_to_uv, compute_spherical_ring_metrics, compute_zonal_background_regular,
     global_valid_mean, initialize_ring_values, uv_to_cartesian, FillMethod, GridFillFloat,
     GridFillInfo, GridFillOptions, InitMode, MaxIterSpec, SphericalRingMetrics, ToleranceSpec,
-    PAR_WORK_THRESHOLD,
+    WorkspacePool, PAR_WORK_THRESHOLD,
 };
 
 /// Legacy options controlling spherical-metric Poisson/Laplace grid filling on regular,
@@ -62,6 +64,211 @@ struct SorNode {
     e_idx: usize,
 }
 
+const FLAG_IS_POLE: u8 = 1 << 0;
+const FLAG_NORTH_IS_POLE: u8 = 1 << 1;
+const FLAG_SOUTH_IS_POLE: u8 = 1 << 2;
+const FLAG_FIRST_COL: u8 = 1 << 3;
+const FLAG_LAST_COL: u8 = 1 << 4;
+
+#[derive(Clone, Copy)]
+struct StencilCell {
+    idx: u32,
+    row: u32,
+    n_idx: u32,
+    s_idx: u32,
+    w_idx: u32,
+    e_idx: u32,
+    flags: u8,
+}
+
+impl StencilCell {
+    #[inline(always)]
+    fn idx(self) -> usize {
+        self.idx as usize
+    }
+
+    #[inline(always)]
+    fn row(self) -> usize {
+        self.row as usize
+    }
+
+    #[inline(always)]
+    fn n_idx(self) -> usize {
+        self.n_idx as usize
+    }
+
+    #[inline(always)]
+    fn s_idx(self) -> usize {
+        self.s_idx as usize
+    }
+
+    #[inline(always)]
+    fn w_idx(self) -> usize {
+        self.w_idx as usize
+    }
+
+    #[inline(always)]
+    fn e_idx(self) -> usize {
+        self.e_idx as usize
+    }
+
+    #[inline(always)]
+    fn is_pole(self) -> bool {
+        (self.flags & FLAG_IS_POLE) != 0
+    }
+
+    #[inline(always)]
+    fn north_is_pole(self) -> bool {
+        (self.flags & FLAG_NORTH_IS_POLE) != 0
+    }
+
+    #[inline(always)]
+    fn south_is_pole(self) -> bool {
+        (self.flags & FLAG_SOUTH_IS_POLE) != 0
+    }
+
+    #[inline(always)]
+    fn is_first_col(self) -> bool {
+        (self.flags & FLAG_FIRST_COL) != 0
+    }
+
+    #[inline(always)]
+    fn is_last_col(self) -> bool {
+        (self.flags & FLAG_LAST_COL) != 0
+    }
+}
+
+struct SphericalWorkerWorkspace {
+    work: Vec<f64>,
+    u_bg: Vec<f64>,
+    seg_s: Vec<usize>,
+    seg_s_val: Vec<f64>,
+    seg_e: Vec<usize>,
+    seg_e_val: Vec<f64>,
+    diag_m: Vec<f64>,
+    b_scr: Vec<f64>,
+    r_m: Vec<f64>,
+    z_m: Vec<f64>,
+    p_m: Vec<f64>,
+    ap_m: Vec<f64>,
+    p_grid: Vec<f64>,
+    k_buf: Vec<f64>,
+    y_buf: Vec<f64>,
+    ky_buf: Vec<f64>,
+    ssor_buf: Vec<f64>,
+}
+
+impl SphericalWorkerWorkspace {
+    fn new(plan: &SphericalGridFillPlan, opts: &GridFillOptions) -> Self {
+        let is_screened = matches!(opts.method, FillMethod::Screened { .. });
+        let u_bg = if is_screened {
+            vec![0.0_f64; plan.nlat]
+        } else {
+            Vec::new()
+        };
+
+        if plan.uses_sor(opts) {
+            return Self {
+                work: vec![0.0_f64; plan.plane],
+                u_bg,
+                seg_s: Vec::new(),
+                seg_s_val: Vec::new(),
+                seg_e: Vec::new(),
+                seg_e_val: Vec::new(),
+                diag_m: Vec::new(),
+                b_scr: Vec::new(),
+                r_m: Vec::new(),
+                z_m: Vec::new(),
+                p_m: Vec::new(),
+                ap_m: Vec::new(),
+                p_grid: Vec::new(),
+                k_buf: Vec::new(),
+                y_buf: Vec::new(),
+                ky_buf: Vec::new(),
+                ssor_buf: Vec::new(),
+            };
+        }
+
+        let nm = plan.n_missing;
+        let mut diag_m = vec![0.0_f64; nm];
+        match opts.method {
+            FillMethod::Harmonic => {
+                for (m_id, cell) in plan.missing_stencils.iter().enumerate() {
+                    diag_m[m_id] = plan.metrics.diag_harm[cell.row()].max(1e-30);
+                }
+            }
+            FillMethod::Screened { length_scale_rad } => {
+                let inv_l2 = 1.0 / (length_scale_rad * length_scale_rad);
+                for (m_id, cell) in plan.missing_stencils.iter().enumerate() {
+                    let j = cell.row();
+                    let s_j = plan.metrics.area[j] * inv_l2;
+                    diag_m[m_id] = (plan.metrics.diag_harm[j] + s_j).max(1e-30);
+                }
+            }
+            FillMethod::Biharmonic => {
+                diag_m.copy_from_slice(&plan.diag_bih);
+            }
+            FillMethod::Blend {
+                alpha,
+                length_scale_rad,
+            } => {
+                let w_h = 1.0 - alpha;
+                let w_b = alpha * length_scale_rad * length_scale_rad;
+                for (m_id, cell) in plan.missing_stencils.iter().enumerate() {
+                    diag_m[m_id] = (w_h * plan.metrics.diag_harm[cell.row()]
+                        + w_b * plan.diag_bih[m_id])
+                        .max(1e-30);
+                }
+            }
+        }
+
+        let needs_bih_bufs = matches!(
+            opts.method,
+            FillMethod::Biharmonic | FillMethod::Blend { .. }
+        );
+        let needs_ssor_buf = matches!(
+            opts.method,
+            FillMethod::Harmonic | FillMethod::Screened { .. }
+        );
+
+        Self {
+            work: vec![0.0_f64; plan.plane],
+            u_bg,
+            seg_s: Vec::new(),
+            seg_s_val: Vec::new(),
+            seg_e: Vec::new(),
+            seg_e_val: Vec::new(),
+            diag_m,
+            b_scr: if is_screened {
+                vec![0.0_f64; nm]
+            } else {
+                Vec::new()
+            },
+            r_m: vec![0.0_f64; nm],
+            z_m: vec![0.0_f64; nm],
+            p_m: vec![0.0_f64; nm],
+            ap_m: vec![0.0_f64; nm],
+            p_grid: vec![0.0_f64; plan.plane],
+            k_buf: vec![0.0_f64; plan.plane],
+            y_buf: if needs_bih_bufs {
+                vec![0.0_f64; plan.plane]
+            } else {
+                Vec::new()
+            },
+            ky_buf: if needs_bih_bufs {
+                vec![0.0_f64; plan.plane]
+            } else {
+                Vec::new()
+            },
+            ssor_buf: if needs_ssor_buf {
+                vec![0.0_f64; plan.plane]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
 /// Reusable precomputed solver plan for a fixed spherical regular/Gaussian grid geometry and mask.
 ///
 /// Precomputes conservative finite-volume ring metrics, symmetric stiffness conductances,
@@ -82,8 +289,10 @@ pub struct SphericalGridFillPlan {
     has_high_anisotropy: bool,
     // Ordered list of all masked cell linear indices (row-major).
     missing_cells: Vec<usize>,
+    // Precomputed flat stencil entries for masked cells (row-major).
+    missing_stencils: Vec<StencilCell>,
     // Masked cells + 1-ring valid boundary collar (for matrix-free K A^-1 K).
-    active_cells: Vec<usize>,
+    active_stencils: Vec<StencilCell>,
     // Non-pole Red / Black / Odd-seam nodes for RB-SOR.
     red_nodes: Vec<SorNode>,
     black_nodes: Vec<SorNode>,
@@ -106,6 +315,9 @@ impl SphericalGridFillPlan {
             ));
         }
         let plane = nlat * nlon;
+        if u32::try_from(plane).is_err() {
+            return Err(format!("grid plane size {plane} exceeds u32::MAX"));
+        }
         if colat_rad.len() != nlat {
             return Err(format!(
                 "colat_rad length {} does not match nlat {nlat}",
@@ -126,7 +338,46 @@ impl SphericalGridFillPlan {
         let has_north_pole = metrics.is_pole[0];
         let has_south_pole = metrics.is_pole[nlat - 1];
 
+        let make_stencil = |j: usize, i: usize| -> StencilCell {
+            let row_off = j * nlon;
+            let idx = row_off + i;
+            let n_idx = if j > 0 { (j - 1) * nlon + i } else { idx };
+            let s_idx = if j + 1 < nlat {
+                (j + 1) * nlon + i
+            } else {
+                idx
+            };
+            let w_idx = row_off + if i == 0 { nlon - 1 } else { i - 1 };
+            let e_idx = row_off + if i + 1 == nlon { 0 } else { i + 1 };
+            let mut flags = 0_u8;
+            if metrics.is_pole[j] {
+                flags |= FLAG_IS_POLE;
+            }
+            if j > 0 && metrics.is_pole[j - 1] {
+                flags |= FLAG_NORTH_IS_POLE;
+            }
+            if j + 1 < nlat && metrics.is_pole[j + 1] {
+                flags |= FLAG_SOUTH_IS_POLE;
+            }
+            if i == 0 {
+                flags |= FLAG_FIRST_COL;
+            }
+            if i + 1 == nlon {
+                flags |= FLAG_LAST_COL;
+            }
+            StencilCell {
+                idx: idx as u32,
+                row: j as u32,
+                n_idx: n_idx as u32,
+                s_idx: s_idx as u32,
+                w_idx: w_idx as u32,
+                e_idx: e_idx as u32,
+                flags,
+            }
+        };
+
         let mut missing_cells = Vec::new();
+        let mut missing_stencils = Vec::new();
         let mut red_nodes = Vec::new();
         let mut black_nodes = Vec::new();
         let mut seam_nodes = Vec::new();
@@ -142,24 +393,18 @@ impl SphericalGridFillPlan {
                     continue;
                 }
                 row_has_missing = true;
+                let stencil = make_stencil(j, i);
                 missing_cells.push(idx);
+                missing_stencils.push(stencil);
 
                 if !is_pole {
-                    let n_idx = if j > 0 { (j - 1) * nlon + i } else { idx };
-                    let s_idx = if j + 1 < nlat {
-                        (j + 1) * nlon + i
-                    } else {
-                        idx
-                    };
-                    let w_idx = row_off + if i == 0 { nlon - 1 } else { i - 1 };
-                    let e_idx = row_off + if i + 1 == nlon { 0 } else { i + 1 };
                     let node = SorNode {
                         idx,
                         row: j,
-                        n_idx,
-                        s_idx,
-                        w_idx,
-                        e_idx,
+                        n_idx: stencil.n_idx(),
+                        s_idx: stencil.s_idx(),
+                        w_idx: stencil.w_idx(),
+                        e_idx: stencil.e_idx(),
                     };
                     if odd_nlon && i == nlon - 1 {
                         seam_nodes.push(node);
@@ -176,45 +421,43 @@ impl SphericalGridFillPlan {
         }
 
         let n_missing = missing_cells.len();
-        let has_high_anisotropy = missing_cells.iter().any(|&idx| {
-            let j = idx / nlon;
-            if metrics.is_pole[j] {
+        let has_high_anisotropy = missing_stencils.iter().any(|cell| {
+            let j = cell.row();
+            if cell.is_pole() {
                 return true;
             }
             let c_merid = metrics.cn[j] + metrics.cs[j];
             c_merid <= 0.0 || (metrics.cew[j] / c_merid) > 12.0
         });
 
-        // Build `active_cells = M union B_1` (cells needed for `y = A^-1 K u` so `K y` on `M` is exact).
+        // Build `active_stencils = M union B_1` (cells needed for `y = A^-1 K u` so `K y` on `M` is exact).
         let mut is_active = vec![false; plane];
-        for &idx in &missing_cells {
-            let j = idx / nlon;
-            let i = idx % nlon;
-            is_active[idx] = true;
-            if metrics.is_pole[j] {
+        for cell in &missing_stencils {
+            let j = cell.row();
+            is_active[cell.idx()] = true;
+            if cell.is_pole() {
                 let adj = if j == 0 { 1 } else { nlat - 2 };
                 let adj_off = adj * nlon;
                 is_active[adj_off..adj_off + nlon].fill(true);
                 continue;
             }
             if j > 0 {
-                if metrics.is_pole[j - 1] {
+                if cell.north_is_pole() {
                     is_active[..nlon].fill(true);
                 } else {
-                    is_active[(j - 1) * nlon + i] = true;
+                    is_active[cell.n_idx()] = true;
                 }
             }
             if j + 1 < nlat {
-                if metrics.is_pole[j + 1] {
+                if cell.south_is_pole() {
                     let poff = (nlat - 1) * nlon;
                     is_active[poff..poff + nlon].fill(true);
                 } else {
-                    is_active[(j + 1) * nlon + i] = true;
+                    is_active[cell.s_idx()] = true;
                 }
             }
-            let row_off = j * nlon;
-            is_active[row_off + if i == 0 { nlon - 1 } else { i - 1 }] = true;
-            is_active[row_off + if i + 1 == nlon { 0 } else { i + 1 }] = true;
+            is_active[cell.w_idx()] = true;
+            is_active[cell.e_idx()] = true;
         }
         // If any cell on row 1 (or nlat-2) is active and adjacent row is a pole, ensure pole row is active.
         if has_north_pole && (0..nlon).any(|k| is_active[nlon + k]) {
@@ -225,21 +468,23 @@ impl SphericalGridFillPlan {
             is_active[poff..poff + nlon].fill(true);
         }
 
-        let mut active_cells = Vec::new();
-        for (idx, &flag) in is_active.iter().enumerate() {
-            if flag {
-                active_cells.push(idx);
+        let mut active_stencils = Vec::new();
+        for j in 0..nlat {
+            let row_off = j * nlon;
+            for i in 0..nlon {
+                if is_active[row_off + i] {
+                    active_stencils.push(make_stencil(j, i));
+                }
             }
         }
 
         // Exact diagonal of `L^T A L = K A^-1 K` on `missing_cells`.
         let mut diag_bih = vec![0.0_f64; n_missing];
         let inv_nlon = 1.0 / (nlon as f64);
-        for (m_id, &idx) in missing_cells.iter().enumerate() {
-            let j = idx / nlon;
-            let i = idx % nlon;
+        for (m_id, cell) in missing_stencils.iter().enumerate() {
+            let j = cell.row();
             let mut d = 0.0_f64;
-            if metrics.is_pole[j] {
+            if cell.is_pole() {
                 let adj = if j == 0 { 1 } else { nlat - 2 };
                 let g_pole = metrics.diag_harm[j];
                 d += (g_pole * g_pole) / metrics.area[j];
@@ -249,7 +494,7 @@ impl SphericalGridFillPlan {
                 d += (d_self * d_self) / metrics.area[j];
                 if j > 0 {
                     let gn = metrics.gn[j];
-                    if metrics.is_pole[j - 1] {
+                    if cell.north_is_pole() {
                         d += (gn * gn) * inv_nlon / metrics.area[j - 1];
                     } else {
                         d += (gn * gn) / metrics.area[j - 1];
@@ -257,7 +502,7 @@ impl SphericalGridFillPlan {
                 }
                 if j + 1 < nlat {
                     let gs = metrics.gs[j];
-                    if metrics.is_pole[j + 1] {
+                    if cell.south_is_pole() {
                         d += (gs * gs) * inv_nlon / metrics.area[j + 1];
                     } else {
                         d += (gs * gs) / metrics.area[j + 1];
@@ -265,7 +510,6 @@ impl SphericalGridFillPlan {
                 }
                 let gew = metrics.gew[j];
                 d += 2.0 * (gew * gew) / metrics.area[j];
-                let _ = i;
             }
             diag_bih[m_id] = d.max(1e-30);
         }
@@ -283,7 +527,8 @@ impl SphericalGridFillPlan {
             has_south_pole,
             has_high_anisotropy,
             missing_cells,
-            active_cells,
+            missing_stencils,
+            active_stencils,
             red_nodes,
             black_nodes,
             seam_nodes,
@@ -334,6 +579,29 @@ impl SphericalGridFillPlan {
         Ok(())
     }
 
+    fn uses_sor(&self, opts: &GridFillOptions) -> bool {
+        matches!(
+            opts.method,
+            FillMethod::Harmonic | FillMethod::Screened { .. }
+        ) && (opts.omega.is_some() || (self.gap_radius <= 5 && !self.has_high_anisotropy))
+    }
+
+    fn fill_slice_with_workspace<T: GridFillFloat>(
+        &self,
+        g_slice: &mut [T],
+        opts: &GridFillOptions,
+        ws: &mut SphericalWorkerWorkspace,
+    ) -> Result<GridFillInfo, String> {
+        for (dst, &src) in ws.work.iter_mut().zip(g_slice[..self.plane].iter()) {
+            *dst = src.to_f64();
+        }
+        let info = self.solve_work_slice(ws, opts)?;
+        for &idx in &self.missing_cells {
+            g_slice[idx] = T::from_f64(ws.work[idx]);
+        }
+        Ok(info)
+    }
+
     /// Fill a single `(nlat, nlon)` grid slice in-place.
     pub fn fill_slice<T: GridFillFloat>(
         &self,
@@ -347,12 +615,8 @@ impl SphericalGridFillPlan {
         if self.n_missing == 0 {
             return Ok(GridFillInfo::empty());
         }
-        let mut work: Vec<f64> = grid[..self.plane].iter().map(|v| v.to_f64()).collect();
-        let info = self.solve_work_slice(&mut work, opts)?;
-        for &idx in &self.missing_cells {
-            grid[idx] = T::from_f64(work[idx]);
-        }
-        Ok(info)
+        let mut ws = SphericalWorkerWorkspace::new(self, opts);
+        self.fill_slice_with_workspace(grid, opts, &mut ws)
     }
 
     /// Fill a C-order `(nt, nlat, nlon)` batch sharing this plan's mask in parallel.
@@ -374,35 +638,27 @@ impl SphericalGridFillPlan {
         }
 
         let mut infos = vec![GridFillInfo::empty(); nt];
-        let solve_one = |g_slice: &mut [T], info_out: &mut GridFillInfo| -> Result<(), String> {
-            let mut work: Vec<f64> = g_slice.iter().map(|v| v.to_f64()).collect();
-            let info = self.solve_work_slice(&mut work, opts)?;
-            for &idx in &self.missing_cells {
-                g_slice[idx] = T::from_f64(work[idx]);
-            }
-            *info_out = info;
-            Ok(())
-        };
 
         if nt >= 2 && nt * self.plane >= PAR_WORK_THRESHOLD {
+            let pool = WorkspacePool::new(current_num_threads().min(nt));
             let g_c = DisjointChunksMut::new(&mut grids[..nt * self.plane], self.plane);
             let i_c = DisjointChunksMut::new(&mut infos, 1);
-            par_try_for_each_index(nt, |k| {
-                let g_slice = g_c.take(k);
-                let mut work: Vec<f64> = g_slice.iter().map(|v| v.to_f64()).collect();
-                let info = self.solve_work_slice(&mut work, opts)?;
-                for &idx in &self.missing_cells {
-                    g_slice[idx] = T::from_f64(work[idx]);
+            par_try_for_each_range(nt, |start, end| -> Result<(), String> {
+                let mut ws = pool.checkout(|| SphericalWorkerWorkspace::new(self, opts));
+                for k in start..end {
+                    let g_slice = g_c.take(k);
+                    let info_out = i_c.take_one(k);
+                    *info_out = self.fill_slice_with_workspace(g_slice, opts, &mut ws)?;
                 }
-                *i_c.take_one(k) = info;
-                Ok::<(), String>(())
+                Ok(())
             })?;
         } else {
+            let mut ws = SphericalWorkerWorkspace::new(self, opts);
             for (g_slice, info_out) in grids[..nt * self.plane]
                 .chunks_mut(self.plane)
                 .zip(infos.iter_mut())
             {
-                solve_one(g_slice, info_out)?;
+                *info_out = self.fill_slice_with_workspace(g_slice, opts, &mut ws)?;
             }
         }
 
@@ -527,29 +783,25 @@ impl SphericalGridFillPlan {
         Ok(infos)
     }
 
-    fn initialize_work(&self, work: &mut [f64], init_mode: InitMode) -> f64 {
-        let global_mean = global_valid_mean(work, &self.mask);
+    fn initialize_work(&self, ws: &mut SphericalWorkerWorkspace, init_mode: InitMode) -> f64 {
+        let global_mean = global_valid_mean(&ws.work, &self.mask);
         let fallback = match init_mode {
             InitMode::Constant(v) => v,
             InitMode::ZonalMean | InitMode::ZonalLinear => global_mean,
         };
-        let mut seg_s = Vec::new();
-        let mut seg_s_val = Vec::new();
-        let mut seg_e = Vec::new();
-        let mut seg_e_val = Vec::new();
         for j in 0..self.nlat {
             let s = j * self.nlon;
             let e = s + self.nlon;
             initialize_ring_values(
-                &mut work[s..e],
+                &mut ws.work[s..e],
                 &self.mask[s..e],
                 init_mode,
                 true,
                 fallback,
-                &mut seg_s,
-                &mut seg_s_val,
-                &mut seg_e,
-                &mut seg_e_val,
+                &mut ws.seg_s,
+                &mut ws.seg_s_val,
+                &mut ws.seg_e,
+                &mut ws.seg_e_val,
             );
         }
         global_mean
@@ -557,12 +809,12 @@ impl SphericalGridFillPlan {
 
     fn solve_work_slice(
         &self,
-        work: &mut [f64],
+        ws: &mut SphericalWorkerWorkspace,
         opts: &GridFillOptions,
     ) -> Result<GridFillInfo, String> {
-        let (scale, n_valid) = compute_field_scale(work, &self.mask);
+        let (scale, n_valid) = compute_field_scale(&ws.work, &self.mask);
         let tol = resolve_tolerance(opts.tol, scale)?;
-        let global_mean = self.initialize_work(work, opts.init_mode);
+        let global_mean = self.initialize_work(ws, opts.init_mode);
 
         if n_valid == 0 {
             return Ok(GridFillInfo {
@@ -577,24 +829,19 @@ impl SphericalGridFillPlan {
             });
         }
 
-        let u_bg = match opts.method {
-            FillMethod::Screened { .. } => Some(compute_zonal_background_regular(
-                work,
+        let has_u_bg = matches!(opts.method, FillMethod::Screened { .. });
+        if has_u_bg {
+            compute_zonal_background_regular(
+                &ws.work,
                 &self.mask,
                 self.nlat,
                 self.nlon,
                 global_mean,
-            )),
-            _ => None,
-        };
+                &mut ws.u_bg,
+            );
+        }
 
-        let use_sor = matches!(
-            opts.method,
-            FillMethod::Harmonic | FillMethod::Screened { .. }
-        ) && (opts.omega.is_some()
-            || (self.gap_radius <= 5 && !self.has_high_anisotropy));
-
-        if use_sor {
+        if self.uses_sor(opts) {
             let inv_l2 = match opts.method {
                 FillMethod::Screened { length_scale_rad } => {
                     1.0 / (length_scale_rad * length_scale_rad)
@@ -606,11 +853,16 @@ impl SphericalGridFillPlan {
                 .unwrap_or_else(|| optimal_sor_omega(self.gap_radius));
             let max_iter =
                 resolve_max_iter(opts.max_iter, opts.method, self.gap_radius, tol.rtol, false);
-            Ok(self.solve_rb_sor(work, omega, inv_l2, u_bg.as_deref(), scale, tol, max_iter))
+            let u_bg = if has_u_bg {
+                Some(ws.u_bg.as_slice())
+            } else {
+                None
+            };
+            Ok(self.solve_rb_sor(&mut ws.work, omega, inv_l2, u_bg, scale, tol, max_iter))
         } else {
             let max_iter =
                 resolve_max_iter(opts.max_iter, opts.method, self.gap_radius, tol.rtol, true);
-            Ok(self.solve_pcg(work, opts.method, u_bg.as_deref(), scale, tol, max_iter))
+            Ok(self.solve_pcg(ws, opts.method, scale, tol, max_iter))
         }
     }
 
@@ -640,10 +892,9 @@ impl SphericalGridFillPlan {
             adj_s_mean = self.row_mean(work, self.nlat - 2);
         }
 
-        for &idx in &self.missing_cells {
-            let j = idx / self.nlon;
-            let i = idx % self.nlon;
-            let cur = work[idx];
+        for cell in &self.missing_stencils {
+            let j = cell.row();
+            let cur = work[cell.idx()];
             let s_j = if inv_l2 > 0.0 {
                 self.metrics.area[j] * inv_l2
             } else {
@@ -654,25 +905,20 @@ impl SphericalGridFillPlan {
                 None => 0.0,
             };
 
-            let r = if self.metrics.is_pole[j] {
+            let r = if cell.is_pole() {
                 let adj_mean = if j == 0 { adj_n_mean } else { adj_s_mean };
                 let g_pole = self.metrics.diag_harm[j];
                 let target = (g_pole * adj_mean + bg_term) / (g_pole + s_j);
                 (target - cur).abs()
             } else {
-                let n_val = if j > 0 {
-                    work[(j - 1) * self.nlon + i]
-                } else {
-                    0.0
-                };
+                let n_val = if j > 0 { work[cell.n_idx()] } else { 0.0 };
                 let s_val = if j + 1 < self.nlat {
-                    work[(j + 1) * self.nlon + i]
+                    work[cell.s_idx()]
                 } else {
                     0.0
                 };
-                let row_off = j * self.nlon;
-                let w_val = work[row_off + if i == 0 { self.nlon - 1 } else { i - 1 }];
-                let e_val = work[row_off + if i + 1 == self.nlon { 0 } else { i + 1 }];
+                let w_val = work[cell.w_idx()];
+                let e_val = work[cell.e_idx()];
                 let d_tot = self.metrics.diag_harm[j] + s_j;
                 let target = (self.metrics.gn[j] * n_val
                     + self.metrics.gs[j] * s_val
@@ -810,7 +1056,7 @@ impl SphericalGridFillPlan {
     }
 
     /// Compute `(K u)` on a selected list of grid cells (using symmetric rank-1 pole coupling).
-    fn apply_k_on_cells(&self, grid: &[f64], cells: &[usize], out: &mut [f64]) {
+    fn apply_k_on_cells(&self, grid: &[f64], cells: &[StencilCell], out: &mut [f64]) {
         let p0_mean = if self.has_north_pole {
             self.row_mean(grid, 0)
         } else {
@@ -832,35 +1078,34 @@ impl SphericalGridFillPlan {
             0.0
         };
 
-        for &idx in cells {
-            let j = idx / self.nlon;
-            let i = idx % self.nlon;
-            if self.metrics.is_pole[j] {
+        for cell in cells {
+            let j = cell.row();
+            let idx = cell.idx();
+            if cell.is_pole() {
                 let adj_mean = if j == 0 { p1_mean } else { ps_adj_mean };
                 out[idx] = self.metrics.diag_harm[j] * (grid[idx] - adj_mean);
                 continue;
             }
             let n_val = if j > 0 {
-                if self.metrics.is_pole[j - 1] {
+                if cell.north_is_pole() {
                     p0_mean
                 } else {
-                    grid[(j - 1) * self.nlon + i]
+                    grid[cell.n_idx()]
                 }
             } else {
                 0.0
             };
             let s_val = if j + 1 < self.nlat {
-                if self.metrics.is_pole[j + 1] {
+                if cell.south_is_pole() {
                     ps_mean
                 } else {
-                    grid[(j + 1) * self.nlon + i]
+                    grid[cell.s_idx()]
                 }
             } else {
                 0.0
             };
-            let row_off = j * self.nlon;
-            let w_val = grid[row_off + if i == 0 { self.nlon - 1 } else { i - 1 }];
-            let e_val = grid[row_off + if i + 1 == self.nlon { 0 } else { i + 1 }];
+            let w_val = grid[cell.w_idx()];
+            let e_val = grid[cell.e_idx()];
             out[idx] = self.metrics.diag_harm[j] * grid[idx]
                 - self.metrics.gn[j] * n_val
                 - self.metrics.gs[j] * s_val
@@ -870,60 +1115,39 @@ impl SphericalGridFillPlan {
 
     fn solve_pcg(
         &self,
-        work: &mut [f64],
+        ws: &mut SphericalWorkerWorkspace,
         method: FillMethod,
-        u_bg: Option<&[f64]>,
         scale: f64,
         tol: ResolvedTolerance,
         max_iter: u32,
     ) -> GridFillInfo {
         let nm = self.n_missing;
-        let mut diag_m = vec![0.0_f64; nm];
-        let mut b_scr = vec![0.0_f64; nm];
+        let SphericalWorkerWorkspace {
+            work,
+            u_bg,
+            diag_m,
+            b_scr,
+            r_m,
+            z_m,
+            p_m,
+            ap_m,
+            p_grid,
+            k_buf,
+            y_buf,
+            ky_buf,
+            ssor_buf,
+            ..
+        } = ws;
 
-        match method {
-            FillMethod::Harmonic => {
-                for (m_id, &idx) in self.missing_cells.iter().enumerate() {
-                    let j = idx / self.nlon;
-                    diag_m[m_id] = self.metrics.diag_harm[j].max(1e-30);
-                }
-            }
-            FillMethod::Screened { length_scale_rad } => {
-                let inv_l2 = 1.0 / (length_scale_rad * length_scale_rad);
-                for (m_id, &idx) in self.missing_cells.iter().enumerate() {
-                    let j = idx / self.nlon;
-                    let s_j = self.metrics.area[j] * inv_l2;
-                    diag_m[m_id] = (self.metrics.diag_harm[j] + s_j).max(1e-30);
-                    b_scr[m_id] = u_bg.map_or(0.0, |bg| s_j * bg[j]);
-                }
-            }
-            FillMethod::Biharmonic => {
-                diag_m.copy_from_slice(&self.diag_bih);
-            }
-            FillMethod::Blend {
-                alpha,
-                length_scale_rad,
-            } => {
-                let w_h = 1.0 - alpha;
-                let w_b = alpha * length_scale_rad * length_scale_rad;
-                for (m_id, &idx) in self.missing_cells.iter().enumerate() {
-                    let j = idx / self.nlon;
-                    diag_m[m_id] =
-                        (w_h * self.metrics.diag_harm[j] + w_b * self.diag_bih[m_id]).max(1e-30);
-                }
+        let is_screened = matches!(method, FillMethod::Screened { .. });
+        if let FillMethod::Screened { length_scale_rad } = method {
+            let inv_l2 = 1.0 / (length_scale_rad * length_scale_rad);
+            for (m_id, cell) in self.missing_stencils.iter().enumerate() {
+                let j = cell.row();
+                let s_j = self.metrics.area[j] * inv_l2;
+                b_scr[m_id] = s_j * u_bg[j];
             }
         }
-
-        let mut k_buf = vec![0.0_f64; self.plane];
-        let mut y_buf = vec![0.0_f64; self.plane];
-        let mut ky_buf = vec![0.0_f64; self.plane];
-        let mut p_grid = vec![0.0_f64; self.plane];
-        let mut ssor_buf = vec![0.0_f64; self.plane];
-
-        let mut r_m = vec![0.0_f64; nm];
-        let mut z_m = vec![0.0_f64; nm];
-        let mut p_m = vec![0.0_f64; nm];
-        let mut ap_m = vec![0.0_f64; nm];
 
         let eval_op = |grid: &[f64],
                        out_m: &mut [f64],
@@ -932,26 +1156,27 @@ impl SphericalGridFillPlan {
                        ky_buf: &mut [f64]| {
             match method {
                 FillMethod::Harmonic => {
-                    self.apply_k_on_cells(grid, &self.missing_cells, k_buf);
+                    self.apply_k_on_cells(grid, &self.missing_stencils, k_buf);
                     for (m_id, &idx) in self.missing_cells.iter().enumerate() {
                         out_m[m_id] = k_buf[idx];
                     }
                 }
                 FillMethod::Screened { length_scale_rad } => {
                     let inv_l2 = 1.0 / (length_scale_rad * length_scale_rad);
-                    self.apply_k_on_cells(grid, &self.missing_cells, k_buf);
-                    for (m_id, &idx) in self.missing_cells.iter().enumerate() {
-                        let j = idx / self.nlon;
-                        out_m[m_id] = k_buf[idx] + (self.metrics.area[j] * inv_l2) * grid[idx];
+                    self.apply_k_on_cells(grid, &self.missing_stencils, k_buf);
+                    for (m_id, cell) in self.missing_stencils.iter().enumerate() {
+                        let idx = cell.idx();
+                        out_m[m_id] =
+                            k_buf[idx] + (self.metrics.area[cell.row()] * inv_l2) * grid[idx];
                     }
                 }
                 FillMethod::Biharmonic => {
-                    self.apply_k_on_cells(grid, &self.active_cells, k_buf);
-                    for &idx in &self.active_cells {
-                        let j = idx / self.nlon;
-                        y_buf[idx] = k_buf[idx] / self.metrics.area[j];
+                    self.apply_k_on_cells(grid, &self.active_stencils, k_buf);
+                    for cell in &self.active_stencils {
+                        let idx = cell.idx();
+                        y_buf[idx] = k_buf[idx] / self.metrics.area[cell.row()];
                     }
-                    self.apply_k_on_cells(y_buf, &self.missing_cells, ky_buf);
+                    self.apply_k_on_cells(y_buf, &self.missing_stencils, ky_buf);
                     for (m_id, &idx) in self.missing_cells.iter().enumerate() {
                         out_m[m_id] = ky_buf[idx];
                     }
@@ -962,12 +1187,12 @@ impl SphericalGridFillPlan {
                 } => {
                     let w_h = 1.0 - alpha;
                     let w_b = alpha * length_scale_rad * length_scale_rad;
-                    self.apply_k_on_cells(grid, &self.active_cells, k_buf);
-                    for &idx in &self.active_cells {
-                        let j = idx / self.nlon;
-                        y_buf[idx] = k_buf[idx] / self.metrics.area[j];
+                    self.apply_k_on_cells(grid, &self.active_stencils, k_buf);
+                    for cell in &self.active_stencils {
+                        let idx = cell.idx();
+                        y_buf[idx] = k_buf[idx] / self.metrics.area[cell.row()];
                     }
-                    self.apply_k_on_cells(y_buf, &self.missing_cells, ky_buf);
+                    self.apply_k_on_cells(y_buf, &self.missing_stencils, ky_buf);
                     for (m_id, &idx) in self.missing_cells.iter().enumerate() {
                         out_m[m_id] = w_h * k_buf[idx] + w_b * ky_buf[idx];
                     }
@@ -984,7 +1209,11 @@ impl SphericalGridFillPlan {
             eval_op(work, r_m, k_buf, y_buf, ky_buf);
             let mut abs_res = 0.0_f64;
             for m_id in 0..nm {
-                let r = b_scr[m_id] - r_m[m_id];
+                let r = if is_screened {
+                    b_scr[m_id] - r_m[m_id]
+                } else {
+                    0.0 - r_m[m_id]
+                };
                 r_m[m_id] = r;
                 let nr = (r / diag_m[m_id]).abs();
                 if nr > abs_res {
@@ -1011,9 +1240,8 @@ impl SphericalGridFillPlan {
 
             // Forward sweep (`m_id = 0..nm`, increasing row-major order).
             let mut last_row = usize::MAX;
-            for (m_id, &idx) in self.missing_cells.iter().enumerate() {
-                let j = idx / self.nlon;
-                let i = idx % self.nlon;
+            for (m_id, cell) in self.missing_stencils.iter().enumerate() {
+                let j = cell.row();
                 if j != last_row {
                     if self.has_north_pole && j == 1 {
                         let s: f64 = ssor_buf[..self.nlon].iter().sum();
@@ -1027,37 +1255,35 @@ impl SphericalGridFillPlan {
                     last_row = j;
                 }
                 let mut lower_sum = 0.0_f64;
-                if self.metrics.is_pole[j] {
+                if cell.is_pole() {
                     if j == self.nlat - 1 {
                         lower_sum += self.metrics.gn[j] * ps_adj_mean;
                     }
                 } else {
                     if j > 0 {
-                        if self.metrics.is_pole[j - 1] {
+                        if cell.north_is_pole() {
                             lower_sum += self.metrics.gn[j] * p0_mean;
                         } else {
-                            lower_sum += self.metrics.gn[j] * ssor_buf[(j - 1) * self.nlon + i];
+                            lower_sum += self.metrics.gn[j] * ssor_buf[cell.n_idx()];
                         }
                     }
-                    let row_off = j * self.nlon;
-                    if i > 0 {
-                        lower_sum += self.metrics.gew[j] * ssor_buf[row_off + i - 1];
+                    if !cell.is_first_col() {
+                        lower_sum += self.metrics.gew[j] * ssor_buf[cell.w_idx()];
                     }
-                    if i == self.nlon - 1 {
-                        lower_sum += self.metrics.gew[j] * ssor_buf[row_off];
+                    if cell.is_last_col() {
+                        lower_sum += self.metrics.gew[j] * ssor_buf[cell.e_idx()];
                     }
                 }
                 let val = om * (r_m[m_id] + lower_sum) / diag_m[m_id];
-                ssor_buf[idx] = val;
+                ssor_buf[cell.idx()] = val;
             }
 
             // Backward sweep (`m_id = nm-1..=0`, decreasing row-major order).
             let mut p1_mean = 0.0_f64;
             let mut ps_mean = 0.0_f64;
             let mut last_row_rev = usize::MAX;
-            for (m_id, &idx) in self.missing_cells.iter().enumerate().rev() {
-                let j = idx / self.nlon;
-                let i = idx % self.nlon;
+            for (m_id, cell) in self.missing_stencils.iter().enumerate().rev() {
+                let j = cell.row();
                 if j != last_row_rev {
                     if self.has_south_pole && j == self.nlat - 2 {
                         let off = (self.nlat - 1) * self.nlon;
@@ -1077,26 +1303,26 @@ impl SphericalGridFillPlan {
                     last_row_rev = j;
                 }
                 let mut upper_sum = 0.0_f64;
-                if self.metrics.is_pole[j] {
+                if cell.is_pole() {
                     if j == 0 {
                         upper_sum += self.metrics.gs[j] * p1_mean;
                     }
                 } else {
                     if j + 1 < self.nlat {
-                        if self.metrics.is_pole[j + 1] {
+                        if cell.south_is_pole() {
                             upper_sum += self.metrics.gs[j] * ps_mean;
                         } else {
-                            upper_sum += self.metrics.gs[j] * ssor_buf[(j + 1) * self.nlon + i];
+                            upper_sum += self.metrics.gs[j] * ssor_buf[cell.s_idx()];
                         }
                     }
-                    let row_off = j * self.nlon;
-                    if i + 1 < self.nlon {
-                        upper_sum += self.metrics.gew[j] * ssor_buf[row_off + i + 1];
+                    if !cell.is_last_col() {
+                        upper_sum += self.metrics.gew[j] * ssor_buf[cell.e_idx()];
                     }
-                    if i == 0 {
-                        upper_sum += self.metrics.gew[j] * ssor_buf[row_off + self.nlon - 1];
+                    if cell.is_first_col() {
+                        upper_sum += self.metrics.gew[j] * ssor_buf[cell.w_idx()];
                     }
                 }
+                let idx = cell.idx();
                 let val = ssor_buf[idx] + om * upper_sum / diag_m[m_id];
                 ssor_buf[idx] = val;
                 z_m[m_id] = val;
@@ -1109,7 +1335,7 @@ impl SphericalGridFillPlan {
             tol.rtol * scale
         };
 
-        let mut abs_residual = compute_res(work, &mut r_m, &mut k_buf, &mut y_buf, &mut ky_buf);
+        let mut abs_residual = compute_res(work, r_m, k_buf, y_buf, ky_buf);
         if max_iter == 0 {
             return GridFillInfo {
                 converged: abs_residual <= tol_target,
@@ -1135,7 +1361,7 @@ impl SphericalGridFillPlan {
             };
         }
 
-        apply_precond(&r_m, &mut z_m, &mut ssor_buf);
+        apply_precond(r_m, z_m, ssor_buf);
         let mut rz = 0.0_f64;
         for m_id in 0..nm {
             let v = z_m[m_id];
@@ -1150,14 +1376,14 @@ impl SphericalGridFillPlan {
 
         while iter < max_iter {
             iter += 1;
-            eval_op(&p_grid, &mut ap_m, &mut k_buf, &mut y_buf, &mut ky_buf);
+            eval_op(p_grid, ap_m, k_buf, y_buf, ky_buf);
 
             let mut p_ap = 0.0_f64;
             for m_id in 0..nm {
                 p_ap += p_m[m_id] * ap_m[m_id];
             }
             if !p_ap.is_finite() || p_ap <= 1e-300 * rz.abs().max(1.0) {
-                abs_residual = compute_res(work, &mut r_m, &mut k_buf, &mut y_buf, &mut ky_buf);
+                abs_residual = compute_res(work, r_m, k_buf, y_buf, ky_buf);
                 converged = abs_residual <= tol_target;
                 break;
             }
@@ -1182,7 +1408,7 @@ impl SphericalGridFillPlan {
             abs_residual = max_nr;
 
             let refreshed = if iter.is_multiple_of(50) || abs_residual <= tol_target {
-                abs_residual = compute_res(work, &mut r_m, &mut k_buf, &mut y_buf, &mut ky_buf);
+                abs_residual = compute_res(work, r_m, k_buf, y_buf, ky_buf);
                 true
             } else {
                 false
@@ -1193,14 +1419,14 @@ impl SphericalGridFillPlan {
                 break;
             }
 
-            apply_precond(&r_m, &mut z_m, &mut ssor_buf);
+            apply_precond(r_m, z_m, ssor_buf);
             let mut rz_new = 0.0_f64;
             for m_id in 0..nm {
                 rz_new += r_m[m_id] * z_m[m_id];
             }
             if !rz_new.is_finite() || rz_new <= 0.0 {
                 if !refreshed {
-                    abs_residual = compute_res(work, &mut r_m, &mut k_buf, &mut y_buf, &mut ky_buf);
+                    abs_residual = compute_res(work, r_m, k_buf, y_buf, ky_buf);
                 }
                 converged = abs_residual <= tol_target;
                 break;
@@ -1215,7 +1441,7 @@ impl SphericalGridFillPlan {
         }
 
         if !converged {
-            abs_residual = compute_res(work, &mut r_m, &mut k_buf, &mut y_buf, &mut ky_buf);
+            abs_residual = compute_res(work, r_m, k_buf, y_buf, ky_buf);
             converged = abs_residual <= tol_target;
         }
 
