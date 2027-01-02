@@ -5,6 +5,7 @@ from __future__ import annotations
 from skybornbackend._backend_rs.lanczos import (
     apply_filter_1d,
     apply_filter_1d_batch,
+    apply_filter_1d_batch_skipna,
     apply_filter_1d_periodic,
     apply_filter_2d,
     apply_filter_3d,
@@ -16,6 +17,7 @@ __all__ = [
     "apply_filter_1d",
     "apply_filter_1d_periodic",
     "apply_filter_1d_batch",
+    "apply_filter_1d_batch_skipna",
     "apply_filter_2d",
     "apply_filter_3d",
 ]
