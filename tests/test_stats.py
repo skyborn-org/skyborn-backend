@@ -400,6 +400,16 @@ def test_lanczos_apply_filter_1d_batch_skipna():
     # Validation errors
     with pytest.raises(ValueError, match="weights must be non-empty"):
         apply_filter_1d_batch_skipna(mat, np.array([], dtype=np.float64))
+    even_w = np.full(4, 0.25, dtype=np.float64)
+    row_5 = np.zeros((1, 5), dtype=np.float64)
+    with pytest.raises(ValueError, match="weights must have odd length"):
+        apply_filter_1d_batch_skipna(row_5, even_w)
+    with pytest.raises(ValueError, match="weights must have odd length"):
+        apply_filter_1d(row_5[0], even_w)
+    with pytest.raises(ValueError, match="weights must have odd length"):
+        apply_filter_1d_periodic(row_5[0], even_w)
+    with pytest.raises(ValueError, match="weights must have odd length"):
+        apply_filter_1d_batch(row_5, even_w, False)
     with pytest.raises(ValueError, match="min_periods must be >= 1"):
         apply_filter_1d_batch_skipna(mat, simple_w, min_periods=0)
     with pytest.raises(ValueError, match="Unknown boundary mode"):

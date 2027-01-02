@@ -213,7 +213,7 @@ fn convolve_1d_reflect_range_uninit(
     let mwt_i = mwt as isize;
     let end = start + dst.len();
 
-    if n < 2 * mwt + 1 {
+    if n < nwt {
         for (off, out_slot) in dst.iter_mut().enumerate() {
             let ii = (start + off) as isize;
             let mut acc = 0.0_f64;
@@ -226,7 +226,7 @@ fn convolve_1d_reflect_range_uninit(
     }
 
     let int_lo = mwt;
-    let int_hi = n - mwt;
+    let int_hi = n - (nwt - 1 - mwt);
 
     // Left boundary portion within [start, end)
     let left_end = end.min(int_lo);
@@ -278,7 +278,7 @@ fn convolve_1d_periodic_range_uninit(
     let mwt_i = mwt as isize;
     let end = start + dst.len();
 
-    if n < 2 * mwt + 1 {
+    if n < nwt {
         for (off, out_slot) in dst.iter_mut().enumerate() {
             let ii = (start + off) as isize;
             let mut acc = 0.0_f64;
@@ -292,7 +292,7 @@ fn convolve_1d_periodic_range_uninit(
     }
 
     let int_lo = mwt;
-    let int_hi = n - mwt;
+    let int_hi = n - (nwt - 1 - mwt);
 
     let left_end = end.min(int_lo);
     for i in start..left_end {
@@ -564,7 +564,7 @@ fn convolve_1d_skipna_range_uninit(
     let fill_is_nan = fill_value.is_nan();
     let end = start + dst.len();
 
-    if n < 2 * mwt + 1 {
+    if n < nwt {
         for (off, out_slot) in dst.iter_mut().enumerate() {
             out_slot.write(convolve_1d_skipna_boundary_point(
                 data,
@@ -581,7 +581,7 @@ fn convolve_1d_skipna_range_uninit(
     }
 
     let int_lo = mwt;
-    let int_hi = n - mwt;
+    let int_hi = n - (nwt - 1 - mwt);
 
     let left_end = end.min(int_lo);
     for i in start..left_end {
@@ -1478,5 +1478,43 @@ mod tests {
         );
         // At i=1, valid samples are 2.0 (w=-0.5) and 4.0 (w=+0.5) -> wsum == 0.0 -> NaN
         assert!(out_zero[1].is_nan());
+    }
+
+    #[test]
+    fn test_skipna_even_weight_length_is_bounds_safe() {
+        let weights = [0.25_f64; 4];
+        let data = [1.0, 2.0, 3.0, 4.0, 5.0];
+        let mut out = vec![0.0_f64; data.len()];
+        for boundary in [
+            LanczosBoundary::Reflect,
+            LanczosBoundary::Periodic,
+            LanczosBoundary::Constant,
+        ] {
+            apply_filter_1d_batch_skipna(
+                &data,
+                1,
+                data.len(),
+                &weights,
+                boundary,
+                0.0,
+                1,
+                &mut out,
+            );
+            assert!(out.iter().all(|v| v.is_finite()));
+        }
+        // Short input (n < nwt) also stays bounds-safe
+        let short = [1.0, 2.0, 3.0];
+        let mut out_short = vec![0.0_f64; short.len()];
+        apply_filter_1d_batch_skipna(
+            &short,
+            1,
+            short.len(),
+            &weights,
+            LanczosBoundary::Constant,
+            f64::NAN,
+            1,
+            &mut out_short,
+        );
+        assert!(out_short.iter().all(|v| v.is_finite()));
     }
 }

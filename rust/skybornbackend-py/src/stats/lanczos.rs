@@ -52,8 +52,12 @@ fn apply_filter_1d<'py>(
     data: PyReadonlyArray1<'py, f64>,
     weights: PyReadonlyArray1<'py, f64>,
 ) -> PyResult<Py<PyArray1<f64>>> {
-    if weights.as_array().is_empty() {
+    let wlen = weights.as_array().len();
+    if wlen == 0 {
         return Err(PyValueError::new_err("weights must be non-empty"));
+    }
+    if wlen % 2 == 0 {
+        return Err(PyValueError::new_err("weights must have odd length"));
     }
     let d = borrow_1d_slice(&data)?;
     let w = borrow_1d_slice(&weights)?;
@@ -74,8 +78,12 @@ fn apply_filter_1d_periodic<'py>(
     data: PyReadonlyArray1<'py, f64>,
     weights: PyReadonlyArray1<'py, f64>,
 ) -> PyResult<Py<PyArray1<f64>>> {
-    if weights.as_array().is_empty() {
+    let wlen = weights.as_array().len();
+    if wlen == 0 {
         return Err(PyValueError::new_err("weights must be non-empty"));
+    }
+    if wlen % 2 == 0 {
+        return Err(PyValueError::new_err("weights must have odd length"));
     }
     let d = borrow_1d_slice(&data)?;
     let w = borrow_1d_slice(&weights)?;
@@ -101,8 +109,12 @@ fn apply_filter_1d_batch<'py>(
     weights: PyReadonlyArray1<'py, f64>,
     periodic: bool,
 ) -> PyResult<Py<PyArray2<f64>>> {
-    if weights.as_array().is_empty() {
+    let wlen = weights.as_array().len();
+    if wlen == 0 {
         return Err(PyValueError::new_err("weights must be non-empty"));
+    }
+    if wlen % 2 == 0 {
+        return Err(PyValueError::new_err("weights must have odd length"));
     }
     let view = data.as_array();
     let (nseries, n) = (view.shape()[0], view.shape()[1]);
@@ -115,7 +127,7 @@ fn apply_filter_1d_batch<'py>(
         (out, u)
     };
     if let Some(d_slice) = view.as_slice() {
-        maybe_detach(py, total * w.len(), || {
+        maybe_detach(py, total.saturating_mul(w.len()), || {
             rs_apply_1d_batch_uninit(d_slice, nseries, n, &w, periodic, out_uninit);
         });
     } else {
@@ -125,7 +137,7 @@ fn apply_filter_1d_batch<'py>(
                 packed.push(view[[row, col]]);
             }
         }
-        maybe_detach(py, total * w.len(), || {
+        maybe_detach(py, total.saturating_mul(w.len()), || {
             rs_apply_1d_batch_uninit(&packed, nseries, n, &w, periodic, out_uninit);
         });
     }
@@ -143,8 +155,12 @@ fn apply_filter_1d_batch_skipna<'py>(
     fill_value: f64,
     min_periods: isize,
 ) -> PyResult<Py<PyArray2<f64>>> {
-    if weights.as_array().is_empty() {
+    let wlen = weights.as_array().len();
+    if wlen == 0 {
         return Err(PyValueError::new_err("weights must be non-empty"));
+    }
+    if wlen % 2 == 0 {
+        return Err(PyValueError::new_err("weights must have odd length"));
     }
     if min_periods < 1 {
         return Err(PyValueError::new_err("min_periods must be >= 1"));
@@ -171,7 +187,7 @@ fn apply_filter_1d_batch_skipna<'py>(
         (out, u)
     };
     if let Some(d_slice) = view.as_slice() {
-        maybe_detach(py, total * w.len(), || {
+        maybe_detach(py, total.saturating_mul(w.len()), || {
             rs_apply_1d_batch_skipna_uninit(
                 d_slice,
                 nseries,
@@ -190,7 +206,7 @@ fn apply_filter_1d_batch_skipna<'py>(
                 packed.push(view[[row, col]]);
             }
         }
-        maybe_detach(py, total * w.len(), || {
+        maybe_detach(py, total.saturating_mul(w.len()), || {
             rs_apply_1d_batch_skipna_uninit(
                 &packed,
                 nseries,
