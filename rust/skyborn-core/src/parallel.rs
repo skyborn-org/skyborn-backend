@@ -60,6 +60,24 @@ fn get_or_create_pool(num_threads: usize) -> Result<Arc<rayon::ThreadPool>, Stri
     Ok(Arc::clone(entry))
 }
 
+/// Non-generic type-erased `ThreadPool::install` boundary so caller closures never monomorphize
+/// Rayon pool installation machinery across crates.
+#[inline(never)]
+fn install_on_pool_erased(num_threads: usize, f: &mut (dyn FnMut() + Send)) -> Result<(), String> {
+    let pool = get_or_create_pool(num_threads)?;
+    pool.install(|| f());
+    Ok(())
+}
+
+/// Non-generic type-erased `ThreadPool::install` with inline fallback if pool creation fails.
+#[inline(never)]
+fn install_on_pool_or_inline_erased(num_threads: usize, f: &mut (dyn FnMut() + Send)) {
+    match get_or_create_pool(num_threads) {
+        Ok(pool) => pool.install(|| f()),
+        Err(_) => f(),
+    }
+}
+
 /// Execute `f` inside a cached bounded Rayon thread pool when `workers` is `Some(n)`,
 /// or directly on the global Rayon pool with zero dispatch overhead when `workers` is `None`.
 ///
@@ -74,8 +92,17 @@ where
         None => Ok(f()),
         Some(0) => Err("workers must not be zero".to_string()),
         Some(n) => {
-            let pool = get_or_create_pool(n)?;
-            Ok(pool.install(f))
+            let mut slot_f = Some(f);
+            let mut slot_out = MaybeUninit::<R>::uninit();
+            let mut thunk = || {
+                if let Some(cb) = slot_f.take() {
+                    slot_out.write(cb());
+                }
+            };
+            install_on_pool_erased(n, &mut thunk)?;
+            // SAFETY: `install_on_pool_erased` returns `Ok(())` only after `pool.install`
+            // finishes invoking `thunk` exactly once without panicking.
+            Ok(unsafe { slot_out.assume_init() })
         }
     }
 }
@@ -91,10 +118,19 @@ where
 {
     match workers {
         None | Some(0) => f(),
-        Some(n) => match get_or_create_pool(n) {
-            Ok(pool) => pool.install(f),
-            Err(_) => f(),
-        },
+        Some(n) => {
+            let mut slot_f = Some(f);
+            let mut slot_out = MaybeUninit::<R>::uninit();
+            let mut thunk = || {
+                if let Some(cb) = slot_f.take() {
+                    slot_out.write(cb());
+                }
+            };
+            install_on_pool_or_inline_erased(n, &mut thunk);
+            // SAFETY: `install_on_pool_or_inline_erased` invokes `thunk` exactly once before
+            // returning normally (either via `pool.install` or inline fallback).
+            unsafe { slot_out.assume_init() }
+        }
     }
 }
 
