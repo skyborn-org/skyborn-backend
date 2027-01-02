@@ -9,7 +9,9 @@
 use std::mem::MaybeUninit;
 
 use skyborn_core::fast_math::fast_ln_f64_hp;
-use skyborn_core::parallel::{par_for_each_index, par_for_each_init, DisjointChunksMut};
+use skyborn_core::parallel::{
+    current_num_threads, par_for_each_index, par_for_each_init, DisjointChunksMut,
+};
 use skyborn_core::{BackendFloat, PAR_WORK_THRESHOLD};
 
 /// Missing-value configuration shared across `int2p` and `isentropic` kernels.
@@ -430,14 +432,21 @@ fn dinterp_pressure_1d_impl<S: F64OutSlot>(
     // Fast zero-copy path when input is already descending and contains no `xmsg`.
     if !reverse_input && !ppin.contains(&xmsg) && !xxin.contains(&xmsg) {
         if npout >= PAR_WORK_THRESHOLD {
-            let out_ch = DisjointChunksMut::new(xxout, 1);
-            par_for_each_index(out_ch.len(), &|dst_idx| {
-                let p_target = ppout[dst_idx];
-                out_ch.take_one(dst_idx).put(if p_target == xmsg {
-                    xmsg
-                } else {
-                    eval_point_desc(p_target, ppin, xxin, linlog, xmsg)
-                });
+            let chunk_size = npout
+                .div_ceil(current_num_threads().saturating_mul(4))
+                .max(1);
+            let out_ch = DisjointChunksMut::new(xxout, chunk_size);
+            par_for_each_index(out_ch.len(), &|cidx| {
+                let start = cidx * chunk_size;
+                let dst = out_ch.take(cidx);
+                for (offset, slot) in dst.iter_mut().enumerate() {
+                    let p_target = ppout[start + offset];
+                    slot.put(if p_target == xmsg {
+                        xmsg
+                    } else {
+                        eval_point_desc(p_target, ppin, xxin, linlog, xmsg)
+                    });
+                }
             });
         } else {
             eval_desc_monotonic(ppout, xxout, ppin, xxin, linlog, xmsg, reverse_output);
@@ -514,14 +523,21 @@ fn dinterp_pressure_1d_impl<S: F64OutSlot>(
     }
 
     if npout >= PAR_WORK_THRESHOLD {
-        let out_ch = DisjointChunksMut::new(xxout, 1);
-        par_for_each_index(out_ch.len(), &|dst_idx| {
-            let p_target = ppout[dst_idx];
-            out_ch.take_one(dst_idx).put(if p_target == xmsg {
-                xmsg
-            } else {
-                eval_point_desc(p_target, p_valid_ref, x_valid_ref, linlog, xmsg)
-            });
+        let chunk_size = npout
+            .div_ceil(current_num_threads().saturating_mul(4))
+            .max(1);
+        let out_ch = DisjointChunksMut::new(xxout, chunk_size);
+        par_for_each_index(out_ch.len(), &|cidx| {
+            let start = cidx * chunk_size;
+            let dst = out_ch.take(cidx);
+            for (offset, slot) in dst.iter_mut().enumerate() {
+                let p_target = ppout[start + offset];
+                slot.put(if p_target == xmsg {
+                    xmsg
+                } else {
+                    eval_point_desc(p_target, p_valid_ref, x_valid_ref, linlog, xmsg)
+                });
+            }
         });
     } else {
         eval_desc_monotonic(

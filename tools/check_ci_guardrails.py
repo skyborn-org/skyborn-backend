@@ -83,7 +83,7 @@ RAYON_DISPATCH_ALLOWLIST = frozenset(
     }
 )
 RAW_RAYON_RE = re.compile(
-    r"\.(?:into_par_iter|par_iter(?:_mut)?|par_chunks(?:_exact)?(?:_mut)?)\s*\(|\brayon::"
+    r"\.(?:into_par_iter|par_iter(?:_mut)?|par_chunks(?:_exact)?(?:_mut)?|par_slices(?:_mut)?|par_lines)\s*\(|\b(?:rayon|rayon_core)::"
 )
 RAYON_SYMBOL_CAP = 250
 WHEEL_MAX_BYTES = 5_767_168  # 5.5 MiB

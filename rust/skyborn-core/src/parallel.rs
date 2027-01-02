@@ -7,7 +7,7 @@
 use std::cell::UnsafeCell;
 use std::collections::BTreeMap;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// Return the active Rayon thread-pool width (at least `1`).
@@ -134,29 +134,103 @@ where
     }
 }
 
-/// Execute `worker` concurrently across `n_workers` logical workers on the active Rayon pool.
+/// Single `#[inline(never)]` binary-split `rayon::join` range dispatcher for the workspace.
 ///
-/// This is the single `rayon::scope` entry point for the entire workspace.
+/// Splits `[start, end)` recursively until each leaf spans at most `grain` indices, preserving
+/// contiguous cache-line and NUMA locality with zero atomic index contention.
 #[inline(never)]
-pub fn par_run_workers(n_workers: usize, worker: &(dyn Fn() + Sync)) {
-    if n_workers <= 1 {
-        worker();
+fn split_range(start: usize, end: usize, grain: usize, f: &(dyn Fn(usize, usize) + Sync)) {
+    let len = end - start;
+    if len <= grain || len <= 1 {
+        f(start, end);
         return;
     }
-    rayon::scope(|scope| {
-        for _ in 1..n_workers {
-            scope.spawn(|_| worker());
-        }
-        worker();
-    });
+    let mid = start + len / 2;
+    rayon::join(
+        || split_range(start, mid, grain, f),
+        || split_range(mid, end, grain, f),
+    );
 }
 
 #[inline]
-fn claim_batch(len: usize, n_workers: usize) -> usize {
-    (len / (n_workers * 8)).max(1)
+fn range_grain(len: usize, n_workers: usize) -> usize {
+    len.div_ceil(n_workers.saturating_mul(2)).max(1)
 }
 
-/// Invoke `f(idx)` for every `idx` in `0..len` using lock-free dynamic scheduling.
+/// Lock-free `O(num_threads)` per-worker scratch pool keyed by `rayon::current_thread_index()`.
+///
+/// Uses one `AtomicBool` lease per worker slot with stack-local fallback for nested or external
+/// calls, so no mutexes or per-leaf allocations occur on the parallel hot path.
+struct ScratchPool<S: Send, Init: Fn() -> S + Sync> {
+    busy: Box<[AtomicBool]>,
+    slots: Box<[UnsafeCell<Option<S>>]>,
+    init: Init,
+}
+
+// SAFETY: Slot `tid` is accessed exclusively while `busy[tid]` is atomically transitioned
+// `false -> true` (Acquire) until released (Release) by `ScratchLease::drop`. `S: Send` allows
+// `ScratchPool::drop` to clean up initialized slots on the caller thread after `rayon::join`.
+unsafe impl<S: Send, Init: Fn() -> S + Sync> Sync for ScratchPool<S, Init> {}
+
+struct ScratchLease<'a, S: Send> {
+    flag: Option<&'a AtomicBool>,
+    slot: Option<&'a mut Option<S>>,
+    fallback: Option<S>,
+}
+
+impl<S: Send> ScratchLease<'_, S> {
+    #[inline]
+    fn get_mut(&mut self) -> Option<&mut S> {
+        if let Some(slot) = self.slot.as_mut() {
+            return slot.as_mut();
+        }
+        self.fallback.as_mut()
+    }
+}
+
+impl<S: Send> Drop for ScratchLease<'_, S> {
+    fn drop(&mut self) {
+        if let Some(flag) = self.flag {
+            flag.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl<S: Send, Init: Fn() -> S + Sync> ScratchPool<S, Init> {
+    fn new(n_workers: usize, init: Init) -> Self {
+        let cap = n_workers.max(1);
+        let busy = (0..cap).map(|_| AtomicBool::new(false)).collect();
+        let slots = (0..cap).map(|_| UnsafeCell::new(None)).collect();
+        Self { busy, slots, init }
+    }
+
+    #[inline]
+    fn acquire(&self) -> ScratchLease<'_, S> {
+        if let Some(tid) = rayon::current_thread_index() {
+            if let Some(flag) = self.busy.get(tid) {
+                if !flag.swap(true, Ordering::Acquire) {
+                    // SAFETY: `flag` transitioned `false -> true` exclusively for this lease.
+                    let slot = unsafe { &mut *self.slots[tid].get() };
+                    if slot.is_none() {
+                        *slot = Some((self.init)());
+                    }
+                    return ScratchLease {
+                        flag: Some(flag),
+                        slot: Some(slot),
+                        fallback: None,
+                    };
+                }
+            }
+        }
+        ScratchLease {
+            flag: None,
+            slot: None,
+            fallback: Some((self.init)()),
+        }
+    }
+}
+
+/// Invoke `f(idx)` for every `idx` in `0..len` using contiguous binary-split scheduling.
 ///
 /// Each index in `0..len` is guaranteed to be visited strictly once.
 #[inline(never)]
@@ -175,14 +249,8 @@ pub fn par_for_each_index(len: usize, f: &(dyn Fn(usize) + Sync)) {
         }
         return;
     }
-    let batch = claim_batch(len, n_workers);
-    let next = AtomicUsize::new(0);
-    par_run_workers(n_workers, &|| loop {
-        let start = next.fetch_add(batch, Ordering::Relaxed);
-        if start >= len {
-            break;
-        }
-        let end = start.saturating_add(batch).min(len);
+    let grain = range_grain(len, n_workers);
+    split_range(0, len, grain, &|start, end| {
         for idx in start..end {
             f(idx);
         }
@@ -205,13 +273,11 @@ pub fn par_for_each_range(len: usize, chunk_size: usize, f: &(dyn Fn(usize, usiz
     });
 }
 
-/// Invoke `body(&mut scratch, idx)` for every `idx` in `0..len`, initializing one `scratch`
-/// value per active worker thread (`O(num_threads)`) and dropping it on that same worker thread.
-///
-/// Dispatches through the non-generic [`par_run_workers`] boundary so no Rayon scheduler code is
-/// monomorphized per caller type.
+/// Invoke `body(&mut scratch, idx)` for every `idx` in `0..len`, reusing `O(num_threads)`
+/// per-worker scratch buffers across contiguous binary-split index ranges.
 pub fn par_for_each_init<S, Init, Body>(len: usize, init: Init, body: Body)
 where
+    S: Send,
     Init: Fn() -> S + Sync,
     Body: Fn(&mut S, usize) + Sync,
 {
@@ -226,33 +292,23 @@ where
         }
         return;
     }
-    let batch = claim_batch(len, n_workers);
-    let next = AtomicUsize::new(0);
-    par_run_workers(n_workers, &|| {
-        let first = next.fetch_add(batch, Ordering::Relaxed);
-        if first >= len {
-            return;
-        }
-        let mut scratch = init();
-        let first_end = first.saturating_add(batch).min(len);
-        for idx in first..first_end {
-            body(&mut scratch, idx);
-        }
-        loop {
-            let start = next.fetch_add(batch, Ordering::Relaxed);
-            if start >= len {
-                break;
-            }
-            let end = start.saturating_add(batch).min(len);
+    let pool = ScratchPool::new(rayon::current_num_threads().max(n_workers), init);
+    let grain = range_grain(len, n_workers);
+    split_range(0, len, grain, &|start, end| {
+        let mut lease = pool.acquire();
+        if let Some(scratch) = lease.get_mut() {
             for idx in start..end {
-                body(&mut scratch, idx);
+                body(scratch, idx);
             }
         }
     });
 }
 
-/// Invoke `f(idx) -> bool` for every `idx` in `0..len` and return `true` if any call returned
-/// `true`.
+/// Invoke `f(idx) -> bool` for every `idx` in `0..len` without short-circuiting and return
+/// `true` if any call returned `true`.
+///
+/// All indices in `0..len` are guaranteed to be visited even after an earlier index returns
+/// `true`, so callers may safely perform required writes alongside returning a status flag.
 #[inline(never)]
 pub fn par_for_each_any(len: usize, f: &(dyn Fn(usize) -> bool + Sync)) -> bool {
     if len == 0 {
@@ -269,14 +325,14 @@ pub fn par_for_each_any(len: usize, f: &(dyn Fn(usize) -> bool + Sync)) -> bool 
         }
         return any;
     }
-    let next = AtomicUsize::new(0);
     let flag = AtomicBool::new(false);
-    par_run_workers(n_workers, &|| loop {
-        let idx = next.fetch_add(1, Ordering::Relaxed);
-        if idx >= len {
-            break;
+    let grain = range_grain(len, n_workers);
+    split_range(0, len, grain, &|start, end| {
+        let mut local = false;
+        for idx in start..end {
+            local |= f(idx);
         }
-        if f(idx) {
+        if local {
             flag.store(true, Ordering::Release);
         }
     });
@@ -303,19 +359,20 @@ fn par_try_for_each_erased(len: usize, step: &(dyn Fn(usize) -> bool + Sync)) {
         }
         return;
     }
-    let next = AtomicUsize::new(0);
     let aborted = AtomicBool::new(false);
-    par_run_workers(n_workers, &|| loop {
+    let grain = range_grain(len, n_workers);
+    split_range(0, len, grain, &|start, end| {
         if aborted.load(Ordering::Acquire) {
-            break;
+            return;
         }
-        let idx = next.fetch_add(1, Ordering::Relaxed);
-        if idx >= len {
-            break;
-        }
-        if !step(idx) {
-            aborted.store(true, Ordering::Release);
-            break;
+        for idx in start..end {
+            if !step(idx) {
+                aborted.store(true, Ordering::Release);
+                return;
+            }
+            if aborted.load(Ordering::Acquire) {
+                return;
+            }
         }
     });
 }
@@ -349,10 +406,11 @@ where
     }
 }
 
-/// Invoke `body(&mut scratch, idx) -> Result<(), E>` across `0..len` with `O(num_threads)`
-/// per-worker scratch initialized and dropped on the same worker thread.
+/// Invoke `body(&mut scratch, idx) -> Result<(), E>` across `0..len` reusing `O(num_threads)`
+/// per-worker scratch buffers across contiguous binary-split index ranges.
 pub fn par_try_for_each_init<S, E, Init, Body>(len: usize, init: Init, body: Body) -> Result<(), E>
 where
+    S: Send,
     E: Send,
     Init: Fn() -> S + Sync,
     Body: Fn(&mut S, usize) -> Result<(), E> + Sync,
@@ -372,34 +430,28 @@ where
         }
         return Ok(());
     }
-    let next = AtomicUsize::new(0);
+    let pool = ScratchPool::new(rayon::current_num_threads().max(n_workers), init);
     let aborted = AtomicBool::new(false);
     let first_err: Mutex<Option<E>> = Mutex::new(None);
-    par_run_workers(n_workers, &|| {
+    let grain = range_grain(len, n_workers);
+    split_range(0, len, grain, &|start, end| {
         if aborted.load(Ordering::Acquire) {
             return;
         }
-        let first = next.fetch_add(1, Ordering::Relaxed);
-        if first >= len {
-            return;
-        }
-        let mut scratch = init();
-        let mut idx = first;
-        loop {
-            if let Err(err) = body(&mut scratch, idx) {
-                let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.is_none() {
-                    *guard = Some(err);
+        let mut lease = pool.acquire();
+        if let Some(scratch) = lease.get_mut() {
+            for idx in start..end {
+                if let Err(err) = body(scratch, idx) {
+                    let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(err);
+                    }
+                    aborted.store(true, Ordering::Release);
+                    return;
                 }
-                aborted.store(true, Ordering::Release);
-                return;
-            }
-            if aborted.load(Ordering::Acquire) {
-                return;
-            }
-            idx = next.fetch_add(1, Ordering::Relaxed);
-            if idx >= len {
-                return;
+                if aborted.load(Ordering::Acquire) {
+                    return;
+                }
             }
         }
     });
@@ -414,8 +466,8 @@ struct SlotGuard<T: Send> {
     ready: Vec<AtomicBool>,
 }
 
-// SAFETY: Concurrent workers only write strictly disjoint indices claimed from
-// `AtomicUsize::fetch_add(1)` inside `par_for_each_index`, and `T: Send`.
+// SAFETY: Concurrent workers only write strictly disjoint indices produced by
+// `split_range` inside `par_for_each_index`, and `T: Send`.
 unsafe impl<T: Send> Sync for SlotGuard<T> {}
 
 impl<T: Send> SlotGuard<T> {

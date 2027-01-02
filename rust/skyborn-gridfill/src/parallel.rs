@@ -2,21 +2,21 @@
 
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 #[inline(never)]
-fn par_run_workers(n_workers: usize, worker: &(dyn Fn() + Sync)) {
-    if n_workers <= 1 {
-        worker();
+fn split_range(start: usize, end: usize, grain: usize, f: &(dyn Fn(usize, usize) + Sync)) {
+    let len = end - start;
+    if len <= grain || len <= 1 {
+        f(start, end);
         return;
     }
-    rayon::scope(|scope| {
-        for _ in 1..n_workers {
-            scope.spawn(|_| worker());
-        }
-        worker();
-    });
+    let mid = start + len / 2;
+    rayon::join(
+        || split_range(start, mid, grain, f),
+        || split_range(mid, end, grain, f),
+    );
 }
 
 #[inline(never)]
@@ -35,14 +35,8 @@ pub(crate) fn par_for_each_index(len: usize, f: &(dyn Fn(usize) + Sync)) {
         }
         return;
     }
-    let batch = (len / (n_workers * 8)).max(1);
-    let next = AtomicUsize::new(0);
-    par_run_workers(n_workers, &|| loop {
-        let start = next.fetch_add(batch, Ordering::Relaxed);
-        if start >= len {
-            break;
-        }
-        let end = start.saturating_add(batch).min(len);
+    let grain = len.div_ceil(n_workers.saturating_mul(2)).max(1);
+    split_range(0, len, grain, &|start, end| {
         for idx in start..end {
             f(idx);
         }
