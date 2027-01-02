@@ -6,7 +6,7 @@ use skyborn_core::parallel::{
     par_for_each_any, par_for_each_index, par_for_each_init, par_for_each_range, DisjointChunksMut,
 };
 use skyborn_core::PAR_WORK_THRESHOLD;
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_PI_2, PI};
 
 trait F64OutSlot: Send + Sync {
     fn put(&mut self, val: f64);
@@ -1218,6 +1218,30 @@ pub fn bilinear_regrid_nd_uninit(
     bilinear_regrid_nd_impl(field, src_lon, src_lat, tgt_lon, tgt_lat, outer_size, out)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NearestLatOrder {
+    Increasing,
+    Decreasing,
+    General,
+}
+
+fn classify_nearest_lat_order(src_lat: &[f64]) -> NearestLatOrder {
+    if src_lat.len() <= 4
+        || !src_lat
+            .iter()
+            .all(|&v| v.is_finite() && v.abs() <= FRAC_PI_2)
+    {
+        return NearestLatOrder::General;
+    }
+    if src_lat.windows(2).all(|w| w[1] > w[0]) {
+        NearestLatOrder::Increasing
+    } else if src_lat.windows(2).all(|w| w[1] < w[0]) {
+        NearestLatOrder::Decreasing
+    } else {
+        NearestLatOrder::General
+    }
+}
+
 /// Spherical great-circle nearest-neighbor flat source indices for `(ntgt_lon * ntgt_lat)`.
 pub fn nearest_neighbor_indices(
     src_lon: &[f64],
@@ -1242,36 +1266,231 @@ pub fn nearest_neighbor_indices(
     let tgt_sin_lon: Vec<f64> = tgt_lon.iter().map(|v| v.sin()).collect();
     let tgt_cos_lon: Vec<f64> = tgt_lon.iter().map(|v| v.cos()).collect();
 
+    let lat_order = classify_nearest_lat_order(src_lat);
+    let needs_neg_lon =
+        src_cos_lat.iter().any(|&c| c < 0.0) || tgt_cos_lat.iter().any(|&c| c < 0.0);
+
     let mut indices = vec![0_isize; ntgt_lon * ntgt_lat];
 
     let solve_row = |(ilon, row): (usize, &mut [isize])| {
         let sin_tl = tgt_sin_lon[ilon];
         let cos_tl = tgt_cos_lon[ilon];
+        if !sin_tl.is_finite() || !cos_tl.is_finite() {
+            return;
+        }
+
+        // Precompute longitude extrema and strict-prefix bounds for O(1) tie detection.
+        let mut first_finite_lon: Option<usize> = None;
+        let mut max_cos_dlon = f64::NEG_INFINITY;
+        let mut best_pos_lon = 0_usize;
+        let mut prefix_max_cos = f64::NEG_INFINITY;
+        let mut has_prefix_pos = false;
+
+        let mut min_cos_dlon = f64::INFINITY;
+        let mut best_neg_lon = 0_usize;
+        let mut prefix_min_cos = f64::INFINITY;
+        let mut has_prefix_neg = false;
+
+        for isrc_lon in 0..nsrc_lon {
+            let cos_dlon = cos_tl * src_cos_lon[isrc_lon] + sin_tl * src_sin_lon[isrc_lon];
+            if !cos_dlon.is_finite() {
+                continue;
+            }
+            if first_finite_lon.is_none() {
+                first_finite_lon = Some(isrc_lon);
+            }
+            if cos_dlon > max_cos_dlon {
+                if max_cos_dlon.is_finite() {
+                    prefix_max_cos = max_cos_dlon;
+                    has_prefix_pos = true;
+                }
+                max_cos_dlon = cos_dlon;
+                best_pos_lon = isrc_lon;
+            }
+            if needs_neg_lon && cos_dlon < min_cos_dlon {
+                if min_cos_dlon.is_finite() {
+                    prefix_min_cos = min_cos_dlon;
+                    has_prefix_neg = true;
+                }
+                min_cos_dlon = cos_dlon;
+                best_neg_lon = isrc_lon;
+            }
+        }
+
+        let Some(first_lon) = first_finite_lon else {
+            return;
+        };
+
+        let resolve_idx = |j: usize, a: f64, b: f64, score: f64| -> isize {
+            let lon = if b > 0.0 {
+                if has_prefix_pos && (a + b * prefix_max_cos) == score {
+                    let mut found = best_pos_lon;
+                    for isrc_lon in 0..best_pos_lon {
+                        let cos_dlon =
+                            cos_tl * src_cos_lon[isrc_lon] + sin_tl * src_sin_lon[isrc_lon];
+                        if a + b * cos_dlon == score {
+                            found = isrc_lon;
+                            break;
+                        }
+                    }
+                    found
+                } else {
+                    best_pos_lon
+                }
+            } else if b < 0.0 {
+                if has_prefix_neg && (a + b * prefix_min_cos) == score {
+                    let mut found = best_neg_lon;
+                    for isrc_lon in 0..best_neg_lon {
+                        let cos_dlon =
+                            cos_tl * src_cos_lon[isrc_lon] + sin_tl * src_sin_lon[isrc_lon];
+                        if a + b * cos_dlon == score {
+                            found = isrc_lon;
+                            break;
+                        }
+                    }
+                    found
+                } else {
+                    best_neg_lon
+                }
+            } else {
+                first_lon
+            };
+            (lon * nsrc_lat + j) as isize
+        };
+
         for (itgt_lat, dst) in row.iter_mut().enumerate() {
             let sin_tp = tgt_sin_lat[itgt_lat];
             let cos_tp = tgt_cos_lat[itgt_lat];
+            if !sin_tp.is_finite() || !cos_tp.is_finite() {
+                *dst = 0;
+                continue;
+            }
+
             let mut best_score = -2.0_f64;
-            let mut best_index = 0_isize;
-            for isrc_lon in 0..nsrc_lon {
-                let cos_dlon = cos_tl * src_cos_lon[isrc_lon] + sin_tl * src_sin_lon[isrc_lon];
-                let base_idx = isrc_lon * nsrc_lat;
-                for isrc_lat in 0..nsrc_lat {
-                    let score =
-                        sin_tp * src_sin_lat[isrc_lat] + cos_tp * src_cos_lat[isrc_lat] * cos_dlon;
-                    let cur_idx = (base_idx + isrc_lat) as isize;
-                    if score > best_score
-                        || ((score - best_score).abs() <= 1e-15 && cur_idx < best_index)
-                    {
-                        best_score = score;
-                        best_index = cur_idx;
+            let mut has_best = false;
+            let mut best_lat = 0_usize;
+            let mut best_a = 0.0_f64;
+            let mut best_b = 0.0_f64;
+            let mut best_idx: Option<isize> = None;
+
+            let mut consider = |j: usize| -> (f64, f64) {
+                let a = sin_tp * src_sin_lat[j];
+                let b = cos_tp * src_cos_lat[j];
+                let score = if b < 0.0 {
+                    a + b * min_cos_dlon
+                } else {
+                    a + b * max_cos_dlon
+                };
+                if score > best_score {
+                    best_score = score;
+                    has_best = true;
+                    best_lat = j;
+                    best_a = a;
+                    best_b = b;
+                    best_idx = None;
+                } else if has_best && score == best_score {
+                    let cur_best = match best_idx {
+                        Some(idx) => idx,
+                        None => {
+                            let idx = resolve_idx(best_lat, best_a, best_b, best_score);
+                            best_idx = Some(idx);
+                            idx
+                        }
+                    };
+                    let cand = resolve_idx(j, a, b, score);
+                    if cand < cur_best {
+                        best_lat = j;
+                        best_a = a;
+                        best_b = b;
+                        best_idx = Some(cand);
                     }
                 }
+                (score, best_score)
+            };
+
+            let unimodal_pos = if cos_tp >= 0.0 && max_cos_dlon > 0.0 {
+                match lat_order {
+                    NearestLatOrder::Increasing => {
+                        let phi_eff = sin_tp.atan2(cos_tp * max_cos_dlon);
+                        Some(src_lat.partition_point(|&v| v < phi_eff))
+                    }
+                    NearestLatOrder::Decreasing => {
+                        let phi_eff = sin_tp.atan2(cos_tp * max_cos_dlon);
+                        Some(src_lat.partition_point(|&v| v > phi_eff))
+                    }
+                    NearestLatOrder::General => None,
+                }
+            } else {
+                None
+            };
+
+            if let Some(pos) = unimodal_pos {
+                let lo = pos.saturating_sub(2);
+                let hi = (pos + 3).min(nsrc_lat);
+                let mut left_score = f64::NEG_INFINITY;
+                let mut right_score = f64::NEG_INFINITY;
+                let mut window_best = -2.0_f64;
+                for j in lo..hi {
+                    let (score, cur_best) = consider(j);
+                    window_best = cur_best;
+                    if j == lo {
+                        left_score = score;
+                    }
+                    if j + 1 == hi {
+                        right_score = score;
+                    }
+                }
+                // Extend outward if an f64 rounding plateau reaches the window boundary.
+                if lo > 0 && left_score == window_best {
+                    let mut j = lo;
+                    while j > 0 {
+                        j -= 1;
+                        let (score, cur_best) = consider(j);
+                        window_best = cur_best;
+                        if score < cur_best {
+                            break;
+                        }
+                    }
+                }
+                if hi < nsrc_lat && right_score == window_best {
+                    let mut j = hi;
+                    while j < nsrc_lat {
+                        let (score, cur_best) = consider(j);
+                        if score < cur_best {
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+            } else {
+                for j in 0..nsrc_lat {
+                    let _ = consider(j);
+                }
             }
-            *dst = best_index;
+
+            *dst = if !has_best {
+                0
+            } else if let Some(idx) = best_idx {
+                idx
+            } else {
+                resolve_idx(best_lat, best_a, best_b, best_score)
+            };
         }
     };
 
-    if ntgt_lon * ntgt_lat * nsrc_lon * nsrc_lat >= PAR_WORK_THRESHOLD * 4 {
+    let lat_work_per_tgt = match lat_order {
+        NearestLatOrder::Increasing | NearestLatOrder::Decreasing => {
+            ((usize::BITS - nsrc_lat.leading_zeros()) as usize).saturating_add(4)
+        }
+        NearestLatOrder::General => nsrc_lat,
+    };
+    let work = ntgt_lon.saturating_mul(nsrc_lon).saturating_add(
+        ntgt_lon
+            .saturating_mul(ntgt_lat)
+            .saturating_mul(lat_work_per_tgt),
+    );
+
+    if ntgt_lon >= 2 && work >= PAR_WORK_THRESHOLD * 4 {
         let idx_ch = DisjointChunksMut::new(&mut indices, ntgt_lat);
         par_for_each_index(idx_ch.len(), &|row| {
             solve_row((row, idx_ch.take(row)));
@@ -1595,5 +1814,222 @@ mod tests {
         assert!(nearest_regrid_apply_bytes(&[], &[0, 4], 2, 4, 0, &mut out).is_err());
         assert!(nearest_regrid_apply_bytes(&[], &[-1], 0, 4, 8, &mut out).is_err());
         assert!(nearest_regrid_apply_bytes(&[], &[0], 1, 0, 0, &mut out).is_err());
+    }
+
+    fn naive_nearest_neighbor_indices(
+        src_lon: &[f64],
+        src_lat: &[f64],
+        tgt_lon: &[f64],
+        tgt_lat: &[f64],
+    ) -> Vec<isize> {
+        let nsrc_lon = src_lon.len();
+        let nsrc_lat = src_lat.len();
+        let ntgt_lon = tgt_lon.len();
+        let ntgt_lat = tgt_lat.len();
+        let src_sin_lat: Vec<f64> = src_lat.iter().map(|v| v.sin()).collect();
+        let src_cos_lat: Vec<f64> = src_lat.iter().map(|v| v.cos()).collect();
+        let src_sin_lon: Vec<f64> = src_lon.iter().map(|v| v.sin()).collect();
+        let src_cos_lon: Vec<f64> = src_lon.iter().map(|v| v.cos()).collect();
+        let tgt_sin_lat: Vec<f64> = tgt_lat.iter().map(|v| v.sin()).collect();
+        let tgt_cos_lat: Vec<f64> = tgt_lat.iter().map(|v| v.cos()).collect();
+        let tgt_sin_lon: Vec<f64> = tgt_lon.iter().map(|v| v.sin()).collect();
+        let tgt_cos_lon: Vec<f64> = tgt_lon.iter().map(|v| v.cos()).collect();
+
+        let mut out = vec![0_isize; ntgt_lon * ntgt_lat];
+        for ilon in 0..ntgt_lon {
+            let sin_tl = tgt_sin_lon[ilon];
+            let cos_tl = tgt_cos_lon[ilon];
+            for itgt_lat in 0..ntgt_lat {
+                let sin_tp = tgt_sin_lat[itgt_lat];
+                let cos_tp = tgt_cos_lat[itgt_lat];
+                let mut best_score = -2.0_f64;
+                let mut best_index = 0_isize;
+                for isrc_lon in 0..nsrc_lon {
+                    let cos_dlon = cos_tl * src_cos_lon[isrc_lon] + sin_tl * src_sin_lon[isrc_lon];
+                    let base_idx = isrc_lon * nsrc_lat;
+                    for isrc_lat in 0..nsrc_lat {
+                        let score = sin_tp * src_sin_lat[isrc_lat]
+                            + cos_tp * src_cos_lat[isrc_lat] * cos_dlon;
+                        let cur_idx = (base_idx + isrc_lat) as isize;
+                        if score > best_score
+                            || ((score - best_score).abs() <= 1e-15 && cur_idx < best_index)
+                        {
+                            best_score = score;
+                            best_index = cur_idx;
+                        }
+                    }
+                }
+                out[ilon * ntgt_lat + itgt_lat] = best_index;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn nearest_neighbor_indices_exact_parity_across_grid_types() {
+        let linspace = |start: f64, end: f64, n: usize| -> Vec<f64> {
+            if n == 1 {
+                return vec![start];
+            }
+            (0..n)
+                .map(|i| start + (end - start) * (i as f64) / ((n - 1) as f64))
+                .collect()
+        };
+
+        // 1. Regular monotonic radian grid (including poles)
+        let slon_reg = linspace(0.0, 2.0 * PI * (35.0 / 36.0), 36);
+        let slat_reg = linspace(-FRAC_PI_2, FRAC_PI_2, 19);
+        let tlon_reg = linspace(0.05, 2.0 * PI - 0.05, 25);
+        let tlat_reg = linspace(-FRAC_PI_2, FRAC_PI_2, 15);
+        assert_eq!(
+            nearest_neighbor_indices(&slon_reg, &slat_reg, &tlon_reg, &tlat_reg).unwrap(),
+            naive_nearest_neighbor_indices(&slon_reg, &slat_reg, &tlon_reg, &tlat_reg),
+            "regular radian grid mismatch"
+        );
+
+        // 2. Descending latitude grid
+        let slat_desc: Vec<f64> = slat_reg.iter().copied().rev().collect();
+        let tlat_desc: Vec<f64> = tlat_reg.iter().copied().rev().collect();
+        assert_eq!(
+            nearest_neighbor_indices(&slon_reg, &slat_desc, &tlon_reg, &tlat_desc).unwrap(),
+            naive_nearest_neighbor_indices(&slon_reg, &slat_desc, &tlon_reg, &tlat_desc),
+            "descending radian grid mismatch"
+        );
+
+        // 3. Irregular and non-monotonic grids
+        let slon_irr = vec![0.0, 0.3, 0.31, 1.9, 2.5, 4.1, 5.8, 1.1];
+        let slat_irr = vec![-1.4, -0.2, 0.5, -0.8, 1.2, 0.0, 1.55];
+        let tlon_irr = vec![0.15, 0.305, 2.2, 3.9, 6.2];
+        let tlat_irr = vec![-1.5, -0.5, 0.0, 0.85, 1.56];
+        assert_eq!(
+            nearest_neighbor_indices(&slon_irr, &slat_irr, &tlon_irr, &tlat_irr).unwrap(),
+            naive_nearest_neighbor_indices(&slon_irr, &slat_irr, &tlon_irr, &tlat_irr),
+            "irregular/non-monotonic grid mismatch"
+        );
+
+        // 4. Poles, exact midpoint ties, and dense polar plateau
+        let slon_mid = vec![0.0, FRAC_PI_2, PI, 1.5 * PI];
+        let slat_mid = vec![
+            -FRAC_PI_2,
+            -0.5,
+            0.0,
+            0.5,
+            FRAC_PI_2 - 1e-9,
+            FRAC_PI_2 - 5e-10,
+            FRAC_PI_2 - 2e-10,
+            FRAC_PI_2 - 1e-10,
+            FRAC_PI_2,
+        ];
+        let tlon_mid = vec![
+            0.0,
+            PI / 4.0,
+            FRAC_PI_2,
+            0.75 * PI,
+            PI,
+            1.25 * PI,
+            1.75 * PI,
+        ];
+        let tlat_mid = vec![-FRAC_PI_2, -0.25, 0.0, 0.25, FRAC_PI_2];
+        assert_eq!(
+            nearest_neighbor_indices(&slon_mid, &slat_mid, &tlon_mid, &tlat_mid).unwrap(),
+            naive_nearest_neighbor_indices(&slon_mid, &slat_mid, &tlon_mid, &tlat_mid),
+            "pole and midpoint tie grid mismatch"
+        );
+
+        // 5. Regional grid with max_cos_dlon <= 0.0 (target > 90 deg away in longitude)
+        let slon_region = linspace(0.0, 0.5, 10);
+        let slat_region = linspace(-1.0, 1.0, 15);
+        let tlon_far = linspace(PI - 0.3, PI + 0.3, 9);
+        let tlat_far = linspace(-1.2, 1.2, 11);
+        assert_eq!(
+            nearest_neighbor_indices(&slon_region, &slat_region, &tlon_far, &tlat_far).unwrap(),
+            naive_nearest_neighbor_indices(&slon_region, &slat_region, &tlon_far, &tlat_far),
+            "regional max_cos_dlon <= 0 grid mismatch"
+        );
+
+        // 6. Degree-valued coordinates (produce negative cosines of latitude)
+        let slon_deg = linspace(0.0, 355.0, 72);
+        let slat_deg = linspace(-88.0, 88.0, 36);
+        let tlon_deg = linspace(2.5, 352.5, 40);
+        let tlat_deg = linspace(-85.0, 85.0, 21);
+        assert_eq!(
+            nearest_neighbor_indices(&slon_deg, &slat_deg, &tlon_deg, &tlat_deg).unwrap(),
+            naive_nearest_neighbor_indices(&slon_deg, &slat_deg, &tlon_deg, &tlat_deg),
+            "degree-valued grid mismatch"
+        );
+
+        // 7. NaN coordinates in src_lon, src_lat, tgt_lon, tgt_lat (including index 0 and all-NaN)
+        let slon_nan = vec![f64::NAN, 0.0, 1.0, f64::NAN, 2.5];
+        let slat_nan = vec![-1.0, f64::NAN, 0.0, 0.7, FRAC_PI_2];
+        let tlon_nan = vec![f64::NAN, 0.5, 2.0];
+        let tlat_nan = vec![-0.5, f64::NAN, FRAC_PI_2];
+        assert_eq!(
+            nearest_neighbor_indices(&slon_nan, &slat_nan, &tlon_nan, &tlat_nan).unwrap(),
+            naive_nearest_neighbor_indices(&slon_nan, &slat_nan, &tlon_nan, &tlat_nan),
+            "partial NaN grid mismatch"
+        );
+
+        let all_nan = vec![f64::NAN; 3];
+        assert_eq!(
+            nearest_neighbor_indices(&all_nan, &slat_nan, &tlon_nan, &tlat_nan).unwrap(),
+            naive_nearest_neighbor_indices(&all_nan, &slat_nan, &tlon_nan, &tlat_nan),
+            "all-NaN src_lon mismatch"
+        );
+        assert_eq!(
+            nearest_neighbor_indices(&slon_nan, &all_nan, &tlon_nan, &tlat_nan).unwrap(),
+            naive_nearest_neighbor_indices(&slon_nan, &all_nan, &tlon_nan, &tlat_nan),
+            "all-NaN src_lat mismatch"
+        );
+    }
+
+    #[test]
+    fn nearest_neighbor_indices_large_grid_scaling_regression() {
+        let nsrc_lon = 720usize;
+        let nsrc_lat = 361usize;
+        let ntgt_lon = 360usize;
+        let ntgt_lat = 181usize;
+
+        let slon: Vec<f64> = (0..nsrc_lon)
+            .map(|i| (i as f64) * (2.0 * PI / nsrc_lon as f64))
+            .collect();
+        let slat: Vec<f64> = (0..nsrc_lat)
+            .map(|i| -FRAC_PI_2 + (i as f64) * (PI / (nsrc_lat - 1) as f64))
+            .collect();
+        let tlon: Vec<f64> = (0..ntgt_lon)
+            .map(|i| (i as f64) * (2.0 * PI / ntgt_lon as f64))
+            .collect();
+        let tlat: Vec<f64> = (0..ntgt_lat)
+            .map(|i| -FRAC_PI_2 + (i as f64) * (PI / (ntgt_lat - 1) as f64))
+            .collect();
+
+        let start = std::time::Instant::now();
+        let indices = nearest_neighbor_indices(&slon, &slat, &tlon, &tlat).unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(indices.len(), ntgt_lon * ntgt_lat);
+        let src_total = (nsrc_lon * nsrc_lat) as isize;
+        assert!(indices.iter().all(|&idx| idx >= 0 && idx < src_total));
+
+        // Verify exact match on sampled target points against direct brute-force calculation.
+        for &(itx, ity) in &[
+            (0, 0),
+            (0, ntgt_lat - 1),
+            (ntgt_lon / 2, ntgt_lat / 2),
+            (ntgt_lon - 1, ntgt_lat - 1),
+        ] {
+            let expected =
+                naive_nearest_neighbor_indices(&slon, &slat, &[tlon[itx]], &[tlat[ity]])[0];
+            assert_eq!(indices[itx * ntgt_lat + ity], expected);
+        }
+
+        // In release mode, separable search must complete well under 1 second
+        // (the legacy 4D brute-force scan took ~24 seconds on 4 cores).
+        #[cfg(not(debug_assertions))]
+        assert!(
+            elapsed.as_secs_f64() < 1.0,
+            "720x361 -> 360x181 nearest_neighbor_indices regressed to {:.3}s",
+            elapsed.as_secs_f64()
+        );
+        let _ = elapsed;
     }
 }
