@@ -213,3 +213,64 @@ def test_lanczos_weights_oversized_window_raises_value_or_memory_error():
 
     with pytest.raises((ValueError, MemoryError, OverflowError)):
         backend_rs.lanczos.compute_lanczos_weights(0.25, (1 << 40) + 1, 1)
+
+
+def test_lanczos_empty_weights_raise_value_error():
+    empty_w = np.array([], dtype=np.float64)
+    valid_w = np.array([1.0], dtype=np.float64)
+
+    # 1D contiguous and non-contiguous
+    data_1d = np.zeros(32, dtype=np.float64)
+    for arr in (data_1d, data_1d[::2]):
+        with pytest.raises(ValueError):
+            apply_filter_1d(arr, empty_w)
+        with pytest.raises(ValueError):
+            apply_filter_1d_periodic(arr, empty_w)
+
+    # 1D batch contiguous and non-contiguous, reflect and periodic
+    data_batch = np.zeros((8, 16), dtype=np.float64)
+    for arr in (data_batch, data_batch[:, ::2]):
+        for periodic in (False, True):
+            with pytest.raises(ValueError):
+                apply_filter_1d_batch(arr, empty_w, periodic)
+
+    # 2D C-order, F-order, and non-contiguous
+    data_2d_c = np.zeros((8, 12), dtype=np.float64, order="C")
+    data_2d_f = np.zeros((8, 12), dtype=np.float64, order="F")
+    data_2d_nc = data_2d_c[:, ::2]
+    for arr in (data_2d_c, data_2d_f, data_2d_nc):
+        for wy, wx in ((empty_w, valid_w), (valid_w, empty_w), (empty_w, empty_w)):
+            with pytest.raises(ValueError):
+                apply_filter_2d(arr, wy, wx)
+
+    # 3D C-order, F-order, and non-contiguous
+    data_3d_c = np.zeros((4, 6, 8), dtype=np.float64, order="C")
+    data_3d_f = np.zeros((4, 6, 8), dtype=np.float64, order="F")
+    data_3d_nc = data_3d_c[:, ::2, ::2]
+    for arr in (data_3d_c, data_3d_f, data_3d_nc):
+        for wz, wy, wx in (
+            (empty_w, valid_w, valid_w),
+            (valid_w, empty_w, valid_w),
+            (valid_w, valid_w, empty_w),
+            (empty_w, empty_w, empty_w),
+        ):
+            with pytest.raises(ValueError):
+                apply_filter_3d(arr, wz, wy, wx)
+
+
+def test_lanczos_empty_data_with_valid_weights():
+    valid_w = np.array([1.0], dtype=np.float64)
+    assert apply_filter_1d(np.zeros(0, dtype=np.float64), valid_w).shape == (0,)
+    assert apply_filter_1d_periodic(np.zeros(0, dtype=np.float64), valid_w).shape == (0,)
+    assert apply_filter_1d_batch(np.zeros((0, 8), dtype=np.float64), valid_w, False).shape == (0, 8)
+    assert apply_filter_1d_batch(np.zeros((4, 0), dtype=np.float64), valid_w, True).shape == (4, 0)
+    assert apply_filter_2d(np.zeros((0, 6), dtype=np.float64), valid_w, valid_w).shape == (0, 6)
+    assert apply_filter_2d(np.zeros((6, 0), dtype=np.float64, order="F"), valid_w, valid_w).shape == (6, 0)
+    assert apply_filter_3d(np.zeros((0, 4, 4), dtype=np.float64), valid_w, valid_w, valid_w).shape == (
+        0,
+        4,
+        4,
+    )
+    assert apply_filter_3d(
+        np.zeros((4, 0, 4), dtype=np.float64, order="F"), valid_w, valid_w, valid_w
+    ).shape == (4, 0, 4)

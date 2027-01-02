@@ -316,14 +316,25 @@ fn convolve_1d_periodic_range_uninit(
     }
 }
 
+#[inline]
+fn zero_init_uninit(dst: &mut [MaybeUninit<f64>]) {
+    for slot in dst.iter_mut() {
+        slot.write(0.0);
+    }
+}
+
 /// Apply 1D Lanczos filter with mirror/reflect boundaries into an uninitialized slice.
 pub fn apply_filter_1d_uninit(data: &[f64], weights: &[f64], out: &mut [MaybeUninit<f64>]) {
     let n = data.len();
     let nwt = weights.len();
-    if n == 0 || nwt == 0 {
+    if n == 0 {
         return;
     }
     let dst = &mut out[..n];
+    if nwt == 0 {
+        zero_init_uninit(dst);
+        return;
+    }
     if n * nwt >= LANCZOS_PAR_OPS_THRESHOLD {
         let chunk = (n / current_num_threads()).max(1024);
         let chunks = DisjointChunksMut::new(dst, chunk);
@@ -352,10 +363,14 @@ pub fn apply_filter_1d_periodic_uninit(
 ) {
     let n = data.len();
     let nwt = weights.len();
-    if n == 0 || nwt == 0 {
+    if n == 0 {
         return;
     }
     let dst = &mut out[..n];
+    if nwt == 0 {
+        zero_init_uninit(dst);
+        return;
+    }
     if n * nwt >= LANCZOS_PAR_OPS_THRESHOLD {
         let chunk = (n / current_num_threads()).max(1024);
         let chunks = DisjointChunksMut::new(dst, chunk);
@@ -385,10 +400,14 @@ pub fn apply_filter_1d_batch_uninit(
     periodic: bool,
     out: &mut [MaybeUninit<f64>],
 ) {
-    if nseries == 0 || n == 0 || weights.is_empty() {
+    if nseries == 0 || n == 0 {
         return;
     }
     let total = nseries * n;
+    if weights.is_empty() {
+        zero_init_uninit(&mut out[..total]);
+        return;
+    }
     let total_ops = total.saturating_mul(weights.len());
     let run_one = |(src, dst): (&[f64], &mut [MaybeUninit<f64>])| {
         if periodic {
@@ -571,10 +590,14 @@ fn filter_outer_axis_uninit(
     weights: &[f64],
     dst: &mut [MaybeUninit<f64>],
 ) {
-    if outer == 0 || inner == 0 || weights.is_empty() {
+    if outer == 0 || inner == 0 {
         return;
     }
     let total = outer * inner;
+    if weights.is_empty() {
+        zero_init_uninit(&mut dst[..total]);
+        return;
+    }
     let total_ops = total.saturating_mul(weights.len());
     if outer >= 2 && total_ops >= LANCZOS_PAR_OPS_THRESHOLD {
         let target_tasks = current_num_threads() * 4;
@@ -605,7 +628,11 @@ pub fn apply_filter_2d_c_uninit(
     filtered: &mut [MaybeUninit<f64>],
 ) {
     let total = ny * nx;
-    if total == 0 || weights_y.is_empty() || weights_x.is_empty() {
+    if total == 0 {
+        return;
+    }
+    if weights_y.is_empty() || weights_x.is_empty() {
+        zero_init_uninit(&mut filtered[..total]);
         return;
     }
     with_scratch_f64(total, |temp_uninit| {
@@ -629,7 +656,11 @@ pub fn apply_filter_2d_f_uninit(
     filtered: &mut [MaybeUninit<f64>],
 ) {
     let total = ny * nx;
-    if total == 0 || weights_y.is_empty() || weights_x.is_empty() {
+    if total == 0 {
+        return;
+    }
+    if weights_y.is_empty() || weights_x.is_empty() {
+        zero_init_uninit(&mut filtered[..total]);
         return;
     }
     with_scratch_f64(total, |temp_uninit| {
@@ -656,7 +687,11 @@ pub fn apply_filter_3d_c_uninit(
     filtered: &mut [MaybeUninit<f64>],
 ) {
     let total = nz * ny * nx;
-    if total == 0 || weights_z.is_empty() || weights_y.is_empty() || weights_x.is_empty() {
+    if total == 0 {
+        return;
+    }
+    if weights_z.is_empty() || weights_y.is_empty() || weights_x.is_empty() {
+        zero_init_uninit(&mut filtered[..total]);
         return;
     }
     let plane_yx = ny * nx;
@@ -724,7 +759,11 @@ pub fn apply_filter_3d_f_uninit(
     filtered: &mut [MaybeUninit<f64>],
 ) {
     let total = nz * ny * nx;
-    if total == 0 || weights_z.is_empty() || weights_y.is_empty() || weights_x.is_empty() {
+    if total == 0 {
+        return;
+    }
+    if weights_z.is_empty() || weights_y.is_empty() || weights_x.is_empty() {
+        zero_init_uninit(&mut filtered[..total]);
         return;
     }
     let plane_zy = nz * ny;
@@ -953,5 +992,65 @@ mod tests {
             compute_lanczos_weights(0.25, 11, 3),
             Err(LanczosError::InvalidPassType)
         );
+    }
+
+    #[test]
+    fn test_apply_filter_uninit_empty_weights_zero_initializes() {
+        let sentinel = f64::from_bits(0xDEAD_BEEF_CAFE_BABEu64);
+        let valid_w = [1.0_f64];
+        let empty_w: [f64; 0] = [];
+
+        let check_all_zero = |buf: &[MaybeUninit<f64>]| {
+            for slot in buf {
+                // SAFETY: The kernel must initialize every element of `buf` before returning.
+                let val = unsafe { slot.assume_init() };
+                assert_eq!(val.to_bits(), 0.0_f64.to_bits());
+            }
+        };
+
+        let data1 = vec![1.5_f64; 16];
+        let mut out1 = vec![MaybeUninit::new(sentinel); data1.len()];
+        apply_filter_1d_uninit(&data1, &empty_w, &mut out1);
+        check_all_zero(&out1);
+
+        let mut out1_per = vec![MaybeUninit::new(sentinel); data1.len()];
+        apply_filter_1d_periodic_uninit(&data1, &empty_w, &mut out1_per);
+        check_all_zero(&out1_per);
+
+        let data_batch = vec![2.0_f64; 4 * 8];
+        for periodic in [false, true] {
+            let mut out_batch = vec![MaybeUninit::new(sentinel); data_batch.len()];
+            apply_filter_1d_batch_uninit(&data_batch, 4, 8, &empty_w, periodic, &mut out_batch);
+            check_all_zero(&out_batch);
+        }
+
+        let (ny, nx) = (4usize, 6usize);
+        let data2 = vec![3.0_f64; ny * nx];
+        for (wy, wx) in [(&empty_w[..], &valid_w[..]), (&valid_w[..], &empty_w[..])] {
+            let mut out2_c = vec![MaybeUninit::new(sentinel); ny * nx];
+            apply_filter_2d_c_uninit(&data2, ny, nx, wy, wx, &mut out2_c);
+            check_all_zero(&out2_c);
+
+            let mut out2_f = vec![MaybeUninit::new(sentinel); ny * nx];
+            apply_filter_2d_f_uninit(&data2, ny, nx, wy, wx, &mut out2_f);
+            check_all_zero(&out2_f);
+        }
+
+        let (nz, ny3, nx3) = (2usize, 3usize, 4usize);
+        let total3 = nz * ny3 * nx3;
+        let data3 = vec![4.0_f64; total3];
+        for (wz, wy, wx) in [
+            (&empty_w[..], &valid_w[..], &valid_w[..]),
+            (&valid_w[..], &empty_w[..], &valid_w[..]),
+            (&valid_w[..], &valid_w[..], &empty_w[..]),
+        ] {
+            let mut out3_c = vec![MaybeUninit::new(sentinel); total3];
+            apply_filter_3d_c_uninit(&data3, nz, ny3, nx3, wz, wy, wx, &mut out3_c);
+            check_all_zero(&out3_c);
+
+            let mut out3_f = vec![MaybeUninit::new(sentinel); total3];
+            apply_filter_3d_f_uninit(&data3, nz, ny3, nx3, wz, wy, wx, &mut out3_f);
+            check_all_zero(&out3_f);
+        }
     }
 }
