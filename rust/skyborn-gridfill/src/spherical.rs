@@ -1,9 +1,7 @@
 //! True spherical-metric conservative solver and reusable [`SphericalGridFillPlan`]
 //! for regular (with or without poles) and full Gaussian latitude-longitude grids.
 
-use crate::parallel::{
-    current_num_threads, par_try_for_each_index, par_try_for_each_range, DisjointChunksMut,
-};
+use crate::parallel::{par_try_for_each_index, par_try_for_each_init, DisjointChunksMut};
 
 use crate::convergence::{
     compute_field_scale, compute_gap_radius_2d, optimal_sor_omega, resolve_max_iter,
@@ -13,7 +11,7 @@ use crate::{
     cartesian_to_uv, compute_spherical_ring_metrics, compute_zonal_background_regular,
     global_valid_mean, initialize_ring_values, uv_to_cartesian, FillMethod, GridFillFloat,
     GridFillInfo, GridFillOptions, InitMode, MaxIterSpec, SphericalRingMetrics, ToleranceSpec,
-    WorkspacePool, PAR_WORK_THRESHOLD,
+    PAR_WORK_THRESHOLD,
 };
 
 /// Legacy options controlling spherical-metric Poisson/Laplace grid filling on regular,
@@ -640,18 +638,18 @@ impl SphericalGridFillPlan {
         let mut infos = vec![GridFillInfo::empty(); nt];
 
         if nt >= 2 && nt * self.plane >= PAR_WORK_THRESHOLD {
-            let pool = WorkspacePool::new(current_num_threads().min(nt));
             let g_c = DisjointChunksMut::new(&mut grids[..nt * self.plane], self.plane);
             let i_c = DisjointChunksMut::new(&mut infos, 1);
-            par_try_for_each_range(nt, |start, end| -> Result<(), String> {
-                let mut ws = pool.checkout(|| SphericalWorkerWorkspace::new(self, opts));
-                for k in start..end {
+            par_try_for_each_init(
+                nt,
+                || SphericalWorkerWorkspace::new(self, opts),
+                |ws, k| -> Result<(), String> {
                     let g_slice = g_c.take(k);
                     let info_out = i_c.take_one(k);
-                    *info_out = self.fill_slice_with_workspace(g_slice, opts, &mut ws)?;
-                }
-                Ok(())
-            })?;
+                    *info_out = self.fill_slice_with_workspace(g_slice, opts, ws)?;
+                    Ok(())
+                },
+            )?;
         } else {
             let mut ws = SphericalWorkerWorkspace::new(self, opts);
             for (g_slice, info_out) in grids[..nt * self.plane]
@@ -1208,16 +1206,23 @@ impl SphericalGridFillPlan {
          -> f64 {
             eval_op(work, r_m, k_buf, y_buf, ky_buf);
             let mut abs_res = 0.0_f64;
-            for m_id in 0..nm {
-                let r = if is_screened {
-                    b_scr[m_id] - r_m[m_id]
-                } else {
-                    0.0 - r_m[m_id]
-                };
-                r_m[m_id] = r;
-                let nr = (r / diag_m[m_id]).abs();
-                if nr > abs_res {
-                    abs_res = nr;
+            if is_screened {
+                for m_id in 0..nm {
+                    let r = b_scr[m_id] - r_m[m_id];
+                    r_m[m_id] = r;
+                    let nr = (r / diag_m[m_id]).abs();
+                    if nr > abs_res {
+                        abs_res = nr;
+                    }
+                }
+            } else {
+                for m_id in 0..nm {
+                    let r = -r_m[m_id];
+                    r_m[m_id] = r;
+                    let nr = (r / diag_m[m_id]).abs();
+                    if nr > abs_res {
+                        abs_res = nr;
+                    }
                 }
             }
             abs_res

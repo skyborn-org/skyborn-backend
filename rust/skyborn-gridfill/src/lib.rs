@@ -11,85 +11,11 @@
 //! - [`reduced`]: True spherical-metric conservative solver & reusable
 //!   [`ReducedGridFillPlan`] on packed ECMWF-style reduced Gaussian grids (`pl[j]`).
 
-use std::ops::{Deref, DerefMut};
-use std::sync::Mutex;
-
 mod convergence;
 mod parallel;
 pub mod poisson;
 pub mod reduced;
 pub mod spherical;
-
-/// Bounded per-batch pool of reusable worker workspaces for Rayon `map_init`.
-///
-/// Ensures at most `O(num_threads)` workspaces are allocated even when Rayon splits
-/// work-stealing tasks down to individual slices.
-pub(crate) struct WorkspacePool<W> {
-    idle: Mutex<Vec<W>>,
-}
-
-impl<W> WorkspacePool<W> {
-    pub(crate) fn new(capacity: usize) -> Self {
-        Self {
-            idle: Mutex::new(Vec::with_capacity(capacity)),
-        }
-    }
-
-    pub(crate) fn checkout(&self, create: impl FnOnce() -> W) -> PooledWorkspace<'_, W> {
-        let ws = {
-            let mut guard = self
-                .idle
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.pop()
-        }
-        .unwrap_or_else(create);
-        PooledWorkspace {
-            pool: self,
-            ws: Some(ws),
-        }
-    }
-}
-
-pub(crate) struct PooledWorkspace<'a, W> {
-    pool: &'a WorkspacePool<W>,
-    ws: Option<W>,
-}
-
-impl<W> Deref for PooledWorkspace<'_, W> {
-    type Target = W;
-
-    #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        match self.ws.as_ref() {
-            Some(ws) => ws,
-            None => unreachable!("PooledWorkspace is only emptied in Drop"),
-        }
-    }
-}
-
-impl<W> DerefMut for PooledWorkspace<'_, W> {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        match self.ws.as_mut() {
-            Some(ws) => ws,
-            None => unreachable!("PooledWorkspace is only emptied in Drop"),
-        }
-    }
-}
-
-impl<W> Drop for PooledWorkspace<'_, W> {
-    fn drop(&mut self) {
-        if let Some(ws) = self.ws.take() {
-            let mut guard = self
-                .pool
-                .idle
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.push(ws);
-        }
-    }
-}
 
 pub use convergence::{
     compute_gap_radius_2d, compute_gap_radius_reduced, dynamic_max_iter_pcg, dynamic_max_iter_sor,
