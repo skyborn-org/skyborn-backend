@@ -215,7 +215,12 @@ fn nearest_neighbor_indices<'py>(
     let slat = src_lat.as_slice()?;
     let tlon = tgt_lon.as_slice()?;
     let tlat = tgt_lat.as_slice()?;
-    let work = tlon.len() * tlat.len() * slon.len() * slat.len();
+    let lat_work_per_tgt = ((usize::BITS - slat.len().leading_zeros()) as usize).saturating_add(4);
+    let work = tlon.len().saturating_mul(slon.len()).saturating_add(
+        tlon.len()
+            .saturating_mul(tlat.len())
+            .saturating_mul(lat_work_per_tgt),
+    );
     let indices = maybe_detach(py, work, || rs_nearest_indices(slon, slat, tlon, tlat))
         .map_err(PyValueError::new_err)?;
     Ok(PyArray1::from_vec(py, indices).unbind())
