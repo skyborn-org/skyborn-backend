@@ -1,5 +1,6 @@
 //! PyO3 bindings for `skyborn-interp`.
 
+mod common;
 mod int2p;
 mod isentropic;
 mod rcm;

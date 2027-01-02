@@ -3,7 +3,7 @@
 use std::ffi::CString;
 use std::mem::MaybeUninit;
 
-use numpy::ndarray::{ArrayView2, ArrayView3, ArrayView4};
+use numpy::ndarray::{ArrayView3, ArrayView4};
 use numpy::{
     PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
     PyReadonlyArray4, PyUntypedArray, PyUntypedArrayMethods,
@@ -31,6 +31,7 @@ use skyborn_thermo::gpi::{
     calculate_pi_single_profile as rs_pi_single_profile, cape as rs_cape, GPI_WORK_FACTOR,
 };
 
+use crate::array_utils::pack_2d_f_order_map;
 use crate::maybe_detach;
 
 // ============================================================================
@@ -165,17 +166,6 @@ impl<'py> F32Grid2d<'py> {
     }
 }
 
-fn pack_2d_f_order<T: Copy>(arr: &ArrayView2<'_, T>, cast: impl Fn(T) -> f32) -> Vec<f32> {
-    let (r, c) = (arr.shape()[0], arr.shape()[1]);
-    let mut out = Vec::with_capacity(r * c);
-    for j in 0..c {
-        for i in 0..r {
-            out.push(cast(arr[[i, j]]));
-        }
-    }
-    out
-}
-
 fn extract_f32_2d_f<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
@@ -189,7 +179,7 @@ fn extract_f32_2d_f<'py>(
         }
         let view = arr.as_array();
         return Ok(F32Grid2d::Owned {
-            buf: pack_2d_f_order(&view, |v| v),
+            buf: pack_2d_f_order_map(&view, |v| v),
             shape,
         });
     }
@@ -198,7 +188,7 @@ fn extract_f32_2d_f<'py>(
         let view = arr64.as_array();
         let shape = (view.shape()[0], view.shape()[1]);
         return Ok(F32Grid2d::Owned {
-            buf: pack_2d_f_order(&view, |v| v as f32),
+            buf: pack_2d_f_order_map(&view, |v| v as f32),
             shape,
         });
     }
@@ -209,7 +199,7 @@ fn extract_f32_2d_f<'py>(
     let view = arr.as_array();
     let shape = (view.shape()[0], view.shape()[1]);
     Ok(F32Grid2d::Owned {
-        buf: pack_2d_f_order(&view, |v| v),
+        buf: pack_2d_f_order_map(&view, |v| v),
         shape,
     })
 }

@@ -20,7 +20,7 @@ use skyborn_interp::vinth2p::{
     FloatSlice, ReductionKind,
 };
 
-use super::extract_f64_1d;
+use crate::array_utils::{extract_f64_1d_named as extract_f64_1d, normalize_axis};
 use crate::maybe_detach;
 
 // ============================================================================
@@ -215,17 +215,6 @@ fn align_to_lead_shape<'py>(
     )))
 }
 
-fn normalize_axis(axis: isize, ndim: usize, name: &str) -> PyResult<usize> {
-    let ndim_i = ndim as isize;
-    let norm = if axis < 0 { axis + ndim_i } else { axis };
-    if norm < 0 || norm >= ndim_i {
-        return Err(PyValueError::new_err(format!(
-            "{name} {axis} is out of bounds for array of dimension {ndim}"
-        )));
-    }
-    Ok(norm as usize)
-}
-
 fn with_out_buffer<'py, F32, F64>(
     out_obj: &Bound<'py, PyAny>,
     expected_shape: &[usize],
@@ -344,7 +333,7 @@ fn delta_pressure_hybrid_nd<'py>(
 
     let ps_shape = ps_arr.shape().to_vec();
     let out_ndim = ps_shape.len() + 1;
-    let ax = normalize_axis(lev_axis, out_ndim, "lev_axis")?;
+    let ax = normalize_axis(lev_axis, out_ndim, "lev_axis", None)?;
     let nlevo = hyai_s.len() - 1;
     let nouter: usize = ps_shape[..ax].iter().product();
     let ninner: usize = ps_shape[ax..].iter().product();
@@ -450,7 +439,7 @@ fn geopotential_height_hybrid_nd<'py>(
     if t_shape.is_empty() {
         return Err(PyValueError::new_err("t and q must have ndim >= 1"));
     }
-    let ax = normalize_axis(lev_axis, t_shape.len(), "lev_axis")?;
+    let ax = normalize_axis(lev_axis, t_shape.len(), "lev_axis", None)?;
     let nlev = t_shape[ax];
     let nouter: usize = t_shape[..ax].iter().product();
     let ninner: usize = t_shape[ax + 1..].iter().product();
@@ -651,7 +640,7 @@ fn hybrid_hydrostatic_nd<'py>(
     if t_shape.is_empty() {
         return Err(PyValueError::new_err("t and q must have ndim >= 1"));
     }
-    let ax = normalize_axis(lev_axis, t_shape.len(), "lev_axis")?;
+    let ax = normalize_axis(lev_axis, t_shape.len(), "lev_axis", None)?;
     let nlev = t_shape[ax];
     let nouter: usize = t_shape[..ax].iter().product();
     let ninner: usize = t_shape[ax + 1..].iter().product();
@@ -797,7 +786,7 @@ fn interp_hybrid_to_pressure_nd<'py>(
     if d_shape.is_empty() {
         return Err(PyValueError::new_err("data must have ndim >= 1"));
     }
-    let ax = normalize_axis(lev_axis, d_shape.len(), "lev_axis")?;
+    let ax = normalize_axis(lev_axis, d_shape.len(), "lev_axis", None)?;
     let nlevi = d_shape[ax];
     let nouter: usize = d_shape[..ax].iter().product();
     let ninner: usize = d_shape[ax + 1..].iter().product();
@@ -944,8 +933,8 @@ fn interp_hybrid_to_pressure_reduce_nd<'py>(
         ));
     }
 
-    let ax_lev = normalize_axis(lev_axis, ndim, "lev_axis")?;
-    let ax_red = normalize_axis(reduce_axis, ndim, "reduce_axis")?;
+    let ax_lev = normalize_axis(lev_axis, ndim, "lev_axis", None)?;
+    let ax_red = normalize_axis(reduce_axis, ndim, "reduce_axis", None)?;
     if ax_lev == ax_red {
         return Err(PyValueError::new_err(
             "lev_axis and reduce_axis must refer to distinct dimensions",

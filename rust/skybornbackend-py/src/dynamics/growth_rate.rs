@@ -3,10 +3,7 @@
 
 use std::mem::MaybeUninit;
 
-use numpy::{
-    PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArray,
-    PyUntypedArrayMethods,
-};
+use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray2, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use skyborn_dynamics::growth_rate::{
@@ -15,51 +12,8 @@ use skyborn_dynamics::growth_rate::{
     dbarot_growth_rate_1d as rs_dbarot_growth_rate_1d, ProfileMatrixView, NWAVENUMBERS,
 };
 
+use crate::array_utils::{extract_f64_1d_named as extract_f64_1d, pack_2d_f_order};
 use crate::maybe_detach;
-
-enum F64Seq<'py> {
-    Borrowed(PyReadonlyArray1<'py, f64>),
-    Owned(Vec<f64>),
-}
-
-impl<'py> F64Seq<'py> {
-    #[inline]
-    fn as_slice(&self) -> &[f64] {
-        match self {
-            Self::Borrowed(a) => a.as_slice().unwrap_or(&[]),
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
-}
-
-fn extract_f64_1d<'py>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    name: &str,
-) -> PyResult<F64Seq<'py>> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
-        if arr.as_slice().is_ok() {
-            return Ok(F64Seq::Borrowed(arr));
-        }
-        return Ok(F64Seq::Owned(arr.as_array().iter().copied().collect()));
-    }
-    if let Ok(arr32) = obj.extract::<PyReadonlyArray1<'py, f32>>() {
-        return Ok(F64Seq::Owned(
-            arr32.as_array().iter().map(|&v| v as f64).collect(),
-        ));
-    }
-    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
-        if untyped.ndim() != 1 {
-            return Err(PyValueError::new_err(format!("{name} must be a 1D array")));
-        }
-    }
-    let np = py.import("numpy")?;
-    let arr_obj = np.call_method1("asarray", (obj, np.getattr("float64")?))?;
-    let arr = arr_obj
-        .extract::<PyReadonlyArray1<'py, f64>>()
-        .map_err(|_| PyValueError::new_err(format!("{name} must be a 1D array")))?;
-    Ok(F64Seq::Owned(arr.as_array().iter().copied().collect()))
-}
 
 enum F64Mat2D<'py> {
     BorrowedF {
@@ -109,17 +63,6 @@ impl<'py> F64Mat2D<'py> {
             },
         }
     }
-}
-
-fn pack_2d_f_order<T: Copy + Into<f64>>(arr: &numpy::ndarray::ArrayView2<'_, T>) -> Vec<f64> {
-    let (r, c) = (arr.shape()[0], arr.shape()[1]);
-    let mut out = Vec::with_capacity(r * c);
-    for j in 0..c {
-        for i in 0..r {
-            out.push(arr[[i, j]].into());
-        }
-    }
-    out
 }
 
 fn extract_f64_2d<'py>(

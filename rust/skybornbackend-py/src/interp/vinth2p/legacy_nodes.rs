@@ -25,7 +25,7 @@ use skyborn_interp::vinth2p::{
     vinth2p_nodes_pa_uninit as rs_vinth2p_nodes_pa_uninit,
 };
 
-use super::extract_f64_1d;
+use crate::array_utils::{extract_f64_1d_named as extract_f64_1d, pack_2d_f_order};
 use crate::maybe_detach;
 
 // ============================================================================
@@ -56,17 +56,6 @@ impl<'py> F64MatF<'py> {
             Self::Owned { buf, .. } => buf.as_slice(),
         }
     }
-}
-
-fn pack_2d_f_order<T: Copy + Into<f64>>(arr: &numpy::ndarray::ArrayView2<'_, T>) -> Vec<f64> {
-    let (r, c) = (arr.shape()[0], arr.shape()[1]);
-    let mut out = Vec::with_capacity(r * c);
-    for j in 0..c {
-        for i in 0..r {
-            out.push(arr[[i, j]].into());
-        }
-    }
-    out
 }
 
 fn extract_f64_2d_f<'py>(

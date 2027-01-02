@@ -3,8 +3,8 @@
 use std::mem::MaybeUninit;
 
 use numpy::{
-    ndarray::Ix2, PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
-    PyReadonlyArrayDyn, PyUntypedArrayMethods,
+    ndarray::Ix2, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray2, PyReadonlyArrayDyn,
+    PyUntypedArrayMethods,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -17,81 +17,8 @@ use skyborn_interp::triple::{
     TRIPLE_TRIG_PAR_THRESHOLD,
 };
 
+use crate::array_utils::{extract_f64_1d as extract_1d_f64, F64Seq};
 use crate::maybe_detach;
-
-enum F64Seq<'py> {
-    Readonly1 {
-        _arr: PyReadonlyArray1<'py, f64>,
-        ptr: *const f64,
-        len: usize,
-    },
-    ReadonlyDyn {
-        _arr: PyReadonlyArrayDyn<'py, f64>,
-        ptr: *const f64,
-        len: usize,
-    },
-    Owned(Vec<f64>),
-}
-
-impl<'py> F64Seq<'py> {
-    #[inline(always)]
-    fn as_slice(&self) -> &[f64] {
-        match self {
-            Self::Readonly1 { ptr, len, .. } | Self::ReadonlyDyn { ptr, len, .. } => {
-                // SAFETY: `ptr` and `len` come from `_arr.as_slice()`, kept alive by `self`.
-                unsafe { std::slice::from_raw_parts(*ptr, *len) }
-            }
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
-
-    fn into_owned_vec(self) -> Vec<f64> {
-        match self {
-            Self::Owned(v) => v,
-            other => other.as_slice().to_vec(),
-        }
-    }
-}
-
-fn extract_1d_f64<'py>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    err_msg: &str,
-) -> PyResult<F64Seq<'py>> {
-    if let Ok(arr1) = obj.cast::<PyArray1<f64>>() {
-        let ro = arr1.readonly();
-        if let Ok(sl) = ro.as_slice() {
-            let (ptr, len) = (sl.as_ptr(), sl.len());
-            return Ok(F64Seq::Readonly1 { _arr: ro, ptr, len });
-        }
-        return Ok(F64Seq::Owned(ro.as_array().iter().copied().collect()));
-    }
-    if let Ok(arr1) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
-        if let Ok(sl) = arr1.as_slice() {
-            let (ptr, len) = (sl.as_ptr(), sl.len());
-            return Ok(F64Seq::Readonly1 {
-                _arr: arr1,
-                ptr,
-                len,
-            });
-        }
-        return Ok(F64Seq::Owned(arr1.as_array().iter().copied().collect()));
-    }
-    let arr = to_f64_dyn(py, obj)?;
-    if arr.ndim() != 1 {
-        return Err(PyValueError::new_err(err_msg.to_string()));
-    }
-    if let Ok(sl) = arr.as_slice() {
-        let (ptr, len) = (sl.as_ptr(), sl.len());
-        return Ok(F64Seq::ReadonlyDyn {
-            _arr: arr,
-            ptr,
-            len,
-        });
-    }
-    Ok(F64Seq::Owned(arr.as_array().iter().copied().collect()))
-}
-
 fn to_f64_dyn<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,

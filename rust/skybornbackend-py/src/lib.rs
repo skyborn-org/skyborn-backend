@@ -1,5 +1,6 @@
 //! Unified PyO3 extension module `_backend_rs` for `skybornbackend`.
 
+pub(crate) mod array_utils;
 mod dynamics;
 mod gridfill;
 mod interp;

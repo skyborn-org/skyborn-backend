@@ -22,6 +22,7 @@ use skyborn_stats::mann_kendall::{
     Series1D, Tensor3D,
 };
 
+use crate::array_utils::pack_2d_f_order;
 use crate::maybe_detach;
 
 fn mk_err(err: MannKendallError) -> PyErr {
@@ -77,17 +78,6 @@ fn pack_2d_c_to_f_tiled(src: &[f64], rows: usize, cols: usize) -> Vec<f64> {
             c0 += TILE;
         }
         r0 += TILE;
-    }
-    out
-}
-
-fn pack_2d_f_order<T: Copy + Into<f64>>(arr: &numpy::ndarray::ArrayView2<'_, T>) -> Vec<f64> {
-    let (r, c) = (arr.shape()[0], arr.shape()[1]);
-    let mut out = Vec::with_capacity(r * c);
-    for j in 0..c {
-        for i in 0..r {
-            out.push(arr[[i, j]].into());
-        }
     }
     out
 }

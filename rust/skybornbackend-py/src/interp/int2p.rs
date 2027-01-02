@@ -2,11 +2,8 @@
 
 use std::mem::MaybeUninit;
 
-use numpy::ndarray::{ArrayViewD, ArrayViewMutD, IxDyn};
-use numpy::{
-    PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn, PyReadwriteArrayDyn,
-    PyUntypedArray, PyUntypedArrayMethods,
-};
+use numpy::ndarray::{ArrayViewD, IxDyn};
+use numpy::{PyArray1, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rayon::prelude::*;
@@ -16,210 +13,9 @@ use skyborn_interp::int2p::{
     interp_pressure_corder_1d_pin, interp_profile_from_iter, Int2pScratch, MissingSpec,
 };
 
+use super::common::{decode_other_coords, extract_1d_targets, scatter_to_strided_out};
+use crate::array_utils::{extract_f64_1d, normalize_axis, FloatOut, FloatReadonly};
 use crate::maybe_detach;
-
-enum F64Seq<'py> {
-    Readonly1 {
-        _arr: PyReadonlyArray1<'py, f64>,
-        ptr: *const f64,
-        len: usize,
-    },
-    Owned(Vec<f64>),
-}
-
-impl<'py> F64Seq<'py> {
-    #[inline(always)]
-    fn as_slice(&self) -> &[f64] {
-        match self {
-            Self::Readonly1 { ptr, len, .. } => {
-                // SAFETY: `ptr` and `len` come from `_arr.as_slice()`, kept alive by `self`.
-                unsafe { std::slice::from_raw_parts(*ptr, *len) }
-            }
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
-}
-
-#[inline]
-fn extract_1d_f64<'py>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    ndim_err: &str,
-) -> PyResult<F64Seq<'py>> {
-    if let Ok(arr64) = obj.cast::<PyArray1<f64>>() {
-        let ro = arr64.readonly();
-        if let Ok(sl) = ro.as_slice() {
-            let (ptr, len) = (sl.as_ptr(), sl.len());
-            return Ok(F64Seq::Readonly1 { _arr: ro, ptr, len });
-        }
-        return Ok(F64Seq::Owned(ro.as_array().iter().copied().collect()));
-    }
-    if let Ok(arr64) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
-        if let Ok(sl) = arr64.as_slice() {
-            let (ptr, len) = (sl.as_ptr(), sl.len());
-            return Ok(F64Seq::Readonly1 {
-                _arr: arr64,
-                ptr,
-                len,
-            });
-        }
-        return Ok(F64Seq::Owned(arr64.as_array().iter().copied().collect()));
-    }
-    if let Ok(arr32) = obj.extract::<PyReadonlyArray1<'py, f32>>() {
-        return Ok(F64Seq::Owned(
-            arr32.as_array().iter().map(|&v| v as f64).collect(),
-        ));
-    }
-    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
-        if untyped.ndim() != 1 {
-            return Err(PyValueError::new_err(ndim_err.to_string()));
-        }
-    }
-    let np = py.import("numpy")?;
-    let arr_obj = np.call_method1("asarray", (obj, np.getattr("float64")?))?;
-    let arr64 = arr_obj
-        .extract::<PyReadonlyArray1<'py, f64>>()
-        .map_err(|_| PyValueError::new_err(ndim_err.to_string()))?;
-    Ok(F64Seq::Owned(arr64.as_array().iter().copied().collect()))
-}
-
-fn extract_1d_targets<'py>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    missing: MissingSpec,
-    name: &str,
-) -> PyResult<Vec<f64>> {
-    if let Ok(arr64) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
-        if arr64.ndim() != 1 {
-            return Err(PyValueError::new_err(format!("{name} must be 1D")));
-        }
-        return Ok(arr64
-            .as_array()
-            .iter()
-            .map(|&v| if missing.is_missing(v) { f64::NAN } else { v })
-            .collect());
-    }
-    if let Ok(arr32) = obj.extract::<PyReadonlyArrayDyn<'py, f32>>() {
-        if arr32.ndim() != 1 {
-            return Err(PyValueError::new_err(format!("{name} must be 1D")));
-        }
-        return Ok(arr32
-            .as_array()
-            .iter()
-            .map(|&v| {
-                if missing.is_missing(v) {
-                    f64::NAN
-                } else {
-                    v as f64
-                }
-            })
-            .collect());
-    }
-    let np = py.import("numpy")?;
-    let arr_obj = np.call_method1("asarray", (obj, np.getattr("float64")?))?;
-    let arr64 = arr_obj.extract::<PyReadonlyArrayDyn<'_, f64>>()?;
-    if arr64.ndim() != 1 {
-        return Err(PyValueError::new_err(format!("{name} must be 1D")));
-    }
-    Ok(arr64
-        .as_array()
-        .iter()
-        .map(|&v| if missing.is_missing(v) { f64::NAN } else { v })
-        .collect())
-}
-
-fn normalize_axis(axis: isize, ndim: usize) -> PyResult<usize> {
-    if ndim == 0 {
-        return Err(PyValueError::new_err(
-            "interp_pressure_nd requires arrays with ndim >= 1",
-        ));
-    }
-    let norm = if axis < 0 { ndim as isize + axis } else { axis };
-    if norm < 0 || norm >= ndim as isize {
-        return Err(PyValueError::new_err(format!(
-            "lev_axis {axis} is out of bounds for array of dimension {ndim}"
-        )));
-    }
-    Ok(norm as usize)
-}
-
-enum FloatReadonly<'py> {
-    F64(PyReadonlyArrayDyn<'py, f64>),
-    F32(PyReadonlyArrayDyn<'py, f32>),
-}
-
-impl<'py> FloatReadonly<'py> {
-    fn extract(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<Self> {
-        if let Ok(a) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
-            return Ok(Self::F64(a));
-        }
-        if let Ok(a) = obj.extract::<PyReadonlyArrayDyn<'py, f32>>() {
-            return Ok(Self::F32(a));
-        }
-        Err(PyValueError::new_err(format!(
-            "{name} must be a float32 or float64 NumPy array"
-        )))
-    }
-
-    fn shape(&self) -> Vec<usize> {
-        match self {
-            Self::F64(a) => a.shape().to_vec(),
-            Self::F32(a) => a.shape().to_vec(),
-        }
-    }
-
-    fn ndim(&self) -> usize {
-        match self {
-            Self::F64(a) => a.ndim(),
-            Self::F32(a) => a.ndim(),
-        }
-    }
-}
-
-enum FloatOut<'py> {
-    F64(PyReadwriteArrayDyn<'py, f64>),
-    F32(PyReadwriteArrayDyn<'py, f32>),
-}
-
-impl<'py> FloatOut<'py> {
-    fn extract(obj: &Bound<'py, PyAny>, expected_shape: &[usize]) -> PyResult<Self> {
-        if let Ok(a) = obj.extract::<PyReadwriteArrayDyn<'py, f64>>() {
-            if a.shape() != expected_shape {
-                return Err(PyValueError::new_err(format!(
-                    "out shape {:?} does not match expected shape {:?}",
-                    a.shape(),
-                    expected_shape
-                )));
-            }
-            return Ok(Self::F64(a));
-        }
-        if let Ok(a) = obj.extract::<PyReadwriteArrayDyn<'py, f32>>() {
-            if a.shape() != expected_shape {
-                return Err(PyValueError::new_err(format!(
-                    "out shape {:?} does not match expected shape {:?}",
-                    a.shape(),
-                    expected_shape
-                )));
-            }
-            return Ok(Self::F32(a));
-        }
-        Err(PyValueError::new_err(
-            "out must be a writable float32 or float64 NumPy array matching the expected shape",
-        ))
-    }
-}
-
-#[inline]
-fn decode_other_coords(mut col_idx: usize, shape: &[usize], axis: usize, idx: &mut [usize]) {
-    for d in (0..shape.len()).rev() {
-        if d == axis {
-            continue;
-        }
-        let dim = shape[d];
-        idx[d] = col_idx % dim;
-        col_idx /= dim;
-    }
-}
 
 fn run_strided_nd_pin<P: BackendFloat, X: BackendFloat, O: BackendFloat>(
     pin_view: &ArrayViewD<'_, P>,
@@ -453,17 +249,6 @@ fn dispatch_compute<'py, P: BackendFloat, X: BackendFloat, O: BackendFloat>(
     Ok(())
 }
 
-fn scatter_to_strided_out<O: BackendFloat>(
-    out_shape: &[usize],
-    buf: &[O],
-    mut dst: ArrayViewMutD<'_, O>,
-) -> PyResult<()> {
-    let src = ArrayViewD::from_shape(IxDyn(out_shape), buf)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    dst.assign(&src);
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn dispatch_with_output<'py, P: BackendFloat, X: BackendFloat + numpy::Element>(
     py: Python<'py>,
@@ -550,9 +335,9 @@ fn dinterp_pressure_1d<'py>(
     xmsg: f64,
 ) -> PyResult<(Py<PyArray1<f64>>, i32)> {
     let ndim_err = "dinterp_pressure_1d expects three 1D arrays";
-    let p_in_v = extract_1d_f64(py, ppin, ndim_err)?;
-    let x_in_v = extract_1d_f64(py, xxin, ndim_err)?;
-    let p_out_v = extract_1d_f64(py, ppout, ndim_err)?;
+    let p_in_v = extract_f64_1d(py, ppin, ndim_err)?;
+    let x_in_v = extract_f64_1d(py, xxin, ndim_err)?;
+    let p_out_v = extract_f64_1d(py, ppout, ndim_err)?;
     let p_in = p_in_v.as_slice();
     let x_in = x_in_v.as_slice();
     let p_out = p_out_v.as_slice();
@@ -606,7 +391,12 @@ fn interp_pressure_nd<'py>(
     let xin_arr = FloatReadonly::extract(xin, "xin")?;
     let pin_arr = FloatReadonly::extract(pin, "pin")?;
     let xin_shape = xin_arr.shape();
-    let axis = normalize_axis(lev_axis, xin_arr.ndim())?;
+    let axis = normalize_axis(
+        lev_axis,
+        xin_arr.ndim(),
+        "lev_axis",
+        Some("interp_pressure_nd requires arrays with ndim >= 1"),
+    )?;
     let nlev = xin_shape[axis];
 
     let pin_shape = pin_arr.shape();
