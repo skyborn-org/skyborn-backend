@@ -6,8 +6,8 @@ use super::score::{
     compute_s_ranks_and_ties,
 };
 use super::slope::{
-    grouped_sen_slope_series, linregress_uniform_x, linregress_xy, median_copy,
-    median_from_slope_buf, population_std,
+    grouped_sen_slope_series, grouped_sen_slope_with_x, linregress_uniform_x, linregress_xy,
+    median_copy, population_std,
 };
 use super::{dot_product, normal_two_tailed_p, z_from_s_var};
 
@@ -145,15 +145,16 @@ pub(super) fn correlated_grouped_stats_series(
 }
 
 pub(super) struct GroupedV2Scratch {
-    mk: MkWorkScratch,
+    pub(super) mk: MkWorkScratch,
     grouped_corr: GroupedCorrScratch,
     pub(super) tile_buf: Vec<f64>,
     group_y: Vec<f64>,
     group_t: Vec<f64>,
+    group_offsets: Vec<usize>,
     clean_rows: Vec<f64>,
     flat_y: Vec<f64>,
     flat_x: Vec<f64>,
-    slopes_tmp: Vec<f64>,
+    pub(super) slopes_tmp: Vec<f64>,
     ws: Vec<f64>,
 }
 
@@ -164,8 +165,9 @@ impl GroupedV2Scratch {
             mk: MkWorkScratch::new(ntime),
             grouped_corr: GroupedCorrScratch::new(ntime.max(1), ngroups.max(1)),
             tile_buf: Vec::new(),
-            group_y: Vec::with_capacity(ntime),
-            group_t: Vec::with_capacity(ntime),
+            group_y: Vec::with_capacity(total),
+            group_t: Vec::with_capacity(total),
+            group_offsets: Vec::with_capacity(ngroups + 1),
             clean_rows: Vec::with_capacity(total),
             flat_y: Vec::with_capacity(total),
             flat_x: Vec::with_capacity(total),
@@ -211,10 +213,11 @@ pub(super) fn eval_grouped_v2_series(
                 &mut sc.mk.sen,
             )
         } else {
-            sc.slopes_tmp.clear();
+            sc.group_y.clear();
+            sc.group_t.clear();
+            sc.group_offsets.clear();
+            sc.group_offsets.push(0);
             for g in 0..ngroups {
-                sc.group_y.clear();
-                sc.group_t.clear();
                 for t in 0..ntime {
                     let v = interleaved[t * ngroups + g];
                     if v.is_finite() {
@@ -222,22 +225,9 @@ pub(super) fn eval_grouped_v2_series(
                         sc.group_t.push(t as f64);
                     }
                 }
-                let ng = sc.group_y.len();
-                for i in 0..ng.saturating_sub(1) {
-                    let yi = sc.group_y[i];
-                    let ti = sc.group_t[i];
-                    for j in i + 1..ng {
-                        sc.slopes_tmp
-                            .push((sc.group_y[j] - yi) / (sc.group_t[j] - ti));
-                    }
-                }
+                sc.group_offsets.push(sc.group_y.len());
             }
-            if sc.slopes_tmp.is_empty() {
-                f64::NAN
-            } else {
-                let all_fin = sc.slopes_tmp.iter().all(|v| v.is_finite());
-                median_from_slope_buf(&mut sc.slopes_tmp, all_fin)
-            }
+            grouped_sen_slope_with_x(&sc.group_t, &sc.group_y, &sc.group_offsets, &mut sc.mk.sen)
         };
         let med_y = median_copy(&sc.flat_y, &mut sc.slopes_tmp);
         let med_x_scaled = if is_clean {

@@ -743,12 +743,13 @@ pub(super) struct MkV2Scratch {
     pub(super) clean_idx: Vec<f64>,
     pub(super) season_y: Vec<f64>,
     pub(super) season_t: Vec<f64>,
+    pub(super) season_offsets: Vec<usize>,
     pub(super) slopes_tmp: Vec<f64>,
     pub(super) ws: Vec<f64>,
 }
 
 impl MkV2Scratch {
-    fn new(ntime: usize, period: usize) -> Self {
+    pub(super) fn new(ntime: usize, period: usize) -> Self {
         let p = period.max(1);
         let ncycles = (ntime / p).max(1);
         Self {
@@ -759,6 +760,7 @@ impl MkV2Scratch {
             clean_idx: Vec::with_capacity(ntime),
             season_y: Vec::with_capacity(ntime),
             season_t: Vec::with_capacity(ntime),
+            season_offsets: Vec::with_capacity(p + 1),
             slopes_tmp: Vec::new(),
             ws: vec![0.0; ntime],
         }

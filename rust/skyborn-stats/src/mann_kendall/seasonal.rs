@@ -4,8 +4,8 @@ use super::batch::MkV2Scratch;
 use super::grouped::correlated_grouped_stats_series;
 use super::score::compute_s_and_base_var;
 use super::slope::{
-    grouped_sen_slope_series, linregress_uniform_x, linregress_xy, median_copy,
-    median_from_slope_buf, population_std,
+    grouped_sen_slope_series, grouped_sen_slope_with_x, linregress_uniform_x, linregress_xy,
+    median_copy, population_std,
 };
 use super::{normal_two_tailed_p, z_from_s_var};
 
@@ -59,10 +59,11 @@ pub(super) fn eval_seasonal_v2_series(
         let sl = if is_clean {
             grouped_sen_slope_series(raw_col, p_len as i32, inv_lag, &mut sc.mk.sen)
         } else {
-            sc.slopes_tmp.clear();
+            sc.season_y.clear();
+            sc.season_t.clear();
+            sc.season_offsets.clear();
+            sc.season_offsets.push(0);
             for g in 0..p_len.min(ntime) {
-                sc.season_y.clear();
-                sc.season_t.clear();
                 let mut cyc = 0usize;
                 let mut idx = g;
                 while idx < ntime {
@@ -74,22 +75,14 @@ pub(super) fn eval_seasonal_v2_series(
                     cyc += 1;
                     idx += p_len;
                 }
-                let ng = sc.season_y.len();
-                for i in 0..ng.saturating_sub(1) {
-                    let yi = sc.season_y[i];
-                    let ti = sc.season_t[i];
-                    for j in i + 1..ng {
-                        sc.slopes_tmp
-                            .push((sc.season_y[j] - yi) / (sc.season_t[j] - ti));
-                    }
-                }
+                sc.season_offsets.push(sc.season_y.len());
             }
-            if sc.slopes_tmp.is_empty() {
-                f64::NAN
-            } else {
-                let all_fin = sc.slopes_tmp.iter().all(|v| v.is_finite());
-                median_from_slope_buf(&mut sc.slopes_tmp, all_fin)
-            }
+            grouped_sen_slope_with_x(
+                &sc.season_t,
+                &sc.season_y,
+                &sc.season_offsets,
+                &mut sc.mk.sen,
+            )
         };
         let med_y = median_copy(y_clean, &mut sc.slopes_tmp);
         let med_x = if is_clean {
