@@ -734,3 +734,109 @@ def test_uv_bindings_reject_overlapping_buffers():
         r_plan.fill_uv(r_buf[:2], r_buf[1:])
     with pytest.raises(ValueError):
         r_plan.fill_uv(r_buf[0], r_alias[0])
+
+
+def test_global_mean_init_mode_batches_and_edge_cases():
+    nlat, nlon, nt = 16, 32, 6
+    colat = np.linspace(0.1, np.pi - 0.1, nlat, dtype=np.float64)
+    lon = np.linspace(0.0, 2.0 * np.pi, nlon, endpoint=False, dtype=np.float64)
+    mask = _make_mask_2d(nlat, nlon, polar_cap=True, continent_gap=True, seed=91)
+    base = np.stack(
+        [_synthetic_spherical_field(colat, nlon, scale=5.0 + k, offset=200.0 + 15.0 * k) for k in range(nt)]
+    )
+    base[:, mask != 0] = np.nan
+
+    # 1. Poisson C-order batch matches per-slice constant(global_mean) bit-for-bit
+    p_batch = base.copy()
+    ni_b, rm_b = gf.poisson_fill_corder(
+        p_batch, masks=mask, relaxc=0.6, tolerance=1e-6, itermax=100, cyclic=True, init_mode="global_mean"
+    )
+    for k in range(nt):
+        mean_k = float(np.mean(base[k][mask == 0], dtype=np.float64))
+        ref_k = base[k : k + 1].copy()
+        ni_k, rm_k = gf.poisson_fill_corder(
+            ref_k,
+            masks=mask,
+            relaxc=0.6,
+            tolerance=1e-6,
+            itermax=100,
+            cyclic=True,
+            init_mode="constant",
+            initial_value=mean_k,
+        )
+        assert int(ni_b[k]) == int(ni_k[0])
+        assert float(rm_b[k]) == pytest.approx(float(rm_k[0]), rel=0.0, abs=1e-12)
+        assert np.allclose(p_batch[k], ref_k[0], rtol=0.0, atol=1e-12)
+        single_k = base[k : k + 1].copy()
+        gf.poisson_fill_corder(
+            single_k,
+            masks=mask,
+            relaxc=0.6,
+            tolerance=1e-6,
+            itermax=100,
+            cyclic=True,
+            init_mode="global_mean",
+        )
+        assert np.array_equal(p_batch[k], single_k[0])
+
+    # 2. Spherical PDE batch & SphericalPlan match per-slice constant(global_mean)
+    s_batch = base.copy()
+    s_infos = gf.spherical_poisson_fill(
+        s_batch, colat, masks=mask, init_mode="global_mean", method="harmonic", tol=1e-7, return_info=True
+    )
+    s_plan = gf.SphericalPlan(colat, mask)
+    sp_batch = base.copy()
+    sp_infos = s_plan.fill(sp_batch, init_mode="global_mean", method="harmonic", tol=1e-7, return_info=True)
+    assert np.array_equal(s_batch, sp_batch)
+    assert len(s_infos) == nt and len(sp_infos) == nt
+    for k in range(nt):
+        single_k = base[k : k + 1].copy()
+        s_plan.fill(single_k, init_mode="global_mean", method="harmonic", tol=1e-7, return_info=True)
+        assert np.array_equal(s_batch[k], single_k[0])
+        mean_k = float(np.mean(base[k][mask == 0], dtype=np.float64))
+        ref_k = base[k : k + 1].copy()
+        s_plan.fill(
+            ref_k, init_mode="constant", initial_value=mean_k, method="harmonic", tol=1e-7, return_info=True
+        )
+        assert np.allclose(s_batch[k], ref_k[0], rtol=0.0, atol=1e-6)
+
+    # 3. Spherical vector UV & float32 batch
+    u_b = base.astype(np.float32)
+    v_b = (0.5 * base + 3.0).astype(np.float32)
+    gf.spherical_poisson_fill_uv(u_b, v_b, colat, lon, masks=mask, init_mode="global_mean", method="harmonic")
+    assert np.isfinite(u_b).all() and np.isfinite(v_b).all()
+
+    # 4. Reduced Gaussian batch & ReducedPlan
+    pl = _make_o_style_pl(8, start=12, step=4)
+    r_colat, _, _ = _reduced_coords(pl)
+    npoints = int(pl.sum())
+    r_mask = np.zeros(npoints, dtype=np.int32)
+    r_mask[npoints // 4 : npoints // 2] = 1
+    r_base = np.stack(
+        [np.linspace(100.0 + 10.0 * k, 150.0 + 10.0 * k, npoints, dtype=np.float64) for k in range(nt)]
+    )
+    r_base[:, r_mask != 0] = np.nan
+    r_batch = r_base.copy()
+    gf.reduced_gaussian_poisson_fill(
+        r_batch, pl, r_colat, masks=r_mask, init_mode="global_mean", method="harmonic", tol=1e-7
+    )
+    r_plan = gf.ReducedPlan(pl, r_colat, r_mask)
+    rp_batch = r_base.copy()
+    r_plan.fill(rp_batch, init_mode="global_mean", method="harmonic", tol=1e-7)
+    assert np.array_equal(r_batch, rp_batch)
+    for k in range(nt):
+        single_k = r_base[k : k + 1].copy()
+        r_plan.fill(single_k, init_mode="global_mean", method="harmonic", tol=1e-7)
+        assert np.array_equal(r_batch[k], single_k[0])
+        mean_k = float(np.mean(r_base[k][r_mask == 0], dtype=np.float64))
+        ref_k = r_base[k : k + 1].copy()
+        r_plan.fill(ref_k, init_mode="constant", initial_value=mean_k, method="harmonic", tol=1e-7)
+        assert np.allclose(r_batch[k], ref_k[0], rtol=0.0, atol=1e-12)
+
+    # 5. All-masked slice fills with 0.0; unknown init_mode error lists 'global_mean'
+    all_mask = np.ones((nlat, nlon), dtype=np.int32)
+    am = np.full((2, nlat, nlon), np.nan, dtype=np.float64)
+    gf.poisson_fill_corder(am, masks=all_mask, init_mode="global_mean")
+    assert np.array_equal(am, np.zeros_like(am))
+    with pytest.raises(ValueError, match="global_mean"):
+        gf.poisson_fill_corder(np.zeros((1, 3, 3), dtype=np.float64), init_mode="not_a_mode")

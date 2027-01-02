@@ -5,7 +5,9 @@
 
 use crate::parallel::{par_for_each_index, DisjointChunksMut};
 
-use crate::{initialize_ring_values, GridFillFloat, InitMode, PAR_WORK_THRESHOLD};
+use crate::{
+    global_valid_mean, initialize_ring_values, GridFillFloat, InitMode, PAR_WORK_THRESHOLD,
+};
 
 /// Parameters controlling planar 5-point Poisson SOR relaxation.
 #[derive(Clone, Copy, Debug)]
@@ -119,6 +121,7 @@ fn initialize_poisson_grid(
     let mut seg_e_val = Vec::new();
     let row_fallback = match opts.init_mode {
         InitMode::ZonalMean => f64::NAN,
+        InitMode::GlobalMean => global_valid_mean(grid, mask),
         InitMode::ZonalLinear | InitMode::Constant(_) => constant_fallback,
     };
     for i in 0..nlat {
@@ -354,7 +357,7 @@ pub fn poisson_fill_slice_inplace(
 ) -> Result<(u32, f64), String> {
     let fallback = match opts.init_mode {
         InitMode::Constant(v) => v,
-        InitMode::ZonalMean | InitMode::ZonalLinear => 0.0,
+        InitMode::GlobalMean | InitMode::ZonalMean | InitMode::ZonalLinear => 0.0,
     };
     poisson_fill_slice_inplace_with_const(grid, mask, nlat, nlon, opts, fallback)
 }
@@ -728,7 +731,7 @@ fn solve_shared_mask_corder<T: GridFillFloat>(
 
     let fallback = match opts.init_mode {
         InitMode::Constant(v) => v,
-        InitMode::ZonalMean | InitMode::ZonalLinear => 0.0,
+        InitMode::GlobalMean | InitMode::ZonalMean | InitMode::ZonalLinear => 0.0,
     };
 
     let n_quads = nt / 4;
@@ -946,7 +949,7 @@ pub fn poisson_fill_corder<T: GridFillFloat>(
 
     let corder_fallback = match opts.init_mode {
         InitMode::Constant(v) => v,
-        InitMode::ZonalMean | InitMode::ZonalLinear => 0.0,
+        InitMode::GlobalMean | InitMode::ZonalMean | InitMode::ZonalLinear => 0.0,
     };
     let solve_one = |(k, g_slice, ni, rm): (usize, &mut [T], &mut u32, &mut f64)| {
         if let Some(m_all) = masks {

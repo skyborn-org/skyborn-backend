@@ -45,10 +45,11 @@ fn parse_init_mode(
 fn parse_init_mode_str(init_mode: &str, initial_value: f64) -> PyResult<InitMode> {
     match init_mode {
         "zonal_mean" | "zonal" => Ok(InitMode::ZonalMean),
+        "global_mean" => Ok(InitMode::GlobalMean),
         "zonal_linear" => Ok(InitMode::ZonalLinear),
         "constant" => Ok(InitMode::Constant(initial_value)),
         other => Err(PyValueError::new_err(format!(
-            "unknown init_mode '{other}', expected 'zonal_mean', 'zonal_linear', or 'constant'"
+            "unknown init_mode '{other}', expected 'zonal_mean', 'global_mean', 'zonal_linear', or 'constant'"
         ))),
     }
 }
