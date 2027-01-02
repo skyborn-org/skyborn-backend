@@ -495,6 +495,88 @@ def test_grid2triple_concurrent_mutation_and_edge_cases():
             t.join()
 
 
+def test_triple2grid1_concurrent_mutation_and_edge_cases():
+    # Empty target grids
+    xi_e = np.array([0.0, 1.0], dtype=np.float64)
+    yi_e = np.array([0.0, 1.0], dtype=np.float64)
+    zi_e = np.array([1.0, 2.0], dtype=np.float64)
+    for mx, ny in ((0, 0), (0, 3), (3, 0)):
+        with pytest.raises(ValueError, match="non-empty"):
+            triple2grid1(
+                xi_e,
+                yi_e,
+                zi_e,
+                np.linspace(0.0, 1.0, mx),
+                np.linspace(0.0, 1.0, ny),
+                zmsg=-99.0,
+            )
+    out_empty_b = triple2grid1_batch(
+        xi_e,
+        yi_e,
+        np.zeros((0, 2), dtype=np.float64),
+        np.linspace(0.0, 1.0, 3),
+        np.linspace(0.0, 1.0, 3),
+        zmsg=-99.0,
+    )
+    assert out_empty_b.shape == (0, 3, 3)
+    assert out_empty_b.flags["C_CONTIGUOUS"]
+
+    # Detached execution (>= PAR_WORK_THRESHOLD) under concurrent input mutation
+    n = 20_000
+    rng = np.random.default_rng(0)
+    xi = rng.uniform(0.0, 10.0, size=n)
+    yi = rng.uniform(0.0, 10.0, size=n)
+    zi = np.full(n, 1.0, dtype=np.float64)
+    gx = np.linspace(0.0, 10.0, 16)
+    gy = np.linspace(0.0, 10.0, 16)
+
+    stop = threading.Event()
+
+    def mutator_1d() -> None:
+        flag = False
+        while not stop.is_set():
+            flag = not flag
+            zi[:] = 2.0 if flag else 1.0
+
+    t = threading.Thread(target=mutator_1d)
+    t.start()
+    try:
+        for _ in range(15):
+            out = triple2grid1(xi, yi, zi, gx, gy, zmsg=-99.0, domain=1.0, method=1)
+            assert out.shape == (16, 16)
+            assert out.flags["F_CONTIGUOUS"]
+            assert np.all((out == 1.0) | (out == 2.0) | (out == -99.0))
+    finally:
+        stop.set()
+        t.join()
+
+    # Batched detached execution under concurrent mutation of zi (C-order and strided)
+    zi_batch_cases = [
+        np.full((2, n), 1.0, dtype=np.float64),
+        np.full((2, n * 2), 1.0, dtype=np.float64)[:, ::2],
+    ]
+    for zi_b in zi_batch_cases:
+        stop_b = threading.Event()
+
+        def mutator_2d(arr: np.ndarray = zi_b, evt: threading.Event = stop_b) -> None:
+            flag = False
+            while not evt.is_set():
+                flag = not flag
+                arr[:] = 2.0 if flag else 1.0
+
+        t_b = threading.Thread(target=mutator_2d)
+        t_b.start()
+        try:
+            for _ in range(10):
+                out_b = triple2grid1_batch(xi, yi, zi_b, gx, gy, zmsg=-99.0, domain=1.0, method=1)
+                assert out_b.shape == (2, 16, 16)
+                assert out_b.flags["C_CONTIGUOUS"]
+                assert np.all((out_b == 1.0) | (out_b == 2.0) | (out_b == -99.0))
+        finally:
+            stop_b.set()
+            t_b.join()
+
+
 def test_triple2grid1_batch_and_rcm_corder_nan_native_ci():
     # triple2grid1_batch parity with triple2grid1 across methods and missing values
     gx = np.linspace(0.0, 4.0, 5)

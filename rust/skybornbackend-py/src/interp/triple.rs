@@ -18,7 +18,7 @@ use skyborn_interp::triple::{
 };
 
 use crate::array_utils::{extract_f64_1d as extract_1d_f64, F64Seq};
-use crate::{detach_with_workers, maybe_detach};
+use crate::detach_with_workers;
 fn to_f64_dyn<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
@@ -195,14 +195,11 @@ fn grid2triple_exec<'py>(
             let x_sl = xs.as_slice();
             let y_sl = ys.as_slice();
             let z_sl = zs.as_slice();
-            let is_f = zs.is_fortran();
-            maybe_detach(py, 0, || {
-                if is_f {
-                    rs_grid2triple_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw)
-                } else {
-                    rs_grid2triple_c_in_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw)
-                }
-            })
+            if zs.is_fortran() {
+                rs_grid2triple_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw)
+            } else {
+                rs_grid2triple_c_in_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw)
+            }
         }
         .map_err(PyValueError::new_err)?
     } else {
@@ -306,26 +303,33 @@ fn triple2grid1<'py>(
     let total_out = mx
         .checked_mul(ny)
         .ok_or_else(|| PyValueError::new_err("triple2grid1 grid dimensions overflow"))?;
-    // SAFETY: `rs_triple2grid1_into_uninit` initializes all `mx * ny` elements when `Ok(...)`.
-    let out_arr = unsafe { PyArray2::<f64>::new(py, [mx, ny], true) };
-    let detach_work =
-        if (method_val != 0 && kz >= TRIPLE_TRIG_PAR_THRESHOLD) || kz >= PAR_WORK_THRESHOLD {
-            PAR_WORK_THRESHOLD
-        } else {
-            0
-        };
+    let out_arr = PyArray2::<f64>::zeros(py, [mx, ny], true);
+    let detach = (method_val != 0 && kz >= TRIPLE_TRIG_PAR_THRESHOLD) || kz >= PAR_WORK_THRESHOLD;
 
     let ier = if total_out > 0 {
-        // SAFETY: `out_arr` has `total_out` elements and `rs_triple2grid1_into_uninit` initializes all of them.
+        // SAFETY: `out_arr` is uniquely owned with `total_out` zero-initialized `f64` elements,
+        // and `MaybeUninit<f64>` has the same size and alignment as `f64`.
         let out_raw = unsafe {
             std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, total_out)
         };
-        maybe_detach(py, detach_work, || {
+        if detach {
+            let xi_owned = xis.into_owned_vec();
+            let yi_owned = yis.into_owned_vec();
+            let zi_owned = zis.into_owned_vec();
+            let gx_owned = gxs.into_owned_vec();
+            let gy_owned = gys.into_owned_vec();
+            detach_with_workers(py, || {
+                rs_triple2grid1_into_uninit(
+                    &xi_owned, &yi_owned, &zi_owned, zmsg_val, &gx_owned, &gy_owned, domain_val, 0,
+                    method_val, distmx_val, out_raw,
+                )
+            })
+        } else {
             rs_triple2grid1_into_uninit(
                 xi_sl, yi_sl, zi_sl, zmsg_val, gx_sl, gy_sl, domain_val, 0, method_val, distmx_val,
                 out_raw,
             )
-        })
+        }
         .map_err(PyValueError::new_err)?
     } else {
         let mut empty: [MaybeUninit<f64>; 0] = [];
@@ -390,12 +394,14 @@ fn triple2grid1_batch<'py>(
             "zi.shape[1] must match len(xi) and len(yi)",
         ));
     }
-    let zi_own: Vec<f64>;
+    let zi_owned_buf: Vec<f64>;
+    let zi_is_contig = zi_arr.as_slice().is_ok();
     let zi_sl: &[f64] = if let Ok(sl) = zi_arr.as_slice() {
+        zi_owned_buf = Vec::new();
         sl
     } else {
-        zi_own = zi_arr.as_array().iter().copied().collect();
-        &zi_own
+        zi_owned_buf = zi_arr.as_array().iter().copied().collect();
+        &zi_owned_buf
     };
 
     let mx = gx_sl.len();
@@ -411,27 +417,39 @@ fn triple2grid1_batch<'py>(
     let total_out = nbatch
         .checked_mul(plane)
         .ok_or_else(|| PyValueError::new_err("triple2grid1_batch output dimensions overflow"))?;
-    // SAFETY: `rs_triple2grid1_batch_into_uninit` writes every element of `out_arr`.
-    let out_arr = unsafe { PyArray3::<f64>::new(py, [nbatch, mx, ny], false) };
+    let out_arr = PyArray3::<f64>::zeros(py, [nbatch, mx, ny], false);
     if total_out > 0 {
-        // SAFETY: `out_arr` has `total_out` elements and `rs_triple2grid1_batch_into_uninit` initializes all of them.
+        // SAFETY: `out_arr` is uniquely owned with `total_out` zero-initialized `f64` elements,
+        // and `MaybeUninit<f64>` has the same size and alignment as `f64`.
         let out_raw = unsafe {
             std::slice::from_raw_parts_mut(out_arr.data() as *mut MaybeUninit<f64>, total_out)
         };
-        let detach_work = if (method_val != 0 && nbatch * kz >= TRIPLE_TRIG_PAR_THRESHOLD)
-            || nbatch * kz >= PAR_WORK_THRESHOLD
-            || total_out >= PAR_WORK_THRESHOLD
-        {
-            PAR_WORK_THRESHOLD
+        let total_in = nbatch.saturating_mul(kz);
+        let detach = (method_val != 0 && total_in >= TRIPLE_TRIG_PAR_THRESHOLD)
+            || total_in >= PAR_WORK_THRESHOLD
+            || total_out >= PAR_WORK_THRESHOLD;
+        if detach {
+            let xi_owned = xis.into_owned_vec();
+            let yi_owned = yis.into_owned_vec();
+            let gx_owned = gxs.into_owned_vec();
+            let gy_owned = gys.into_owned_vec();
+            let zi_owned = if zi_is_contig {
+                zi_sl.to_vec()
+            } else {
+                zi_owned_buf
+            };
+            detach_with_workers(py, || {
+                rs_triple2grid1_batch_into_uninit(
+                    &xi_owned, &yi_owned, &zi_owned, nbatch, zmsg_val, &gx_owned, &gy_owned,
+                    domain_val, 0, method_val, distmx_val, out_raw,
+                )
+            })
         } else {
-            0
-        };
-        maybe_detach(py, detach_work, || {
             rs_triple2grid1_batch_into_uninit(
                 xi_sl, yi_sl, zi_sl, nbatch, zmsg_val, gx_sl, gy_sl, domain_val, 0, method_val,
                 distmx_val, out_raw,
             )
-        })
+        }
         .map_err(PyValueError::new_err)?;
     }
     Ok(out_arr.unbind())
