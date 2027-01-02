@@ -540,3 +540,75 @@ fn test_fast_eig_matches_qz_across_baroc_and_barot() {
         );
     }
 }
+
+#[test]
+fn test_baroc_wavenumber_count_bounds_and_fallible_scratch() {
+    let p = [100000.0, 85000.0, 50000.0];
+    let t = [290.0, 280.0, 260.0];
+    let u = [5.0, 10.0, 20.0];
+    let theta = [290.0, 295.0, 310.0];
+
+    // Oversized wavenumber_count is rejected before allocation
+    for &bad in &[MAX_WAVENUMBER_COUNT + 1, i32::MAX] {
+        let err =
+            dbaroc_growth_rate_1d(&u, &theta, &p, &t, 1e-4, 1.6e-11, 1, 1, bad, 1.0).unwrap_err();
+        assert!(err.contains("wavenumber_count"), "unexpected err: {err}");
+        assert!(!is_alloc_error(&err));
+    }
+
+    // Legacy ier=3 behavior is preserved for wavenumber_count < 2
+    for &small in &[-5, 0, 1] {
+        let (g, ier) =
+            dbaroc_growth_rate_1d(&u, &theta, &p, &t, 1e-4, 1.6e-11, 1, 1, small, 1.0).unwrap();
+        assert_eq!(ier, 3);
+        assert!(g.is_nan());
+    }
+
+    // Batched profiles reject oversized wavenumber_count for both sequential and parallel counts
+    for nprofile in [0usize, 1, 4] {
+        let u_in = vec![10.0; 3 * nprofile];
+        let t_in = vec![280.0; 3 * nprofile];
+        let tgt_p = vec![85000.0; 3 * nprofile];
+        let f_cor = vec![1e-4; nprofile];
+        let beta = vec![1.6e-11; nprofile];
+        let zlen = vec![1.0; nprofile];
+        let mut growth = vec![0.0; nprofile];
+        let mut ier = vec![0; nprofile];
+
+        for &bad in &[MAX_WAVENUMBER_COUNT + 1, i32::MAX] {
+            let err = dbaroc_growth_rate_profiles(
+                &u_in,
+                &t_in,
+                &p,
+                &tgt_p,
+                &f_cor,
+                &beta,
+                1,
+                1,
+                1,
+                bad,
+                &zlen,
+                &mut growth,
+                &mut ier,
+                3,
+                nprofile,
+                3,
+            )
+            .unwrap_err();
+            assert!(err.contains("wavenumber_count"), "unexpected err: {err}");
+        }
+    }
+
+    // Fallible scratch allocation returns an allocation error instead of aborting
+    let oom_1d = Baroc1dScratch::with_capacities(5, usize::MAX / 8).unwrap_err();
+    assert!(
+        is_alloc_error(&oom_1d),
+        "expected alloc error, got: {oom_1d}"
+    );
+
+    let oom_prof = BarocProfileScratch::with_capacities(5, 5, usize::MAX / 8).unwrap_err();
+    assert!(
+        is_alloc_error(&oom_prof),
+        "expected alloc error, got: {oom_prof}"
+    );
+}

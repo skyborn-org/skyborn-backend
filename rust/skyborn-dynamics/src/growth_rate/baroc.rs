@@ -3,13 +3,14 @@
 use std::f64::consts::PI;
 use std::mem::MaybeUninit;
 
-use skyborn_core::parallel::{par_for_each_init, DisjointChunksMut};
+use skyborn_core::parallel::{par_try_for_each_init, DisjointChunksMut};
 use skyborn_core::PAR_WORK_THRESHOLD;
 
 use super::barot::{apply_centered_running_mean_unchecked, PreparedSourcePressure};
 use super::{
-    max_non_nan, solve_wavenumber_spectrum, Baroc1dScratch, BarocProfileScratch, OutSlot,
-    ProfileMatrixView, GAS_CONSTANT_DRY, KAPPA, REFERENCE_PRESSURE_PA, WAVENUMBER_STEP,
+    max_non_nan, solve_wavenumber_spectrum, try_resize_vec, validate_wavenumber_count,
+    Baroc1dScratch, BarocProfileScratch, OutSlot, ProfileMatrixView, GAS_CONSTANT_DRY, KAPPA,
+    REFERENCE_PRESSURE_PA, WAVENUMBER_STEP,
 };
 
 pub(super) fn finalize_baroc_growth_with_scratch(
@@ -55,38 +56,74 @@ fn dbaroc_growth_rate_1d_impl(
     zonal_length: f64,
     scratch: &mut Baroc1dScratch,
     allow_k_par: bool,
-) -> (f64, i32) {
+) -> Result<(f64, i32), String> {
     let nlev = u.len();
     if nlev < 3 {
-        return (f64::NAN, 1);
+        return Ok((f64::NAN, 1));
     }
     if smooth_window < 1 {
-        return (f64::NAN, 2);
+        return Ok((f64::NAN, 2));
     }
     if wavenumber_count < 2 {
-        return (f64::NAN, 3);
+        return Ok((f64::NAN, 3));
     }
+    validate_wavenumber_count(wavenumber_count)?;
     if wavenumber_mode != 1 && wavenumber_mode != 2 {
-        return (f64::NAN, 4);
+        return Ok((f64::NAN, 4));
     }
     if wavenumber_mode == 2 && zonal_length <= 0.0 {
-        return (f64::NAN, 5);
+        return Ok((f64::NAN, 5));
     }
 
-    let nw = wavenumber_count as usize;
+    let nw = usize::try_from(wavenumber_count).unwrap_or(0);
     let off = nlev - 1;
-    scratch.dz1.resize(off, 0.0);
-    scratch.dz2.resize(nlev, 0.0);
-    scratch.rho.resize(nlev, 0.0);
-    scratch.nz.resize(off, 0.0);
-    scratch.a_diag_linear.resize(nlev, 0.0);
-    scratch.a_lower_coeff.resize(off, 0.0);
-    scratch.a_upper_coeff.resize(off, 0.0);
-    scratch.b_diag_base.resize(nlev, 0.0);
-    scratch.b_lower_coeff.resize(off, 0.0);
-    scratch.b_upper_coeff.resize(off, 0.0);
-    scratch.growth.resize(nw, f64::NAN);
-    scratch.growth_smoothed.resize(nw, 0.0);
+    try_resize_vec(&mut scratch.dz1, off, 0.0, "Baroc1dScratch::dz1")?;
+    try_resize_vec(&mut scratch.dz2, nlev, 0.0, "Baroc1dScratch::dz2")?;
+    try_resize_vec(&mut scratch.rho, nlev, 0.0, "Baroc1dScratch::rho")?;
+    try_resize_vec(&mut scratch.nz, off, 0.0, "Baroc1dScratch::nz")?;
+    try_resize_vec(
+        &mut scratch.a_diag_linear,
+        nlev,
+        0.0,
+        "Baroc1dScratch::a_diag_linear",
+    )?;
+    try_resize_vec(
+        &mut scratch.a_lower_coeff,
+        off,
+        0.0,
+        "Baroc1dScratch::a_lower_coeff",
+    )?;
+    try_resize_vec(
+        &mut scratch.a_upper_coeff,
+        off,
+        0.0,
+        "Baroc1dScratch::a_upper_coeff",
+    )?;
+    try_resize_vec(
+        &mut scratch.b_diag_base,
+        nlev,
+        0.0,
+        "Baroc1dScratch::b_diag_base",
+    )?;
+    try_resize_vec(
+        &mut scratch.b_lower_coeff,
+        off,
+        0.0,
+        "Baroc1dScratch::b_lower_coeff",
+    )?;
+    try_resize_vec(
+        &mut scratch.b_upper_coeff,
+        off,
+        0.0,
+        "Baroc1dScratch::b_upper_coeff",
+    )?;
+    try_resize_vec(&mut scratch.growth, nw, f64::NAN, "Baroc1dScratch::growth")?;
+    try_resize_vec(
+        &mut scratch.growth_smoothed,
+        nw,
+        0.0,
+        "Baroc1dScratch::growth_smoothed",
+    )?;
 
     for i in 0..off {
         scratch.dz1[i] = (pressure[i + 1] + pressure[i]) * 0.5;
@@ -163,11 +200,11 @@ fn dbaroc_growth_rate_1d_impl(
         },
     );
 
-    finalize_baroc_growth_with_scratch(
+    Ok(finalize_baroc_growth_with_scratch(
         &scratch.growth[..nw],
         smooth_window,
         &mut scratch.growth_smoothed[..nw],
-    )
+    ))
 }
 
 /// Computes the Chemke-style baroclinic growth rate for a single vertical profile.
@@ -192,9 +229,14 @@ pub fn dbaroc_growth_rate_1d(
     if theta.len() != nlev || pressure.len() != nlev || temperature.len() != nlev {
         return Err("all 1D inputs must have the same length".to_string());
     }
-    let nw = usize::try_from(wavenumber_count).unwrap_or(0);
-    let mut scratch = Baroc1dScratch::with_capacities(nlev, nw);
-    Ok(dbaroc_growth_rate_1d_impl(
+    validate_wavenumber_count(wavenumber_count)?;
+    let nw = if wavenumber_count >= 2 {
+        usize::try_from(wavenumber_count).unwrap_or(0)
+    } else {
+        0
+    };
+    let mut scratch = Baroc1dScratch::with_capacities(nlev, nw)?;
+    dbaroc_growth_rate_1d_impl(
         u,
         theta,
         pressure,
@@ -207,7 +249,7 @@ pub fn dbaroc_growth_rate_1d(
         zonal_length,
         &mut scratch,
         true,
-    ))
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -226,7 +268,7 @@ fn solve_one_profile(
     zonal_length: f64,
     scratch: &mut BarocProfileScratch,
     allow_k_par: bool,
-) -> (f64, i32) {
+) -> Result<(f64, i32), String> {
     let nlev_in = u_input.nlev;
     let nlev_out = target_pressure.nlev;
 
@@ -234,7 +276,7 @@ fn solve_one_profile(
         let off = col * nlev_in;
         &u_input.data[off..off + nlev_in]
     } else {
-        u_input.copy_column_into(col, &mut scratch.u_in_col);
+        u_input.copy_column_into(col, &mut scratch.u_in_col)?;
         &scratch.u_in_col
     };
 
@@ -242,7 +284,7 @@ fn solve_one_profile(
         let off = col * nlev_in;
         &temperature_input.data[off..off + nlev_in]
     } else {
-        temperature_input.copy_column_into(col, &mut scratch.t_in_col);
+        temperature_input.copy_column_into(col, &mut scratch.t_in_col)?;
         &scratch.t_in_col
     };
 
@@ -250,12 +292,22 @@ fn solve_one_profile(
         let off = col * nlev_out;
         &target_pressure.data[off..off + nlev_out]
     } else {
-        target_pressure.copy_column_into(col, &mut scratch.p_target_col);
+        target_pressure.copy_column_into(col, &mut scratch.p_target_col)?;
         &scratch.p_target_col
     };
 
-    scratch.u_solver.resize(nlev_out, 0.0);
-    scratch.temperature_solver.resize(nlev_out, 0.0);
+    try_resize_vec(
+        &mut scratch.u_solver,
+        nlev_out,
+        0.0,
+        "BarocProfileScratch::u_solver",
+    )?;
+    try_resize_vec(
+        &mut scratch.temperature_solver,
+        nlev_out,
+        0.0,
+        "BarocProfileScratch::temperature_solver",
+    )?;
     let interp_err = prep_source.interp_pair_no_extrap(
         u_src,
         t_src,
@@ -264,10 +316,15 @@ fn solve_one_profile(
         &mut scratch.temperature_solver,
     );
     if interp_err != 0 {
-        return (f64::NAN, 100);
+        return Ok((f64::NAN, 100));
     }
 
-    scratch.theta_solver.resize(nlev_out, 0.0);
+    try_resize_vec(
+        &mut scratch.theta_solver,
+        nlev_out,
+        0.0,
+        "BarocProfileScratch::theta_solver",
+    )?;
     for idx in 0..nlev_out {
         scratch.theta_solver[idx] =
             scratch.temperature_solver[idx] * (REFERENCE_PRESSURE_PA / p_target[idx]).powf(KAPPA);
@@ -328,6 +385,7 @@ fn dbaroc_growth_rate_profiles_impl<G: OutSlot<f64>, I: OutSlot<i32>>(
     if growth.len() != nprofile || ier.len() != nprofile {
         return Err("growth and ier output lengths must match nprofile".to_string());
     }
+    validate_wavenumber_count(wavenumber_count)?;
 
     if nprofile == 0 {
         return Ok(());
@@ -342,7 +400,11 @@ fn dbaroc_growth_rate_profiles_impl<G: OutSlot<f64>, I: OutSlot<i32>>(
         return Ok(());
     }
 
-    let nw = usize::try_from(wavenumber_count).unwrap_or(0);
+    let nw = if wavenumber_count >= 2 {
+        usize::try_from(wavenumber_count).unwrap_or(0)
+    } else {
+        0
+    };
     let work_per_profile = nw
         .max(1)
         .saturating_mul(nlev_out.max(1))
@@ -353,10 +415,14 @@ fn dbaroc_growth_rate_profiles_impl<G: OutSlot<f64>, I: OutSlot<i32>>(
         let chunk_cols = (nprofile / 64).clamp(1, 8);
         let g_ch = DisjointChunksMut::new(growth, chunk_cols);
         let i_ch = DisjointChunksMut::new(ier, chunk_cols);
-        par_for_each_init(
+        par_try_for_each_init(
             g_ch.len(),
             || BarocProfileScratch::with_capacities(nlev_in, nlev_out, nw),
-            |scratch, chunk_idx| {
+            |scratch_res, chunk_idx| -> Result<(), String> {
+                let scratch = match scratch_res {
+                    Ok(s) => s,
+                    Err(err) => return Err(err.clone()),
+                };
                 let g_chunk = g_ch.take(chunk_idx);
                 let i_chunk = i_ch.take(chunk_idx);
                 let col_start = chunk_idx * chunk_cols;
@@ -378,14 +444,15 @@ fn dbaroc_growth_rate_profiles_impl<G: OutSlot<f64>, I: OutSlot<i32>>(
                         zonal_length[col],
                         scratch,
                         false,
-                    );
+                    )?;
                     g_slot.put(g);
                     i_slot.put(code);
                 }
+                Ok(())
             },
-        );
+        )?;
     } else {
-        let mut scratch = BarocProfileScratch::with_capacities(nlev_in, nlev_out, nw);
+        let mut scratch = BarocProfileScratch::with_capacities(nlev_in, nlev_out, nw)?;
         let allow_k_par = work_per_profile >= PAR_WORK_THRESHOLD;
         for col in 0..nprofile {
             let (g, code) = solve_one_profile(
@@ -402,7 +469,7 @@ fn dbaroc_growth_rate_profiles_impl<G: OutSlot<f64>, I: OutSlot<i32>>(
                 zonal_length[col],
                 &mut scratch,
                 allow_k_par,
-            );
+            )?;
             growth[col].put(g);
             ier[col].put(code);
         }
