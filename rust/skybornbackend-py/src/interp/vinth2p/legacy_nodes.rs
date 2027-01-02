@@ -26,7 +26,8 @@ use skyborn_interp::vinth2p::{
 };
 
 use crate::array_utils::{extract_f64_1d_named as extract_f64_1d, pack_2d_f_order};
-use crate::maybe_detach;
+use crate::interp::common::try_alloc_out_buf;
+use crate::{maybe_detach, PAR_WORK_THRESHOLD};
 
 // ============================================================================
 // Input / Output Extraction Helpers
@@ -104,17 +105,28 @@ fn with_rw_2d_f_order<'py, F>(
     mut arr: PyReadwriteArray2<'py, f64>,
     rows: usize,
     cols: usize,
+    work: usize,
     f: F,
 ) -> PyResult<()>
 where
     F: FnOnce(&mut [f64]) -> Result<(), String>,
 {
+    if work < PAR_WORK_THRESHOLD {
+        let mut view = arr.as_array_mut();
+        if let Some(slice) = view.view_mut().reversed_axes().into_slice() {
+            f(slice).map_err(PyValueError::new_err)?;
+            return Ok(());
+        }
+    }
+    let len = rows
+        .checked_mul(cols)
+        .ok_or_else(|| PyValueError::new_err("output buffer size overflow"))?;
+    let mut buf = try_alloc_out_buf(0.0_f64, len)?;
+    f(&mut buf).map_err(PyValueError::new_err)?;
     let mut view = arr.as_array_mut();
     if let Some(slice) = view.view_mut().reversed_axes().into_slice() {
-        f(slice).map_err(PyValueError::new_err)?;
+        slice.copy_from_slice(&buf);
     } else {
-        let mut buf = vec![0.0_f64; rows * cols];
-        f(&mut buf).map_err(PyValueError::new_err)?;
         for j in 0..cols {
             for i in 0..rows {
                 view[[i, j]] = buf[j * rows + i];
@@ -127,16 +139,23 @@ where
 fn with_rw_1d_c_order<'py, F>(
     mut arr: PyReadwriteArray1<'py, f64>,
     len: usize,
+    work: usize,
     f: F,
 ) -> PyResult<()>
 where
     F: FnOnce(&mut [f64]) -> Result<(), String>,
 {
+    if work < PAR_WORK_THRESHOLD {
+        if let Ok(slice) = arr.as_slice_mut() {
+            f(slice).map_err(PyValueError::new_err)?;
+            return Ok(());
+        }
+    }
+    let mut buf = try_alloc_out_buf(0.0_f64, len)?;
+    f(&mut buf).map_err(PyValueError::new_err)?;
     if let Ok(slice) = arr.as_slice_mut() {
-        f(slice).map_err(PyValueError::new_err)?;
+        slice.copy_from_slice(&buf);
     } else {
-        let mut buf = vec![0.0_f64; len];
-        f(&mut buf).map_err(PyValueError::new_err)?;
         let mut view = arr.as_array_mut();
         for (dst, &src) in view.iter_mut().zip(buf.iter()) {
             *dst = src;
@@ -334,8 +353,9 @@ fn dvinth2p_nodes_pa_into<'py>(
         ));
     }
 
-    with_rw_2d_f_order(dato, nlevo_u, ncol_u, |out_slice| {
-        maybe_detach(py, ncol_u * nlevo_u.max(nlevi_u), || {
+    let work = ncol_u * nlevo_u.max(nlevi_u);
+    with_rw_2d_f_order(dato, nlevo_u, ncol_u, work, |out_slice| {
+        maybe_detach(py, work, || {
             rs_vinth2p_nodes_pa(
                 dati_s, out_slice, hbcofa_s, hbcofb_s, p0, plevo_s, intyp, psfc_s, spvl, kxtrp,
                 nlevi_u, ncol_u,
@@ -475,8 +495,9 @@ fn dvinth2p_ecmwf_nodes_pa_into<'py>(
         ));
     }
 
-    with_rw_2d_f_order(dato, nlevo_u, ncol_u, |out_slice| {
-        maybe_detach(py, ncol_u * nlevo_u.max(nlevi_u), || {
+    let work = ncol_u * nlevo_u.max(nlevi_u);
+    with_rw_2d_f_order(dato, nlevo_u, ncol_u, work, |out_slice| {
+        maybe_detach(py, work, || {
             rs_vinth2p_ecmwf_nodes_pa(
                 dati_s, out_slice, hbcofa_s, hbcofb_s, p0, plevo_s, intyp, psfc_s, spvl, kxtrp,
                 varflg, tbot_s, phis_s, nlevi_u, ncol_u,
@@ -591,8 +612,9 @@ fn ddelta_pressure_hybrid_pa_into<'py>(
         ));
     }
 
-    with_rw_2d_f_order(dph, nlevo_u, ncol_u, |dph_slice| {
-        maybe_detach(py, nlevo_u * ncol_u, || {
+    let work = nlevo_u * ncol_u;
+    with_rw_2d_f_order(dph, nlevo_u, ncol_u, work, |dph_slice| {
+        maybe_detach(py, work, || {
             rs_delta_pressure_hybrid_pa(
                 psfc_s, dph_slice, hbcofa_s, hbcofb_s, p0, ncol_u, nlev_u, nlevo_u,
             )
@@ -692,8 +714,9 @@ fn dpressure_at_hybrid_levels_pa_into<'py>(
         ));
     }
 
-    with_rw_2d_f_order(pressure, nlev_u, ncol_u, |p_slice| {
-        maybe_detach(py, nlev_u * ncol_u, || {
+    let work = nlev_u * ncol_u;
+    with_rw_2d_f_order(pressure, nlev_u, ncol_u, work, |p_slice| {
+        maybe_detach(py, work, || {
             rs_pressure_at_hybrid_levels_pa(psfc_s, p_slice, hbcofa_s, hbcofb_s, p0, ncol_u, nlev_u)
         })
     })
@@ -749,7 +772,7 @@ fn dgeopotential_height_hybrid_corder_pa_into<'py>(
         ));
     }
 
-    with_rw_1d_c_order(z3_flat, total, |z3_slice| {
+    with_rw_1d_c_order(z3_flat, total, total, |z3_slice| {
         maybe_detach(py, total, || {
             rs_geopotential_height_hybrid_corder_pa(
                 t_s, q_s, z3_slice, psfc_s, phis_s, hyai_s, hybi_s, p0, nouter_u, nlev_u, ninner_u,
@@ -871,8 +894,9 @@ fn dsigma2hybrid_nodes_into<'py>(
         ));
     }
 
-    with_rw_2d_f_order(dato, nlevo_u, ncol_u, |out_slice| {
-        maybe_detach(py, ncol_u * nlevo_u.max(nlevi_u), || {
+    let work = ncol_u * nlevo_u.max(nlevi_u);
+    with_rw_2d_f_order(dato, nlevo_u, ncol_u, work, |out_slice| {
+        maybe_detach(py, work, || {
             rs_sigma2hybrid_nodes(
                 dati_s, out_slice, sigmai_s, sigmao_s, intyp, spvl, nlevi_u, ncol_u, nlevo_u,
             )
@@ -934,8 +958,9 @@ fn dsigma2hybrid_nodes_corder_into<'py>(
         ));
     }
 
-    with_rw_1d_c_order(dato_flat, out_len, |out_slice| {
-        maybe_detach(py, nouter_u * ninner_u * nlevo_u.max(nlevi_u), || {
+    let work = nouter_u * ninner_u * nlevo_u.max(nlevi_u);
+    with_rw_1d_c_order(dato_flat, out_len, work, |out_slice| {
+        maybe_detach(py, work, || {
             rs_sigma2hybrid_nodes_corder(
                 dati_s, out_slice, sigmai_s, hyam_s, hybm_s, p0, psfc_s, intyp, spvl, nouter_u,
                 nlevi_u, ninner_u, nlevo_u,
@@ -990,8 +1015,9 @@ fn dvinth2p_nodes_corder_pa_into<'py>(
         ));
     }
 
-    with_rw_1d_c_order(dato_flat, out_len, |out_slice| {
-        maybe_detach(py, nouter_u * ninner_u * nlevo_u.max(nlevi_u), || {
+    let work = nouter_u * ninner_u * nlevo_u.max(nlevi_u);
+    with_rw_1d_c_order(dato_flat, out_len, work, |out_slice| {
+        maybe_detach(py, work, || {
             rs_vinth2p_nodes_corder_pa(
                 dati_s, out_slice, hbcofa_s, hbcofb_s, p0, plevo_s, intyp, psfc_s, spvl, kxtrp,
                 nouter_u, nlevi_u, ninner_u,
@@ -1056,8 +1082,9 @@ fn dvinth2p_ecmwf_nodes_corder_pa_into<'py>(
         ));
     }
 
-    with_rw_1d_c_order(dato_flat, out_len, |out_slice| {
-        maybe_detach(py, cols * nlevo_u.max(nlevi_u), || {
+    let work = cols * nlevo_u.max(nlevi_u);
+    with_rw_1d_c_order(dato_flat, out_len, work, |out_slice| {
+        maybe_detach(py, work, || {
             rs_vinth2p_ecmwf_nodes_corder_pa(
                 dati_s, out_slice, hbcofa_s, hbcofb_s, p0, plevo_s, intyp, psfc_s, spvl, kxtrp,
                 nouter_u, nlevi_u, ninner_u, varflg, tbot_s, phis_s,
