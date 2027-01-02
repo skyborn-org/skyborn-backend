@@ -82,7 +82,9 @@ RAYON_DISPATCH_ALLOWLIST = frozenset(
         "rust/skyborn-gridfill/src/parallel.rs",
     }
 )
-RAW_RAYON_RE = re.compile(r"\.(?:into_par_iter|par_iter(?:_mut)?|par_chunks(?:_exact)?(?:_mut)?)\s*\(|\brayon::")
+RAW_RAYON_RE = re.compile(
+    r"\.(?:into_par_iter|par_iter(?:_mut)?|par_chunks(?:_exact)?(?:_mut)?)\s*\(|\brayon::"
+)
 RAYON_SYMBOL_CAP = 250
 WHEEL_MAX_BYTES = 5_767_168  # 5.5 MiB
 
@@ -395,9 +397,7 @@ def scan_raw_rayon_dispatch(root: pathlib.Path) -> list[str]:
         rel = path.relative_to(root).as_posix()
         if rel in RAYON_DISPATCH_ALLOWLIST:
             continue
-        errors.extend(
-            check_raw_rayon_source(path.read_text(encoding="utf-8", errors="ignore"), rel)
-        )
+        errors.extend(check_raw_rayon_source(path.read_text(encoding="utf-8", errors="ignore"), rel))
     return errors
 
 
@@ -1262,9 +1262,7 @@ def run_self_test() -> None:
     )
     assert check_dependabot_config_text('version: 1\nupdates:\n  - package-ecosystem: "cargo"\n')
     assert check_raw_rayon_source("x.par_chunks(4).for_each(f);\n", "rust/skyborn-stats/src/a.rs")
-    assert not check_raw_rayon_source(
-        "rayon::scope(|_| {});\n", "rust/skyborn-core/src/parallel.rs"
-    )
+    assert not check_raw_rayon_source("rayon::scope(|_| {});\n", "rust/skyborn-core/src/parallel.rs")
     assert not check_raw_rayon_source(
         "#[cfg(test)]\nmod tests {\n    use rayon::prelude::*;\n}\n",
         "rust/skyborn-stats/src/a.rs",

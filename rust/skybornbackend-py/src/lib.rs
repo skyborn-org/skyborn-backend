@@ -97,7 +97,11 @@ fn _default_rayon_threads() -> usize {
 
 #[pyfunction]
 fn _active_rayon_threads(py: Python<'_>) -> usize {
-    maybe_detach(py, PAR_WORK_THRESHOLD, rayon::current_num_threads)
+    maybe_detach(
+        py,
+        PAR_WORK_THRESHOLD,
+        skyborn_core::parallel::current_num_threads,
+    )
 }
 
 #[pymodule]
