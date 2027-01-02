@@ -14,6 +14,7 @@ from skybornbackend.calc.causality._causality_core import (
 from skybornbackend.calc.filter._lanczos_core import (
     apply_filter_1d,
     apply_filter_1d_batch,
+    apply_filter_1d_batch_skipna,
     apply_filter_1d_periodic,
     apply_filter_2d,
     apply_filter_3d,
@@ -346,3 +347,60 @@ def test_lanczos_strided_and_reversed_1d_inputs():
                 np.ascontiguousarray(wx),
             )
             assert np.array_equal(out, ref, equal_nan=True)
+
+
+def test_lanczos_apply_filter_1d_batch_skipna():
+    w, ierr = compute_lanczos_weights(0.15, 11, 1)
+    assert ierr == 0
+
+    rng = np.random.default_rng(123)
+    mat = rng.standard_normal((5, 40))
+
+    # Exact parity with non-skipna on finite data
+    np.testing.assert_allclose(
+        apply_filter_1d_batch_skipna(mat, w, boundary="reflect"),
+        apply_filter_1d_batch(mat, w, periodic=False),
+        atol=1e-14,
+    )
+    np.testing.assert_allclose(
+        apply_filter_1d_batch_skipna(mat, w, boundary="periodic"),
+        apply_filter_1d_batch(mat, w, periodic=True),
+        atol=1e-14,
+    )
+
+    # Interior NaN renormalization and min_periods
+    simple_w = np.array([0.25, 0.5, 0.25], dtype=np.float64)
+    row = np.array([[10.0, np.nan, 30.0, 40.0, np.nan, np.nan]], dtype=np.float64)
+    out_mp1 = apply_filter_1d_batch_skipna(
+        row, simple_w, boundary="constant", fill_value=np.nan, min_periods=1
+    )
+    np.testing.assert_allclose(out_mp1[0, :5], [10.0, 20.0, 25.0 / 0.75, 27.5 / 0.75, 40.0], atol=1e-14)
+    assert np.isnan(out_mp1[0, 5])
+
+    out_mp2 = apply_filter_1d_batch_skipna(
+        row, simple_w, boundary="constant", fill_value=np.nan, min_periods=2
+    )
+    assert np.isnan(out_mp2[0, 0])
+    np.testing.assert_allclose(out_mp2[0, 1:4], [20.0, 25.0 / 0.75, 27.5 / 0.75], atol=1e-14)
+    assert np.all(np.isnan(out_mp2[0, 4:]))
+
+    # Non-contiguous input parity
+    non_contig = mat[:, ::2]
+    assert not non_contig.flags.c_contiguous
+    np.testing.assert_allclose(
+        apply_filter_1d_batch_skipna(non_contig, w, boundary="reflect"),
+        apply_filter_1d_batch_skipna(np.ascontiguousarray(non_contig), w, boundary="reflect"),
+        atol=1e-14,
+    )
+
+    # Empty data with valid weights
+    assert apply_filter_1d_batch_skipna(np.zeros((0, 8), dtype=np.float64), simple_w).shape == (0, 8)
+    assert apply_filter_1d_batch_skipna(np.zeros((4, 0), dtype=np.float64), simple_w).shape == (4, 0)
+
+    # Validation errors
+    with pytest.raises(ValueError, match="weights must be non-empty"):
+        apply_filter_1d_batch_skipna(mat, np.array([], dtype=np.float64))
+    with pytest.raises(ValueError, match="min_periods must be >= 1"):
+        apply_filter_1d_batch_skipna(mat, simple_w, min_periods=0)
+    with pytest.raises(ValueError, match="Unknown boundary mode"):
+        apply_filter_1d_batch_skipna(mat, simple_w, boundary="invalid")

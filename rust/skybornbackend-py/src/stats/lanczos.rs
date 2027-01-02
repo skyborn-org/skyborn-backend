@@ -7,11 +7,12 @@ use numpy::{
 use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use skyborn_stats::lanczos::{
+    apply_filter_1d_batch_skipna_uninit as rs_apply_1d_batch_skipna_uninit,
     apply_filter_1d_batch_uninit as rs_apply_1d_batch_uninit,
     apply_filter_1d_periodic_uninit as rs_apply_1d_periodic_uninit,
     apply_filter_1d_uninit as rs_apply_1d_uninit, apply_filter_2d_c_uninit,
     apply_filter_2d_f_uninit, apply_filter_3d_c_uninit, apply_filter_3d_f_uninit,
-    compute_lanczos_weights as rs_weights, LanczosError, MAX_LANCZOS_WINDOW,
+    compute_lanczos_weights as rs_weights, LanczosBoundary, LanczosError, MAX_LANCZOS_WINDOW,
 };
 
 use crate::array_utils::ptr_uninit_mut;
@@ -126,6 +127,80 @@ fn apply_filter_1d_batch<'py>(
         }
         maybe_detach(py, total * w.len(), || {
             rs_apply_1d_batch_uninit(&packed, nseries, n, &w, periodic, out_uninit);
+        });
+    }
+    Ok(py_out.unbind())
+}
+
+/// Batched C-order `(nseries, n)` NaN-aware 1D convolution across independent series.
+#[pyfunction]
+#[pyo3(signature = (data, weights, boundary="reflect", fill_value=f64::NAN, min_periods=1))]
+fn apply_filter_1d_batch_skipna<'py>(
+    py: Python<'py>,
+    data: PyReadonlyArray2<'py, f64>,
+    weights: PyReadonlyArray1<'py, f64>,
+    boundary: &str,
+    fill_value: f64,
+    min_periods: isize,
+) -> PyResult<Py<PyArray2<f64>>> {
+    if weights.as_array().is_empty() {
+        return Err(PyValueError::new_err("weights must be non-empty"));
+    }
+    if min_periods < 1 {
+        return Err(PyValueError::new_err("min_periods must be >= 1"));
+    }
+    let boundary_mode = match boundary {
+        "reflect" => LanczosBoundary::Reflect,
+        "periodic" => LanczosBoundary::Periodic,
+        "constant" => LanczosBoundary::Constant,
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "Unknown boundary mode {boundary:?}. Valid options are: 'reflect', 'periodic', 'constant'."
+            )));
+        }
+    };
+    let min_periods_usize = min_periods as usize;
+    let view = data.as_array();
+    let (nseries, n) = (view.shape()[0], view.shape()[1]);
+    let w = borrow_1d_slice(&weights)?;
+    let total = nseries * n;
+    // SAFETY: `py_out` is uniquely owned with `total` elements initialized by `rs_apply_1d_batch_skipna_uninit`.
+    let (py_out, out_uninit) = unsafe {
+        let out = PyArray2::<f64>::new(py, [nseries, n], false);
+        let u = ptr_uninit_mut(out.data(), total);
+        (out, u)
+    };
+    if let Some(d_slice) = view.as_slice() {
+        maybe_detach(py, total * w.len(), || {
+            rs_apply_1d_batch_skipna_uninit(
+                d_slice,
+                nseries,
+                n,
+                &w,
+                boundary_mode,
+                fill_value,
+                min_periods_usize,
+                out_uninit,
+            );
+        });
+    } else {
+        let mut packed = Vec::with_capacity(total);
+        for row in 0..nseries {
+            for col in 0..n {
+                packed.push(view[[row, col]]);
+            }
+        }
+        maybe_detach(py, total * w.len(), || {
+            rs_apply_1d_batch_skipna_uninit(
+                &packed,
+                nseries,
+                n,
+                &w,
+                boundary_mode,
+                fill_value,
+                min_periods_usize,
+                out_uninit,
+            );
         });
     }
     Ok(py_out.unbind())
@@ -266,6 +341,7 @@ pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(apply_filter_1d, &m)?)?;
     m.add_function(wrap_pyfunction!(apply_filter_1d_periodic, &m)?)?;
     m.add_function(wrap_pyfunction!(apply_filter_1d_batch, &m)?)?;
+    m.add_function(wrap_pyfunction!(apply_filter_1d_batch_skipna, &m)?)?;
     m.add_function(wrap_pyfunction!(apply_filter_2d, &m)?)?;
     m.add_function(wrap_pyfunction!(apply_filter_3d, &m)?)?;
     parent.add_submodule(&m)?;

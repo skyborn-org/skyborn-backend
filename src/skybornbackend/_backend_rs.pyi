@@ -298,6 +298,14 @@ class _LanczosModule(ModuleType):
         weights: npt.NDArray[np.float64],
         periodic: bool = False,
     ) -> npt.NDArray[np.float64]: ...
+    def apply_filter_1d_batch_skipna(
+        self,
+        data: npt.NDArray[np.float64],
+        weights: npt.NDArray[np.float64],
+        boundary: str = "reflect",
+        fill_value: float = ...,
+        min_periods: int = 1,
+    ) -> npt.NDArray[np.float64]: ...
     def apply_filter_2d(
         self,
         data: npt.NDArray[np.float64],
