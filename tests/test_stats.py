@@ -203,3 +203,14 @@ def test_differential_oracle_mann_kendall(modified):
         hr_o = oracle.mk_hamed_rao_score_var_sen_batch(data, 0.05, lag)
         for a, b in zip(hr_r, hr_o):
             assert np.allclose(a, b, rtol=1e-12, atol=1e-12)
+
+
+def test_lanczos_weights_oversized_window_raises_value_or_memory_error():
+    import skybornbackend._backend_rs as backend_rs
+
+    with pytest.raises((ValueError, MemoryError, OverflowError)):
+        compute_lanczos_weights(0.25, (1 << 40) + 1, 1)
+
+    with pytest.raises((ValueError, MemoryError, OverflowError)):
+        backend_rs.lanczos.compute_lanczos_weights(0.25, (1 << 40) + 1, 1)
+
