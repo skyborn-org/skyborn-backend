@@ -546,7 +546,12 @@ fn dinterp_to_isentropic_corder_into<'py>(
     if out_rw.ndim() != 1 {
         return Err(PyValueError::new_err(ndim_err));
     }
-    let out_len = out_rw.as_slice()?.len();
+    if !out_rw.is_c_contiguous() {
+        return Err(PyValueError::new_err(
+            "output_flat must be a writable C-contiguous float64 1D buffer",
+        ));
+    }
+    let out_len = out_rw.len();
 
     let d_sl = d_seq.as_slice();
     let t_sl = t_seq.as_slice();
