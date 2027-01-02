@@ -279,6 +279,119 @@ def test_differential_oracle_regrid():
         assert np.array_equal(a_r, a_o, equal_nan=True)
 
 
+def test_regrid_periodic_regional_bounds_mask_and_na_thres():
+    # Regional conservative weights with local bounds and unmapped_to_nan=True
+    slon = np.deg2rad(np.array([245.0, 255.0, 265.0, 275.0]))
+    slat = np.deg2rad(np.array([35.0, 45.0]))
+    tlon = np.deg2rad(np.array([220.0, 250.0, 270.0, 310.0]))
+    tlat = np.deg2rad(np.array([10.0, 40.0, 70.0]))
+
+    wx = conservative_longitude_weights(slon, tlon, periodic=False, unmapped_to_nan=True)
+    wl = conservative_latitude_weights(slat, tlat, unmapped_to_nan=True, infer_local_bounds=True)
+    assert np.all(wx[0] == 0.0) and np.all(wx[-1] == 0.0)
+    assert np.all(wl[0] == 0.0) and np.all(wl[-1] == 0.0)
+
+    field = np.full((2, len(slon), len(slat)), 7.5, dtype=np.float64)
+    out = conservative_regrid(field, wx, wl)
+    assert np.all(np.isnan(out[:, 0, :])) and np.all(np.isnan(out[:, -1, :]))
+    assert np.all(np.isnan(out[:, :, 0])) and np.all(np.isnan(out[:, :, -1]))
+    assert np.allclose(out[:, 1:3, 1], 7.5, atol=1e-12)
+
+    # Explicit bounds + skipna + na_thres + 2D mask (Fortran-ordered mask too)
+    sb_x = np.array([0.0, 0.5, 1.0])
+    tb_x = np.array([0.0, 1.0])
+    sb_y = np.array([-0.5, 0.0, 0.5])
+    tb_y = np.array([-0.5, 0.5])
+    wx2 = conservative_longitude_weights(
+        np.array([0.25, 0.75]),
+        np.array([0.5]),
+        src_bounds=sb_x,
+        tgt_bounds=tb_x,
+        periodic=False,
+        unmapped_to_nan=True,
+    )
+    wl2 = conservative_latitude_weights(
+        np.array([-0.25, 0.25]),
+        np.array([0.0]),
+        src_bounds=sb_y,
+        tgt_bounds=tb_y,
+        unmapped_to_nan=True,
+        infer_local_bounds=True,
+    )
+    f2 = np.array([[np.nan, 2.0], [4.0, 6.0]], dtype=np.float64)
+    assert np.isnan(conservative_regrid(f2, wx2, wl2, skipna=False)[0, 0])
+    assert np.isnan(conservative_regrid(f2, wx2, wl2, skipna=True, na_thres=0.2)[0, 0])
+    assert np.isclose(conservative_regrid(f2, wx2, wl2, skipna=True, na_thres=0.25)[0, 0], 4.0)
+
+    clean = np.array([[100.0, 2.0], [200.0, 6.0]], dtype=np.float64)
+    mask_f = np.asfortranarray(np.array([[False, True], [False, True]], dtype=bool))
+    assert np.isnan(conservative_regrid(clean, wx2, wl2, skipna=True, na_thres=0.49, mask=mask_f)[0, 0])
+    assert np.isclose(conservative_regrid(clean, wx2, wl2, skipna=True, na_thres=0.5, mask=mask_f)[0, 0], 4.0)
+
+    # Periodic bilinear across 0/360 seam
+    blon = np.deg2rad(np.array([0.0, 90.0, 180.0, 270.0]))
+    blat = np.deg2rad(np.array([-45.0, 0.0, 45.0]))
+    bfield = np.cos(blon)[:, None] + 2.0 * blat[None, :]
+    b_out = bilinear_regrid(
+        bfield,
+        blon,
+        blat,
+        np.deg2rad(np.array([-45.0, 315.0])),
+        np.deg2rad(np.array([0.0])),
+        periodic=True,
+        unmapped_to_nan=True,
+    )
+    assert np.allclose(b_out, 0.5, atol=1e-12)
+    b_oob = bilinear_regrid(
+        bfield,
+        blon,
+        blat,
+        np.deg2rad(np.array([-45.0, 315.0])),
+        np.deg2rad(np.array([0.0])),
+        periodic=False,
+        unmapped_to_nan=True,
+    )
+    assert np.all(np.isnan(b_oob))
+
+    # Bilinear ND with skipna, na_thres, and 2D mask
+    f3 = np.stack([f2, clean], axis=0)
+    b_skip = bilinear_regrid_nd(
+        f3,
+        np.array([0.0, 1.0]),
+        np.array([0.0, 1.0]),
+        np.array([0.5]),
+        np.array([0.5]),
+        skipna=True,
+        na_thres=0.5,
+        mask=mask_f,
+    )
+    assert np.allclose(b_skip[:, 0, 0], 4.0, atol=1e-12)
+
+    # Validation errors
+    with pytest.raises(ValueError, match="na_thres"):
+        conservative_regrid(clean, wx2, wl2, na_thres=1.2)
+    with pytest.raises(ValueError, match="na_thres"):
+        bilinear_regrid(
+            clean, np.array([0.0, 1.0]), np.array([0.0, 1.0]), np.array([0.5]), np.array([0.5]), na_thres=-0.1
+        )
+    with pytest.raises(ValueError, match="mask shape"):
+        bilinear_regrid(
+            clean,
+            np.array([0.0, 1.0]),
+            np.array([0.0, 1.0]),
+            np.array([0.5]),
+            np.array([0.5]),
+            mask=np.ones((3, 2), dtype=bool),
+        )
+    with pytest.raises(ValueError, match="strictly increasing"):
+        conservative_longitude_weights(
+            np.array([0.25, 0.75]),
+            np.array([0.5]),
+            src_bounds=np.array([0.0, 0.8, 0.5]),
+            periodic=False,
+        )
+
+
 def test_vinth2p_hybrid_pressures_and_geopotential_ci():
     case = sample_hybrid_profile(nlev=14, ncol=8, seed=11)
     p0 = case["p0"]

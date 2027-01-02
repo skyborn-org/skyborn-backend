@@ -1,5 +1,6 @@
 //! PyO3 bindings for `skyborn-interp::regrid` (100% parity with `regrid_module.c`).
 
+use std::borrow::Cow;
 use std::mem::MaybeUninit;
 
 use numpy::ndarray::IxDyn;
@@ -11,47 +12,125 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 use skyborn_interp::regrid::{
-    bilinear_regrid_nd_uninit as rs_bilinear_regrid_nd_uninit,
-    conservative_latitude_weights as rs_cons_lat_weights,
-    conservative_longitude_weights as rs_cons_lon_weights,
-    conservative_regrid_uninit as rs_cons_regrid_uninit,
+    bilinear_regrid_nd_uninit_with_options as rs_bilinear_regrid_nd_uninit,
+    conservative_latitude_weights_with_options as rs_cons_lat_weights,
+    conservative_longitude_weights_with_options as rs_cons_lon_weights,
+    conservative_regrid_uninit_with_options as rs_cons_regrid_uninit,
     nearest_neighbor_indices as rs_nearest_indices, nearest_regrid_apply_bytes,
 };
 
 use crate::{borrow_1d_slice, maybe_detach};
 
+fn validate_na_thres_py(na_thres: f64) -> PyResult<()> {
+    if !na_thres.is_finite() || !(0.0..=1.0).contains(&na_thres) {
+        return Err(PyValueError::new_err(format!(
+            "na_thres must be finite and between 0.0 and 1.0, got {na_thres}"
+        )));
+    }
+    Ok(())
+}
+
+fn extract_mask_slice<'a>(
+    mask: &'a Option<PyReadonlyArray2<'_, bool>>,
+    nsrc_lon: usize,
+    nsrc_lat: usize,
+) -> PyResult<Option<Cow<'a, [bool]>>> {
+    let Some(m) = mask else {
+        return Ok(None);
+    };
+    if m.shape() != [nsrc_lon, nsrc_lat] {
+        return Err(PyValueError::new_err(
+            "mask shape must match source longitude/latitude dimensions",
+        ));
+    }
+    if m.is_c_contiguous() {
+        if let Ok(slice) = m.as_slice() {
+            return Ok(Some(Cow::Borrowed(slice)));
+        }
+    }
+    let copied: Vec<bool> = m.as_array().iter().copied().collect();
+    Ok(Some(Cow::Owned(copied)))
+}
+
 #[pyfunction]
+#[pyo3(signature = (src_lat, tgt_lat, src_bounds=None, tgt_bounds=None, unmapped_to_nan=false, infer_local_bounds=false))]
 fn conservative_latitude_weights<'py>(
     py: Python<'py>,
     src_lat: PyReadonlyArray1<'py, f64>,
     tgt_lat: PyReadonlyArray1<'py, f64>,
+    src_bounds: Option<PyReadonlyArray1<'py, f64>>,
+    tgt_bounds: Option<PyReadonlyArray1<'py, f64>>,
+    unmapped_to_nan: bool,
+    infer_local_bounds: bool,
 ) -> PyResult<Py<PyArray2<f64>>> {
     let s = borrow_1d_slice(&src_lat)?;
     let t = borrow_1d_slice(&tgt_lat)?;
-    let w = rs_cons_lat_weights(&s, &t).map_err(PyValueError::new_err)?;
+    let sb = match &src_bounds {
+        Some(b) => Some(borrow_1d_slice(b)?),
+        None => None,
+    };
+    let tb = match &tgt_bounds {
+        Some(b) => Some(borrow_1d_slice(b)?),
+        None => None,
+    };
+    let w = rs_cons_lat_weights(
+        &s,
+        &t,
+        sb.as_deref(),
+        tb.as_deref(),
+        unmapped_to_nan,
+        infer_local_bounds,
+    )
+    .map_err(PyValueError::new_err)?;
     let arr = PyArray1::from_vec(py, w).reshape([t.len(), s.len()])?;
     Ok(arr.unbind())
 }
 
 #[pyfunction]
+#[pyo3(signature = (src_lon, tgt_lon, src_bounds=None, tgt_bounds=None, periodic=true, unmapped_to_nan=false))]
 fn conservative_longitude_weights<'py>(
     py: Python<'py>,
     src_lon: PyReadonlyArray1<'py, f64>,
     tgt_lon: PyReadonlyArray1<'py, f64>,
+    src_bounds: Option<PyReadonlyArray1<'py, f64>>,
+    tgt_bounds: Option<PyReadonlyArray1<'py, f64>>,
+    periodic: bool,
+    unmapped_to_nan: bool,
 ) -> PyResult<Py<PyArray2<f64>>> {
     let s = borrow_1d_slice(&src_lon)?;
     let t = borrow_1d_slice(&tgt_lon)?;
-    let w = rs_cons_lon_weights(&s, &t).map_err(PyValueError::new_err)?;
+    let sb = match &src_bounds {
+        Some(b) => Some(borrow_1d_slice(b)?),
+        None => None,
+    };
+    let tb = match &tgt_bounds {
+        Some(b) => Some(borrow_1d_slice(b)?),
+        None => None,
+    };
+    let w = rs_cons_lon_weights(
+        &s,
+        &t,
+        sb.as_deref(),
+        tb.as_deref(),
+        periodic,
+        unmapped_to_nan,
+    )
+    .map_err(PyValueError::new_err)?;
     let arr = PyArray1::from_vec(py, w).reshape([t.len(), s.len()])?;
     Ok(arr.unbind())
 }
 
 #[pyfunction]
+#[pyo3(signature = (field, lon_weights, lat_weights, skipna=true, na_thres=1.0, mask=None))]
+#[allow(clippy::too_many_arguments)]
 fn conservative_regrid<'py>(
     py: Python<'py>,
     field: PyReadonlyArrayDyn<'py, f64>,
     lon_weights: PyReadonlyArray2<'py, f64>,
     lat_weights: PyReadonlyArray2<'py, f64>,
+    skipna: bool,
+    na_thres: f64,
+    mask: Option<PyReadonlyArray2<'py, bool>>,
 ) -> PyResult<Py<PyArrayDyn<f64>>> {
     let f_arr = field.as_array();
     let ndim = f_arr.ndim();
@@ -72,6 +151,9 @@ fn conservative_regrid<'py>(
             "conservative_regrid field shape must match source dimensions implied by weights",
         ));
     }
+    validate_na_thres_py(na_thres)?;
+    let mask_cow = extract_mask_slice(&mask, nsrc_lon, nsrc_lat)?;
+    let mask_slice = mask_cow.as_deref();
 
     let outer_size: usize = f_shape[..ndim - 2].iter().product();
     let mut out_shape = f_shape[..ndim - 2].to_vec();
@@ -94,7 +176,7 @@ fn conservative_regrid<'py>(
         .ok_or_else(|| PyValueError::new_err("lat_weights must be contiguous"))?;
 
     let out_len = outer_size * ntgt_lon * ntgt_lat;
-    // SAFETY: `rs_cons_regrid_uninit` initializes all `out_len` elements.
+    // SAFETY: `rs_cons_regrid_uninit` initializes all `out_len` elements when `Ok(())`.
     unsafe {
         let py_out = PyArray::<f64, IxDyn>::new(py, IxDyn(&out_shape), false);
         if out_len > 0 {
@@ -103,15 +185,18 @@ fn conservative_regrid<'py>(
             maybe_detach(py, out_len, || {
                 rs_cons_regrid_uninit(
                     f_slice, lw_slice, aw_slice, outer_size, nsrc_lon, nsrc_lat, ntgt_lon,
-                    ntgt_lat, out_uninit,
-                );
-            });
+                    ntgt_lat, skipna, na_thres, mask_slice, out_uninit,
+                )
+            })
+            .map_err(PyValueError::new_err)?;
         }
         Ok(py_out.unbind())
     }
 }
 
 #[pyfunction]
+#[pyo3(signature = (field, src_lon, src_lat, tgt_lon, tgt_lat, periodic=false, unmapped_to_nan=false, skipna=false, na_thres=1.0, mask=None))]
+#[allow(clippy::too_many_arguments)]
 fn bilinear_regrid<'py>(
     py: Python<'py>,
     field: PyReadonlyArray2<'py, f64>,
@@ -119,6 +204,11 @@ fn bilinear_regrid<'py>(
     src_lat: PyReadonlyArray1<'py, f64>,
     tgt_lon: PyReadonlyArray1<'py, f64>,
     tgt_lat: PyReadonlyArray1<'py, f64>,
+    periodic: bool,
+    unmapped_to_nan: bool,
+    skipna: bool,
+    na_thres: f64,
+    mask: Option<PyReadonlyArray2<'py, bool>>,
 ) -> PyResult<Py<PyArray2<f64>>> {
     let f_arr = field.as_array();
     let slon = borrow_1d_slice(&src_lon)?;
@@ -130,6 +220,9 @@ fn bilinear_regrid<'py>(
             "field shape must match source longitude/latitude lengths",
         ));
     }
+    validate_na_thres_py(na_thres)?;
+    let mask_cow = extract_mask_slice(&mask, slon.len(), slat.len())?;
+    let mask_slice = mask_cow.as_deref();
     let f_contig = f_arr.as_standard_layout();
     let f_slice = f_contig
         .as_slice()
@@ -142,7 +235,20 @@ fn bilinear_regrid<'py>(
             let out_uninit =
                 std::slice::from_raw_parts_mut(py_out.data() as *mut MaybeUninit<f64>, out_len);
             maybe_detach(py, out_len, || {
-                rs_bilinear_regrid_nd_uninit(f_slice, &slon, &slat, &tlon, &tlat, 1, out_uninit)
+                rs_bilinear_regrid_nd_uninit(
+                    f_slice,
+                    &slon,
+                    &slat,
+                    &tlon,
+                    &tlat,
+                    1,
+                    periodic,
+                    unmapped_to_nan,
+                    skipna,
+                    na_thres,
+                    mask_slice,
+                    out_uninit,
+                )
             })
             .map_err(PyValueError::new_err)?;
         }
@@ -151,6 +257,8 @@ fn bilinear_regrid<'py>(
 }
 
 #[pyfunction]
+#[pyo3(signature = (field, src_lon, src_lat, tgt_lon, tgt_lat, periodic=false, unmapped_to_nan=false, skipna=false, na_thres=1.0, mask=None))]
+#[allow(clippy::too_many_arguments)]
 fn bilinear_regrid_nd<'py>(
     py: Python<'py>,
     field: PyReadonlyArrayDyn<'py, f64>,
@@ -158,6 +266,11 @@ fn bilinear_regrid_nd<'py>(
     src_lat: PyReadonlyArray1<'py, f64>,
     tgt_lon: PyReadonlyArray1<'py, f64>,
     tgt_lat: PyReadonlyArray1<'py, f64>,
+    periodic: bool,
+    unmapped_to_nan: bool,
+    skipna: bool,
+    na_thres: f64,
+    mask: Option<PyReadonlyArray2<'py, bool>>,
 ) -> PyResult<Py<PyArrayDyn<f64>>> {
     let f_arr = field.as_array();
     let ndim = f_arr.ndim();
@@ -176,6 +289,9 @@ fn bilinear_regrid_nd<'py>(
             "field shape must match source longitude/latitude lengths",
         ));
     }
+    validate_na_thres_py(na_thres)?;
+    let mask_cow = extract_mask_slice(&mask, slon.len(), slat.len())?;
+    let mask_slice = mask_cow.as_deref();
     let outer_size: usize = f_shape[..ndim - 2].iter().product();
     let mut out_shape = f_shape[..ndim - 2].to_vec();
     out_shape.push(tlon.len());
@@ -194,7 +310,18 @@ fn bilinear_regrid_nd<'py>(
                 std::slice::from_raw_parts_mut(py_out.data() as *mut MaybeUninit<f64>, out_len);
             maybe_detach(py, out_len, || {
                 rs_bilinear_regrid_nd_uninit(
-                    f_slice, &slon, &slat, &tlon, &tlat, outer_size, out_uninit,
+                    f_slice,
+                    &slon,
+                    &slat,
+                    &tlon,
+                    &tlat,
+                    outer_size,
+                    periodic,
+                    unmapped_to_nan,
+                    skipna,
+                    na_thres,
+                    mask_slice,
+                    out_uninit,
                 )
             })
             .map_err(PyValueError::new_err)?;
