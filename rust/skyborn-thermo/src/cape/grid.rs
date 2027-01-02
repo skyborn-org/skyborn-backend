@@ -1,6 +1,7 @@
 use std::mem::MaybeUninit;
 
 use rayon::prelude::*;
+use skyborn_core::fast_math::{fast_exp_f64_hp_x8, fast_ln_f64_hp_x4};
 use skyborn_core::PAR_WORK_THRESHOLD;
 
 use crate::common::{
@@ -10,7 +11,6 @@ use crate::common::{
     validate_3d_shapes, virtual_temp_k, OutputOrder, PressureGrid, SharedPressurePlan, SyncPtr,
     SyncPtrI32, INV_KAPPA, TK_OFFSET,
 };
-use crate::gpi::fast_math::{fast_exp_f64_hp_x8, fast_ln_f64_hp_x4};
 
 use super::profile::{
     cape_from_buoyancy, cape_from_clean_sorted, compute_ln_p, most_unstable_search,

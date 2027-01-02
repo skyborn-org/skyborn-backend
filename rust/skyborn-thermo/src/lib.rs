@@ -24,10 +24,10 @@ impl<'a> GridInput3D<'a> {
 }
 
 pub(crate) mod common {
-    use crate::gpi::fast_math::{
+    use crate::GridInput3D;
+    use skyborn_core::fast_math::{
         fast_exp_f64_hp, fast_exp_f64_hp_x8, fast_ln_f64_hp, fast_pow_f64_hp,
     };
-    use crate::GridInput3D;
 
     pub(crate) const EPS: f64 = 0.622;
     pub(crate) const RD: f64 = 287.05;

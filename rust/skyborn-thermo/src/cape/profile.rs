@@ -1,11 +1,12 @@
 use std::mem::MaybeUninit;
 
+use skyborn_core::fast_math::{fast_exp_f64_hp, fast_ln_f64_hp, fast_ln_f64_hp_x4};
+
 pub(super) use crate::common::sat_vapor_pressure_hpa;
 use crate::common::{
     clean_and_sort_slices, lcl_bolton, mixing_ratio_from_e_pa, rk4_integrate_moist_t,
     sat_vapor_pressure_pa_from_tk, thetae_bolton_like_metpy, virtual_temp_k, KAPPA, RD, TK_OFFSET,
 };
-use crate::gpi::fast_math::{fast_exp_f64_hp, fast_ln_f64_hp_x4};
 
 use super::{CapeResult, MostUnstableParcel, STACK_LEVELS};
 
@@ -122,7 +123,7 @@ pub(super) fn compute_ln_p(p: &[f64], ln_p: &mut [f64]) {
         k += 4;
     }
     while k < m {
-        ln_p[k] = crate::gpi::fast_math::fast_ln_f64_hp(p[k]);
+        ln_p[k] = fast_ln_f64_hp(p[k]);
         k += 1;
     }
 }

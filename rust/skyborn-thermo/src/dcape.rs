@@ -7,6 +7,7 @@
 use std::mem::MaybeUninit;
 
 use rayon::prelude::*;
+use skyborn_core::fast_math::{fast_exp_f64_hp_x8, fast_ln_f64_hp, fast_ln_f64_hp_x4};
 use skyborn_core::PAR_WORK_THRESHOLD;
 
 use crate::common::{
@@ -17,7 +18,6 @@ use crate::common::{
     thetae_bolton_like_metpy, validate_3d_shapes, virtual_temp_k, LevelBuf64, OutputOrder,
     PressureGrid, SharedPressurePlan, SyncPtr, INLINE_LEVELS, RD, TK_OFFSET,
 };
-use crate::gpi::fast_math::{fast_exp_f64_hp_x8, fast_ln_f64_hp, fast_ln_f64_hp_x4};
 pub use crate::GridInput3D;
 
 const STACK_LEVELS: usize = INLINE_LEVELS;
