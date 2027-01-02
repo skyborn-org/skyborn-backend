@@ -274,3 +274,75 @@ def test_lanczos_empty_data_with_valid_weights():
     assert apply_filter_3d(
         np.zeros((4, 0, 4), dtype=np.float64, order="F"), valid_w, valid_w, valid_w
     ).shape == (4, 0, 4)
+
+
+def test_lanczos_strided_and_reversed_1d_inputs():
+    rng = np.random.default_rng(2027)
+    w_base, ierr = compute_lanczos_weights(0.2, 9, 1)
+    assert ierr == 0
+    # Use asymmetric weights so reversal changes element order and catches stride bugs.
+    w_asym = w_base * np.linspace(0.85, 1.15, len(w_base))
+    w_rev = w_asym[::-1]
+    w_buf = np.empty(2 * len(w_asym), dtype=np.float64)
+    w_buf[::2] = w_asym
+    w_strided = w_buf[::2]
+    assert not w_rev.flags.c_contiguous
+    assert not w_strided.flags.c_contiguous
+
+    # 1D, periodic 1D, and batched 1D with reversed/strided data and weights
+    s1 = rng.standard_normal(48)
+    s1_rev = s1[::-1]
+    s1_strided = s1[::2]
+    assert not s1_rev.flags.c_contiguous and not s1_strided.flags.c_contiguous
+    for d_view in (s1_rev, s1_strided):
+        d_c = np.ascontiguousarray(d_view)
+        for w_view in (w_rev, w_strided):
+            w_c = np.ascontiguousarray(w_view)
+            assert np.array_equal(apply_filter_1d(d_view, w_view), apply_filter_1d(d_c, w_c), equal_nan=True)
+            assert np.array_equal(
+                apply_filter_1d_periodic(d_view, w_view),
+                apply_filter_1d_periodic(d_c, w_c),
+                equal_nan=True,
+            )
+
+    mat = rng.standard_normal((6, 32))
+    for w_view in (w_rev, w_strided):
+        w_c = np.ascontiguousarray(w_view)
+        for periodic in (False, True):
+            assert np.array_equal(
+                apply_filter_1d_batch(mat, w_view, periodic=periodic),
+                apply_filter_1d_batch(mat, w_c, periodic=periodic),
+                equal_nan=True,
+            )
+
+    # 2D Lanczos with reversed and strided weight views (C-order, F-order, and strided data)
+    f2d = rng.standard_normal((16, 20))
+    for arr2d in (f2d, np.asfortranarray(f2d), f2d[::2, ::2]):
+        for wy, wx in ((w_rev, w_strided), (w_strided, w_rev), (w_rev, w_rev)):
+            out = apply_filter_2d(arr2d, wy, wx)
+            ref = apply_filter_2d(arr2d, np.ascontiguousarray(wy), np.ascontiguousarray(wx))
+            assert np.array_equal(out, ref, equal_nan=True)
+
+    # 3D Lanczos with reversed and strided weight views (C-order, F-order, and strided data)
+    w3_base, _ = compute_lanczos_weights(0.25, 5, 1)
+    w3_asym = w3_base * np.linspace(0.9, 1.1, len(w3_base))
+    w3_rev = w3_asym[::-1]
+    w3_buf = np.empty(2 * len(w3_asym), dtype=np.float64)
+    w3_buf[::2] = w3_asym
+    w3_strided = w3_buf[::2]
+    assert not w3_rev.flags.c_contiguous and not w3_strided.flags.c_contiguous
+
+    f3d = rng.standard_normal((8, 12, 14))
+    for arr3d in (f3d, np.asfortranarray(f3d), f3d[:, ::2, ::2]):
+        for wz, wy, wx in (
+            (w3_rev, w3_strided, w3_rev),
+            (w3_strided, w3_rev, w3_strided),
+        ):
+            out = apply_filter_3d(arr3d, wz, wy, wx)
+            ref = apply_filter_3d(
+                arr3d,
+                np.ascontiguousarray(wz),
+                np.ascontiguousarray(wy),
+                np.ascontiguousarray(wx),
+            )
+            assert np.array_equal(out, ref, equal_nan=True)

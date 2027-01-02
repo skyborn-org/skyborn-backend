@@ -51,6 +51,7 @@ ALLOW_SAFETY_CLIPPY_RE = re.compile(
 )
 RUST_MILESTONE_TEST_RE = re.compile(r"\bfn\s+test_(?:phase|audit)")
 PY_MILESTONE_TEST_RE = re.compile(r"\bdef\s+test_(?:phase|audit)")
+RAW_AS_SLICE_TRY_RE = re.compile(r"\.as_slice\(\s*\)\s*\?")
 INTERNAL_LIB_NAME_RE = re.compile(r"(?:^|_)(?:numpy|np|xarray|xr|dask)(?:_|$)", re.IGNORECASE)
 APPROVED_INTERNAL_LIB_SHIMS = frozenset(
     {
@@ -561,6 +562,11 @@ def check_diff_added_line(path_str: str, lineno: str, line: str) -> str | None:
             code = line.split("//", 1)[0]
             if "py.detach(" in code:
                 return f"new raw py.detach( outside lib.rs in PR diff: {path_str}:{lineno}: {line.strip()}"
+            if RAW_AS_SLICE_TRY_RE.search(code):
+                return (
+                    f"new raw .as_slice()? outside lib.rs in PR diff "
+                    f"(use crate::borrow_1d_slice): {path_str}:{lineno}: {line.strip()}"
+                )
     elif path_str.startswith("tests/") and path_str.endswith(".py"):
         if PY_MILESTONE_TEST_RE.search(line):
             return f"milestone test name in PR diff: {path_str}:{lineno}: {line.strip()}"
@@ -1222,6 +1228,13 @@ def run_self_test() -> None:
     assert check_roadmap_stage_filename("vinth2p_kernels.py") is None
     assert check_diff_added_line("rust/skybornbackend-py/src/gridfill.rs", "10", "py.detach(|| work())")
     assert check_diff_added_line("rust/skybornbackend-py/src/lib.rs", "10", "py.detach(|| work())") is None
+    assert check_diff_added_line(
+        "rust/skybornbackend-py/src/interp/regrid.rs", "29", "let s = src_lat.as_slice()?;"
+    )
+    assert (
+        check_diff_added_line("rust/skybornbackend-py/src/lib.rs", "29", "Ok(Cow::Borrowed(arr.as_slice()?))")
+        is None
+    )
     assert check_diff_added_line("rust/skyborn-core/src/lib.rs", "5", "#[allow(clippy::unwrap_used)]")
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = pathlib.Path(tmp)

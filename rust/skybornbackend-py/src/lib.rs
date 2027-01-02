@@ -7,12 +7,30 @@ mod interp;
 mod stats;
 mod thermo;
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use numpy::{Element, PyReadonlyArray1, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 pub(crate) use skyborn_core::PAR_WORK_THRESHOLD;
 use skyborn_core::{default_num_threads, run_with_workers_or_fallback};
+
+/// Borrow a 1D NumPy array as a contiguous slice without copying when it is
+/// C-contiguous, or copy into an owned `Vec` when strided/non-contiguous.
+#[inline]
+pub(crate) fn borrow_1d_slice<'a, 'py, T>(
+    arr: &'a PyReadonlyArray1<'py, T>,
+) -> PyResult<Cow<'a, [T]>>
+where
+    T: Element + Copy,
+{
+    if arr.is_c_contiguous() {
+        Ok(Cow::Borrowed(arr.as_slice()?))
+    } else {
+        Ok(Cow::Owned(arr.as_array().iter().copied().collect()))
+    }
+}
 
 static ACTIVE_WORKER_SCOPES: AtomicUsize = AtomicUsize::new(0);
 static WORKERS_CONTEXT_VAR: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
