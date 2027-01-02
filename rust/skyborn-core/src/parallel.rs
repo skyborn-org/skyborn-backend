@@ -157,41 +157,49 @@ fn range_grain(len: usize, n_workers: usize) -> usize {
     len.div_ceil(n_workers.saturating_mul(2)).max(1)
 }
 
+/// Cache-line-isolated scratch slot (128 B guards against both 64 B lines and adjacent-line
+/// spatial prefetchers).
+#[repr(align(128))]
+struct ScratchSlot<S> {
+    busy: AtomicBool,
+    data: UnsafeCell<Option<S>>,
+}
+
 /// Lock-free `O(num_threads)` per-worker scratch pool keyed by `rayon::current_thread_index()`.
 ///
-/// Uses one `AtomicBool` lease per worker slot with stack-local fallback for nested or external
-/// calls, so no mutexes or per-leaf allocations occur on the parallel hot path.
+/// Moves the leased scratch value onto the worker's stack for the duration of the leaf so no
+/// shared heap cache lines bounce during inner loops, with stack-local fallback for nested or
+/// external calls.
 struct ScratchPool<S: Send, Init: Fn() -> S + Sync> {
-    busy: Box<[AtomicBool]>,
-    slots: Box<[UnsafeCell<Option<S>>]>,
+    slots: Box<[ScratchSlot<S>]>,
     init: Init,
 }
 
-// SAFETY: Slot `tid` is accessed exclusively while `busy[tid]` is atomically transitioned
-// `false -> true` (Acquire) until released (Release) by `ScratchLease::drop`. `S: Send` allows
-// `ScratchPool::drop` to clean up initialized slots on the caller thread after `rayon::join`.
+// SAFETY: `ScratchSlot::busy` grants exclusive access to `data` via `swap(true, Acquire)`
+// until `ScratchLease::drop` restores `data` and stores `false` (Release). `S: Send` permits
+// dropping unleased slots on the calling thread after `rayon::join`.
 unsafe impl<S: Send, Init: Fn() -> S + Sync> Sync for ScratchPool<S, Init> {}
 
 struct ScratchLease<'a, S: Send> {
-    flag: Option<&'a AtomicBool>,
-    slot: Option<&'a mut Option<S>>,
-    fallback: Option<S>,
+    slot: Option<&'a ScratchSlot<S>>,
+    value: Option<S>,
 }
 
 impl<S: Send> ScratchLease<'_, S> {
     #[inline]
     fn get_mut(&mut self) -> Option<&mut S> {
-        if let Some(slot) = self.slot.as_mut() {
-            return slot.as_mut();
-        }
-        self.fallback.as_mut()
+        self.value.as_mut()
     }
 }
 
 impl<S: Send> Drop for ScratchLease<'_, S> {
     fn drop(&mut self) {
-        if let Some(flag) = self.flag {
-            flag.store(false, Ordering::Release);
+        if let Some(slot) = self.slot {
+            // SAFETY: `self` exclusively holds `slot.busy == true` until the Release store below.
+            unsafe {
+                *slot.data.get() = self.value.take();
+            }
+            slot.busy.store(false, Ordering::Release);
         }
     }
 }
@@ -199,33 +207,35 @@ impl<S: Send> Drop for ScratchLease<'_, S> {
 impl<S: Send, Init: Fn() -> S + Sync> ScratchPool<S, Init> {
     fn new(n_workers: usize, init: Init) -> Self {
         let cap = n_workers.max(1);
-        let busy = (0..cap).map(|_| AtomicBool::new(false)).collect();
-        let slots = (0..cap).map(|_| UnsafeCell::new(None)).collect();
-        Self { busy, slots, init }
+        let slots = (0..cap)
+            .map(|_| ScratchSlot {
+                busy: AtomicBool::new(false),
+                data: UnsafeCell::new(None),
+            })
+            .collect();
+        Self { slots, init }
     }
 
     #[inline]
     fn acquire(&self) -> ScratchLease<'_, S> {
         if let Some(tid) = rayon::current_thread_index() {
-            if let Some(flag) = self.busy.get(tid) {
-                if !flag.swap(true, Ordering::Acquire) {
-                    // SAFETY: `flag` transitioned `false -> true` exclusively for this lease.
-                    let slot = unsafe { &mut *self.slots[tid].get() };
-                    if slot.is_none() {
-                        *slot = Some((self.init)());
-                    }
-                    return ScratchLease {
-                        flag: Some(flag),
+            if let Some(slot) = self.slots.get(tid) {
+                if !slot.busy.swap(true, Ordering::Acquire) {
+                    // Arm the lease immediately so `slot.busy` resets even if `self.init` panics.
+                    let mut lease = ScratchLease {
                         slot: Some(slot),
-                        fallback: None,
+                        value: None,
                     };
+                    // SAFETY: `slot.busy` transitioned `false -> true` exclusively for this lease.
+                    let existing = unsafe { (*slot.data.get()).take() };
+                    lease.value = Some(existing.unwrap_or_else(&self.init));
+                    return lease;
                 }
             }
         }
         ScratchLease {
-            flag: None,
             slot: None,
-            fallback: Some((self.init)()),
+            value: Some((self.init)()),
         }
     }
 }
