@@ -6,7 +6,7 @@
 
 use std::mem::MaybeUninit;
 
-use rayon::prelude::*;
+use skyborn_core::parallel::{par_for_each_index, par_for_each_init};
 use skyborn_core::PAR_WORK_THRESHOLD;
 
 use crate::common::{
@@ -842,7 +842,7 @@ fn srh_grid_impl(
             if ncols >= 32_768 {
                 let chunk_cols = adaptive_chunk_cols(ncols);
                 let nchunks = ncols.div_ceil(chunk_cols);
-                (0..nchunks).into_par_iter().for_each(|chunk_idx| {
+                par_for_each_index(nchunks, &|chunk_idx| {
                     let start = chunk_idx * chunk_cols;
                     let end = (start + chunk_cols).min(ncols);
                     run_range(start, end);
@@ -873,7 +873,7 @@ fn srh_grid_impl(
         let chunk_cols = adaptive_chunk_cols(ncols);
         let nchunks = ncols.div_ceil(chunk_cols);
         if nlev <= STACK_LEVELS {
-            (0..nchunks).into_par_iter().for_each(|chunk_idx| {
+            par_for_each_index(nchunks, &|chunk_idx| {
                 let mut h_buf = [0.0; STACK_LEVELS];
                 let mut u_buf = [0.0; STACK_LEVELS];
                 let mut v_buf = [0.0; STACK_LEVELS];
@@ -910,7 +910,8 @@ fn srh_grid_impl(
             });
         } else {
             let lay_cap = 2 * nlev + 2;
-            (0..nchunks).into_par_iter().for_each_init(
+            par_for_each_init(
+                nchunks,
                 || {
                     (
                         vec![0.0; nlev],

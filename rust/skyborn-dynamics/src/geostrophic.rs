@@ -6,7 +6,7 @@
 
 use std::mem::MaybeUninit;
 
-use rayon::prelude::*;
+use skyborn_core::parallel::{par_for_each_index, DisjointChunksMut};
 
 /// Standard gravity used in the NCL/Fortran geostrophic wind kernel [m s^-2].
 const GR: f64 = 9.80616;
@@ -345,30 +345,31 @@ impl GeostrophicGrid {
         if allow_col_par && total >= GEOSTROPHIC_PAR_THRESHOLD && mlon >= 2 {
             let cols_per_chunk = (GEOSTROPHIC_PAR_THRESHOLD / nlat).clamp(1, mlon);
             let chunk_elems = cols_per_chunk * nlat;
-            ug.par_chunks_mut(chunk_elems)
-                .zip(vg.par_chunks_mut(chunk_elems))
-                .enumerate()
-                .for_each(|(chunk_idx, (ug_chunk, vg_chunk))| {
-                    let ml_start = chunk_idx * cols_per_chunk;
-                    let chunk_cols = ug_chunk.len() / nlat;
-                    for local_ml in 0..chunk_cols {
-                        let ml = ml_start + local_ml;
-                        let (ml_prev, ml_next, _) = self.zonal_neighbors(ml);
-                        let z_prev_col = &z[ml_prev * nlat..(ml_prev + 1) * nlat];
-                        let z_col = &z[ml * nlat..(ml + 1) * nlat];
-                        let z_next_col = &z[ml_next * nlat..(ml_next + 1) * nlat];
-                        let off = local_ml * nlat;
-                        self.eval_column_from_cols::<ZMSG_IS_NAN, S>(
-                            ml,
-                            z_prev_col,
-                            z_col,
-                            z_next_col,
-                            zmsg,
-                            &mut ug_chunk[off..off + nlat],
-                            &mut vg_chunk[off..off + nlat],
-                        );
-                    }
-                });
+            let ug_ch = DisjointChunksMut::new(ug, chunk_elems);
+            let vg_ch = DisjointChunksMut::new(vg, chunk_elems);
+            par_for_each_index(ug_ch.len(), &|chunk_idx| {
+                let ug_chunk = ug_ch.take(chunk_idx);
+                let vg_chunk = vg_ch.take(chunk_idx);
+                let ml_start = chunk_idx * cols_per_chunk;
+                let chunk_cols = ug_chunk.len() / nlat;
+                for local_ml in 0..chunk_cols {
+                    let ml = ml_start + local_ml;
+                    let (ml_prev, ml_next, _) = self.zonal_neighbors(ml);
+                    let z_prev_col = &z[ml_prev * nlat..(ml_prev + 1) * nlat];
+                    let z_col = &z[ml * nlat..(ml + 1) * nlat];
+                    let z_next_col = &z[ml_next * nlat..(ml_next + 1) * nlat];
+                    let off = local_ml * nlat;
+                    self.eval_column_from_cols::<ZMSG_IS_NAN, S>(
+                        ml,
+                        z_prev_col,
+                        z_col,
+                        z_next_col,
+                        zmsg,
+                        &mut ug_chunk[off..off + nlat],
+                        &mut vg_chunk[off..off + nlat],
+                    );
+                }
+            });
         } else {
             for ml in 0..mlon {
                 let (ml_prev, ml_next, _) = self.zonal_neighbors(ml);
@@ -663,7 +664,7 @@ impl GeostrophicGrid {
         let ug_addr = ug.as_mut_ptr() as usize;
         let vg_addr = vg.as_mut_ptr() as usize;
         if slice_len * n_trailing >= GEOSTROPHIC_PAR_THRESHOLD {
-            (0..nlat).into_par_iter().for_each(|nl| {
+            par_for_each_index(nlat, &|nl| {
                 eval_lat_row(
                     nl,
                     ug_addr as *mut MaybeUninit<f64>,
@@ -784,21 +785,22 @@ impl GeostrophicGrid {
         if allow_col_par && total >= GEOSTROPHIC_PAR_THRESHOLD && mlon >= 2 {
             let cols_per_chunk = (GEOSTROPHIC_PAR_THRESHOLD / nlat).clamp(1, mlon);
             let chunk_elems = cols_per_chunk * nlat;
-            ug.par_chunks_mut(chunk_elems)
-                .zip(vg.par_chunks_mut(chunk_elems))
-                .enumerate()
-                .for_each(|(chunk_idx, (ug_chunk, vg_chunk))| {
-                    let ml_start = chunk_idx * cols_per_chunk;
-                    let chunk_cols = ug_chunk.len() / nlat;
-                    for local_ml in 0..chunk_cols {
-                        let off = local_ml * nlat;
-                        run_col(
-                            ml_start + local_ml,
-                            &mut ug_chunk[off..off + nlat],
-                            &mut vg_chunk[off..off + nlat],
-                        );
-                    }
-                });
+            let ug_ch = DisjointChunksMut::new(ug, chunk_elems);
+            let vg_ch = DisjointChunksMut::new(vg, chunk_elems);
+            par_for_each_index(ug_ch.len(), &|chunk_idx| {
+                let ug_chunk = ug_ch.take(chunk_idx);
+                let vg_chunk = vg_ch.take(chunk_idx);
+                let ml_start = chunk_idx * cols_per_chunk;
+                let chunk_cols = ug_chunk.len() / nlat;
+                for local_ml in 0..chunk_cols {
+                    let off = local_ml * nlat;
+                    run_col(
+                        ml_start + local_ml,
+                        &mut ug_chunk[off..off + nlat],
+                        &mut vg_chunk[off..off + nlat],
+                    );
+                }
+            });
         } else {
             for ml in 0..mlon {
                 let off = ml * nlat;
@@ -913,18 +915,20 @@ fn z2geouv_batched_impl<S: OutSlot>(
     } else if expected >= GEOSTROPHIC_PAR_THRESHOLD {
         let slices_per_chunk = n_slices.div_ceil(4).max(1);
         let chunk_elems = slices_per_chunk * slice_len;
-        z.par_chunks(chunk_elems)
-            .zip(ug.par_chunks_mut(chunk_elems))
-            .zip(vg.par_chunks_mut(chunk_elems))
-            .for_each(|((z_chunk, ug_chunk), vg_chunk)| {
-                for ((zs, ugs), vgs) in z_chunk
-                    .chunks_exact(slice_len)
-                    .zip(ug_chunk.chunks_exact_mut(slice_len))
-                    .zip(vg_chunk.chunks_exact_mut(slice_len))
-                {
-                    grid.eval_f_slice(zs, zmsg, ugs, vgs, false);
-                }
-            });
+        let ug_ch = DisjointChunksMut::new(ug, chunk_elems);
+        let vg_ch = DisjointChunksMut::new(vg, chunk_elems);
+        par_for_each_index(ug_ch.len(), &|ci| {
+            let ug_chunk = ug_ch.take(ci);
+            let vg_chunk = vg_ch.take(ci);
+            let z_chunk = &z[ci * chunk_elems..ci * chunk_elems + ug_chunk.len()];
+            for ((zs, ugs), vgs) in z_chunk
+                .chunks_exact(slice_len)
+                .zip(ug_chunk.chunks_exact_mut(slice_len))
+                .zip(vg_chunk.chunks_exact_mut(slice_len))
+            {
+                grid.eval_f_slice(zs, zmsg, ugs, vgs, false);
+            }
+        });
     } else {
         for ((zs, ugs), vgs) in z
             .chunks_exact(slice_len)

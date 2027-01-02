@@ -6,8 +6,8 @@
 
 use std::mem::MaybeUninit;
 
-use rayon::prelude::*;
 use skyborn_core::fast_math::{fast_exp_f64_hp_x8, fast_ln_f64_hp, fast_ln_f64_hp_x4};
+use skyborn_core::parallel::{par_for_each_index, par_for_each_init};
 use skyborn_core::PAR_WORK_THRESHOLD;
 
 use crate::common::{
@@ -798,7 +798,7 @@ fn dcape_grid_impl(
             if work_elems >= PAR_WORK_THRESHOLD {
                 let chunk_cols = adaptive_chunk_cols(ncols);
                 let nchunks = ncols.div_ceil(chunk_cols);
-                (0..nchunks).into_par_iter().for_each(|chunk_idx| {
+                par_for_each_index(nchunks, &|chunk_idx| {
                     let start = chunk_idx * chunk_cols;
                     let end = (start + chunk_cols).min(ncols);
                     run_dcape_shared_range(
@@ -879,7 +879,7 @@ fn dcape_grid_impl(
         let chunk_cols = adaptive_chunk_cols(ncols);
         let nchunks = ncols.div_ceil(chunk_cols);
         if nlev <= STACK_LEVELS {
-            (0..nchunks).into_par_iter().for_each(|chunk_idx| {
+            par_for_each_index(nchunks, &|chunk_idx| {
                 let mut p_buf = [0.0; STACK_LEVELS];
                 let mut ln_buf = [0.0; STACK_LEVELS];
                 let mut t_buf = [0.0; STACK_LEVELS];
@@ -899,7 +899,8 @@ fn dcape_grid_impl(
                 }
             });
         } else {
-            (0..nchunks).into_par_iter().for_each_init(
+            par_for_each_init(
+                nchunks,
                 || {
                     (
                         vec![0.0; nlev],

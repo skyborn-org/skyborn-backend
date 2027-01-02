@@ -5,7 +5,9 @@
 
 use std::mem::MaybeUninit;
 
-use rayon::prelude::*;
+use skyborn_core::parallel::{
+    par_for_each_any, par_for_each_index, par_for_each_init, par_map_indexed, DisjointChunksMut,
+};
 use skyborn_core::PAR_WORK_THRESHOLD;
 
 /// Minimum grid cell count before `grid2triple` switches to parallel packing.
@@ -116,7 +118,12 @@ fn grid2triple_into_impl<S: F64OutSlot>(
 
     // Fast path when no entries equal `zmsg`: 100% dense contiguous row copies + direct `z_f` copy.
     let has_missing = if ldmax >= GRID2TRIPLE_PAR_THRESHOLD {
-        z_f.par_chunks(4096).any(|chunk| chunk.contains(&zmsg))
+        let nchunks = ldmax.div_ceil(4096);
+        par_for_each_any(nchunks, &|ci| {
+            let start = ci * 4096;
+            let end = (start + 4096).min(ldmax);
+            z_f[start..end].contains(&zmsg)
+        })
     } else {
         z_f.contains(&zmsg)
     };
@@ -125,24 +132,25 @@ fn grid2triple_into_impl<S: F64OutSlot>(
         if ldmax >= GRID2TRIPLE_PAR_THRESHOLD && ny >= 2 {
             let rows_per_chunk = (4096 / mx.max(1)).max(1);
             let chunk_elems = rows_per_chunk * mx;
-            col_x
-                .par_chunks_mut(chunk_elems)
-                .zip(col_y.par_chunks_mut(chunk_elems))
-                .zip(col_z.par_chunks_mut(chunk_elems))
-                .zip(z_f.par_chunks(chunk_elems))
-                .enumerate()
-                .for_each(|(cidx, (((ox, oy), oz), z_chunk))| {
-                    let row_start = cidx * rows_per_chunk;
-                    write_slice_copy(oz, z_chunk);
-                    for (local_n, (rx, ry)) in ox
-                        .chunks_exact_mut(mx)
-                        .zip(oy.chunks_exact_mut(mx))
-                        .enumerate()
-                    {
-                        write_slice_copy(rx, x);
-                        fill_slice_val(ry, y[row_start + local_n]);
-                    }
-                });
+            let ox_ch = DisjointChunksMut::new(col_x, chunk_elems);
+            let oy_ch = DisjointChunksMut::new(col_y, chunk_elems);
+            let oz_ch = DisjointChunksMut::new(col_z, chunk_elems);
+            par_for_each_index(ox_ch.len(), &|cidx| {
+                let ox = ox_ch.take(cidx);
+                let oy = oy_ch.take(cidx);
+                let oz = oz_ch.take(cidx);
+                let z_chunk = &z_f[cidx * chunk_elems..cidx * chunk_elems + oz.len()];
+                let row_start = cidx * rows_per_chunk;
+                write_slice_copy(oz, z_chunk);
+                for (local_n, (rx, ry)) in ox
+                    .chunks_exact_mut(mx)
+                    .zip(oy.chunks_exact_mut(mx))
+                    .enumerate()
+                {
+                    write_slice_copy(rx, x);
+                    fill_slice_val(ry, y[row_start + local_n]);
+                }
+            });
         } else {
             write_slice_copy(col_z, z_f);
             for (n, &y_n) in y.iter().enumerate() {
@@ -157,10 +165,12 @@ fn grid2triple_into_impl<S: F64OutSlot>(
     if ldmax >= GRID2TRIPLE_PAR_THRESHOLD && ny >= 2 {
         let rows_per_chunk = (4096 / mx.max(1)).max(1);
         let chunk_elems = rows_per_chunk * mx;
-        let counts: Vec<usize> = z_f
-            .par_chunks(chunk_elems)
-            .map(|chunk| chunk.iter().filter(|&&v| v != zmsg).count())
-            .collect();
+        let nchunks = z_f.len().div_ceil(chunk_elems);
+        let counts: Vec<usize> = par_map_indexed(nchunks, |ci| {
+            let start = ci * chunk_elems;
+            let end = (start + chunk_elems).min(z_f.len());
+            z_f[start..end].iter().filter(|&&v| v != zmsg).count()
+        });
         let ld: usize = counts.iter().sum();
         if ld == 0 {
             zero_tail(col_x);
@@ -176,7 +186,9 @@ fn grid2triple_into_impl<S: F64OutSlot>(
         let mut rem_x = valid_x;
         let mut rem_y = valid_y;
         let mut rem_z = valid_z;
-        let mut out_slices: Vec<(&mut [S], &mut [S], &mut [S])> = Vec::with_capacity(counts.len());
+        let mut xs_vec: Vec<&mut [S]> = Vec::with_capacity(counts.len());
+        let mut ys_vec: Vec<&mut [S]> = Vec::with_capacity(counts.len());
+        let mut zs_vec: Vec<&mut [S]> = Vec::with_capacity(counts.len());
         for &c in &counts {
             let (hx, tx) = rem_x.split_at_mut(c);
             let (hy, ty) = rem_y.split_at_mut(c);
@@ -184,44 +196,50 @@ fn grid2triple_into_impl<S: F64OutSlot>(
             rem_x = tx;
             rem_y = ty;
             rem_z = tz;
-            out_slices.push((hx, hy, hz));
+            xs_vec.push(hx);
+            ys_vec.push(hy);
+            zs_vec.push(hz);
         }
+        let ox_ch = DisjointChunksMut::from_slices(xs_vec);
+        let oy_ch = DisjointChunksMut::from_slices(ys_vec);
+        let oz_ch = DisjointChunksMut::from_slices(zs_vec);
 
-        let chunk_mismatch = z_f
-            .par_chunks(chunk_elems)
-            .enumerate()
-            .zip(out_slices.into_par_iter())
-            .map(|((cidx, z_chunk), (ox, oy, oz))| {
-                let row_start = cidx * rows_per_chunk;
-                let mut pos = 0usize;
-                for (local_n, z_row) in z_chunk.chunks(mx).enumerate() {
-                    let y_n = y[row_start + local_n];
-                    if !z_row.contains(&zmsg) {
-                        write_slice_copy(&mut ox[pos..pos + mx], x);
-                        fill_slice_val(&mut oy[pos..pos + mx], y_n);
-                        write_slice_copy(&mut oz[pos..pos + mx], z_row);
-                        pos += mx;
-                    } else {
-                        for (m, &zv) in z_row.iter().enumerate() {
-                            if zv != zmsg {
-                                ox[pos].put(x[m]);
-                                oy[pos].put(y_n);
-                                oz[pos].put(zv);
-                                pos += 1;
-                            }
+        let chunk_mismatch = par_for_each_any(nchunks, &|cidx| {
+            let start = cidx * chunk_elems;
+            let end = (start + chunk_elems).min(z_f.len());
+            let z_chunk = &z_f[start..end];
+            let ox = ox_ch.take(cidx);
+            let oy = oy_ch.take(cidx);
+            let oz = oz_ch.take(cidx);
+            let row_start = cidx * rows_per_chunk;
+            let mut pos = 0usize;
+            for (local_n, z_row) in z_chunk.chunks(mx).enumerate() {
+                let y_n = y[row_start + local_n];
+                if !z_row.contains(&zmsg) {
+                    write_slice_copy(&mut ox[pos..pos + mx], x);
+                    fill_slice_val(&mut oy[pos..pos + mx], y_n);
+                    write_slice_copy(&mut oz[pos..pos + mx], z_row);
+                    pos += mx;
+                } else {
+                    for (m, &zv) in z_row.iter().enumerate() {
+                        if zv != zmsg {
+                            ox[pos].put(x[m]);
+                            oy[pos].put(y_n);
+                            oz[pos].put(zv);
+                            pos += 1;
                         }
                     }
                 }
-                if pos != ox.len() {
-                    zero_tail(&mut ox[pos..]);
-                    zero_tail(&mut oy[pos..]);
-                    zero_tail(&mut oz[pos..]);
-                    true
-                } else {
-                    false
-                }
-            })
-            .reduce(|| false, |a, b| a || b);
+            }
+            if pos != ox.len() {
+                zero_tail(&mut ox[pos..]);
+                zero_tail(&mut oy[pos..]);
+                zero_tail(&mut oz[pos..]);
+                true
+            } else {
+                false
+            }
+        });
 
         zero_tail(tail_x);
         zero_tail(tail_y);
@@ -316,7 +334,12 @@ pub fn grid2triple_c_in_into_uninit(
     }
 
     let has_missing = if ldmax >= GRID2TRIPLE_PAR_THRESHOLD {
-        z_c.par_chunks(4096).any(|chunk| chunk.contains(&zmsg))
+        let nchunks = ldmax.div_ceil(4096);
+        par_for_each_any(nchunks, &|ci| {
+            let start = ci * 4096;
+            let end = (start + 4096).min(ldmax);
+            z_c[start..end].contains(&zmsg)
+        })
     } else {
         z_c.contains(&zmsg)
     };
@@ -327,27 +350,28 @@ pub fn grid2triple_c_in_into_uninit(
         if ldmax >= GRID2TRIPLE_PAR_THRESHOLD && ny >= 2 {
             let rows_per_chunk = (4096 / mx.max(1)).clamp(1, 16);
             let chunk_elems = rows_per_chunk * mx;
-            col_x
-                .par_chunks_mut(chunk_elems)
-                .zip(col_y.par_chunks_mut(chunk_elems))
-                .zip(col_z.par_chunks_mut(chunk_elems))
-                .enumerate()
-                .for_each(|(cidx, ((ox, oy), oz))| {
-                    let n_start = cidx * rows_per_chunk;
-                    for (local_n, ((rx, ry), rz)) in ox
-                        .chunks_exact_mut(mx)
-                        .zip(oy.chunks_exact_mut(mx))
-                        .zip(oz.chunks_exact_mut(mx))
-                        .enumerate()
-                    {
-                        let n = n_start + local_n;
-                        write_slice_copy(rx, x);
-                        fill_slice_val(ry, y[n]);
-                        for (m, dst) in rz.iter_mut().enumerate() {
-                            dst.write(z_c[m * ny + n]);
-                        }
+            let ox_ch = DisjointChunksMut::new(col_x, chunk_elems);
+            let oy_ch = DisjointChunksMut::new(col_y, chunk_elems);
+            let oz_ch = DisjointChunksMut::new(col_z, chunk_elems);
+            par_for_each_index(ox_ch.len(), &|cidx| {
+                let ox = ox_ch.take(cidx);
+                let oy = oy_ch.take(cidx);
+                let oz = oz_ch.take(cidx);
+                let n_start = cidx * rows_per_chunk;
+                for (local_n, ((rx, ry), rz)) in ox
+                    .chunks_exact_mut(mx)
+                    .zip(oy.chunks_exact_mut(mx))
+                    .zip(oz.chunks_exact_mut(mx))
+                    .enumerate()
+                {
+                    let n = n_start + local_n;
+                    write_slice_copy(rx, x);
+                    fill_slice_val(ry, y[n]);
+                    for (m, dst) in rz.iter_mut().enumerate() {
+                        dst.write(z_c[m * ny + n]);
                     }
-                });
+                }
+            });
         } else {
             for (n, &y_n) in y.iter().enumerate() {
                 let off = n * mx;
@@ -516,7 +540,7 @@ fn trip2grd2_core_into<S: F64OutSlot>(
 
     let mut ksum = 0usize;
     if !(mflag && nflag) && kpts >= PAR_WORK_THRESHOLD {
-        let exact_hits: Vec<Option<usize>> = (0..kpts).into_par_iter().map(find_exact).collect();
+        let exact_hits: Vec<Option<usize>> = par_map_indexed(kpts, find_exact);
         for (k, hit) in exact_hits.into_iter().enumerate() {
             if let Some(cell) = hit {
                 gout[cell].put(z[k]);
@@ -660,24 +684,24 @@ fn trip2grd2_core_into<S: F64OutSlot>(
                 }
                 (&mut heap_cells, &mut heap_dists)
             };
-        cand_cells
-            .par_chunks_mut(CHUNK)
-            .zip(cand_dists.par_chunks_mut(CHUNK))
-            .enumerate()
-            .for_each(|(cidx, (cells_c, dists_c))| {
-                let k_start = cidx * CHUNK;
-                for (local_i, (c_slot, d_slot)) in
-                    cells_c.iter_mut().zip(dists_c.iter_mut()).enumerate()
-                {
-                    if let Some((cell, dd)) = eval_candidate(k_start + local_i) {
-                        c_slot.write(cell);
-                        d_slot.write(dd);
-                    } else {
-                        c_slot.write(usize::MAX);
-                        d_slot.write(0.0);
-                    }
+        let cc_ch = DisjointChunksMut::new(cand_cells, CHUNK);
+        let cd_ch = DisjointChunksMut::new(cand_dists, CHUNK);
+        par_for_each_index(cc_ch.len(), &|cidx| {
+            let cells_c = cc_ch.take(cidx);
+            let dists_c = cd_ch.take(cidx);
+            let k_start = cidx * CHUNK;
+            for (local_i, (c_slot, d_slot)) in
+                cells_c.iter_mut().zip(dists_c.iter_mut()).enumerate()
+            {
+                if let Some((cell, dd)) = eval_candidate(k_start + local_i) {
+                    c_slot.write(cell);
+                    d_slot.write(dd);
+                } else {
+                    c_slot.write(usize::MAX);
+                    d_slot.write(0.0);
                 }
-            });
+            }
+        });
         // SAFETY: Every element `0..kpts` was initialized above.
         let (cells_init, dists_init) = unsafe {
             (
@@ -821,11 +845,11 @@ fn trip2grd3_core_into<S: F64OutSlot>(
     if (method != 0 && mx * ny * kpts >= TRIPLE_TRIG_PAR_THRESHOLD)
         || mx * ny * kpts >= PAR_WORK_THRESHOLD
     {
-        gvals
-            .par_chunks_mut(mx)
-            .zip(dout.par_chunks_mut(mx))
-            .enumerate()
-            .for_each(solve_row);
+        let gv_ch = DisjointChunksMut::new(&mut gvals, mx);
+        let dd_ch = DisjointChunksMut::new(&mut dout, mx);
+        par_for_each_index(gv_ch.len(), &|row| {
+            solve_row((row, (gv_ch.take(row), dd_ch.take(row))));
+        });
     } else {
         for pair in gvals.chunks_mut(mx).zip(dout.chunks_mut(mx)).enumerate() {
             solve_row(pair);
@@ -1212,21 +1236,22 @@ impl TripleGridPlan {
 
         if (method != 0 && kpts >= TRIPLE_TRIG_PAR_THRESHOLD) || kpts >= PAR_WORK_THRESHOLD {
             const CHUNK: usize = 256;
-            exact_cells
-                .par_chunks_mut(CHUNK)
-                .zip(cand_cells.par_chunks_mut(CHUNK))
-                .zip(cand_dists.par_chunks_mut(CHUNK))
-                .enumerate()
-                .for_each(|(cidx, ((ex_c, cc_c), cd_c))| {
-                    let k0 = cidx * CHUNK;
-                    for i in 0..ex_c.len() {
-                        let k = k0 + i;
-                        ex_c[i] = find_exact(k);
-                        let (cell, dd) = eval_candidate(k);
-                        cc_c[i] = cell;
-                        cd_c[i] = dd;
-                    }
-                });
+            let ex_ch = DisjointChunksMut::new(&mut exact_cells, CHUNK);
+            let cc_ch = DisjointChunksMut::new(&mut cand_cells, CHUNK);
+            let cd_ch = DisjointChunksMut::new(&mut cand_dists, CHUNK);
+            par_for_each_index(ex_ch.len(), &|cidx| {
+                let ex_c = ex_ch.take(cidx);
+                let cc_c = cc_ch.take(cidx);
+                let cd_c = cd_ch.take(cidx);
+                let k0 = cidx * CHUNK;
+                for i in 0..ex_c.len() {
+                    let k = k0 + i;
+                    ex_c[i] = find_exact(k);
+                    let (cell, dd) = eval_candidate(k);
+                    cc_c[i] = cell;
+                    cd_c[i] = dd;
+                }
+            });
         } else {
             for k in 0..kpts {
                 exact_cells[k] = find_exact(k);
@@ -1460,9 +1485,11 @@ pub fn triple2grid1_batch_into_uninit(
                 || nbatch * plane >= PAR_WORK_THRESHOLD
                 || (method != 0 && nbatch * kz >= TRIPLE_TRIG_PAR_THRESHOLD));
         if use_par {
-            out_grids.par_chunks_mut(plane).enumerate().for_each_init(
+            let og_ch = DisjointChunksMut::new(out_grids, plane);
+            par_for_each_init(
+                og_ch.len(),
                 || (vec![0.0_f64; scratch_len], vec![zmsg; scratch_len]),
-                |st, pair| run_slice(pair, st),
+                |st, idx| run_slice((idx, og_ch.take(idx)), st),
             );
         } else {
             let mut st = (vec![0.0_f64; scratch_len], vec![zmsg; scratch_len]);

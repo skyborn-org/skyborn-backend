@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 pub mod alloc;
 pub mod fast_math;
+pub mod parallel;
 pub mod precision;
 
 pub use precision::BackendFloat;

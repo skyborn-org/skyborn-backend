@@ -3,7 +3,7 @@
 //! hoisted schedules, zero-copy `f64` C-order paths, and a 4-wide `[f64; 4]`
 //! shared-mask SIMD batch kernel.
 
-use rayon::prelude::*;
+use crate::parallel::{par_for_each_index, DisjointChunksMut};
 
 use crate::{initialize_ring_values, GridFillFloat, InitMode, PAR_WORK_THRESHOLD};
 
@@ -566,11 +566,12 @@ pub fn poisson_fill_grids_strided(
             };
 
             if par && n_quads >= 2 {
-                quad_grids
-                    .par_chunks_mut(4 * plane)
-                    .zip(quad_ni.par_chunks_mut(4))
-                    .zip(quad_rm.par_chunks_mut(4))
-                    .for_each(|((cg, ni4), rm4)| run_quad(cg, ni4, rm4));
+                let g_c = DisjointChunksMut::new(quad_grids, 4 * plane);
+                let ni_c = DisjointChunksMut::new(quad_ni, 4);
+                let rm_c = DisjointChunksMut::new(quad_rm, 4);
+                par_for_each_index(g_c.len(), &|idx| {
+                    run_quad(g_c.take(idx), ni_c.take(idx), rm_c.take(idx));
+                });
             } else {
                 for ((cg, ni4), rm4) in quad_grids
                     .chunks_mut(4 * plane)
@@ -603,25 +604,27 @@ pub fn poisson_fill_grids_strided(
                 }
             }
         } else if par {
-            packed_grids
-                .par_chunks_mut(plane)
-                .zip(numiter.par_iter_mut())
-                .zip(resmax.par_iter_mut())
-                .for_each(|((g, ni), rm)| {
-                    let (it, rs) = solve_with_schedule(
-                        g,
-                        &first_mask,
-                        nlat,
-                        nlon,
-                        opts,
-                        constant_fallback,
-                        &rows,
-                        &spans,
-                        missing,
-                    );
-                    *ni = it;
-                    *rm = rs;
-                });
+            let g_c = DisjointChunksMut::new(&mut packed_grids[..ngrid * plane], plane);
+            let ni_c = DisjointChunksMut::new(&mut numiter, 1);
+            let rm_c = DisjointChunksMut::new(&mut resmax, 1);
+            par_for_each_index(g_c.len(), &|idx| {
+                let g = g_c.take(idx);
+                let ni = ni_c.take_one(idx);
+                let rm = rm_c.take_one(idx);
+                let (it, rs) = solve_with_schedule(
+                    g,
+                    &first_mask,
+                    nlat,
+                    nlon,
+                    opts,
+                    constant_fallback,
+                    &rows,
+                    &spans,
+                    missing,
+                );
+                *ni = it;
+                *rm = rs;
+            });
         } else {
             for ((g, ni), rm) in packed_grids
                 .chunks_mut(plane)
@@ -664,17 +667,16 @@ pub fn poisson_fill_grids_strided(
 
     let pm = packed_masks.as_deref().unwrap_or(&first_mask);
     if par {
-        packed_grids
-            .par_chunks_mut(plane)
-            .zip(pm.par_chunks(plane))
-            .zip(numiter.par_iter_mut())
-            .zip(resmax.par_iter_mut())
-            .for_each(|(((g, m), ni), rm)| {
-                let (it, rs) =
-                    poisson_fill_slice_validated(g, m, nlat, nlon, opts, constant_fallback);
-                *ni = it;
-                *rm = rs;
-            });
+        let g_c = DisjointChunksMut::new(&mut packed_grids[..ngrid * plane], plane);
+        let ni_c = DisjointChunksMut::new(&mut numiter, 1);
+        let rm_c = DisjointChunksMut::new(&mut resmax, 1);
+        par_for_each_index(g_c.len(), &|idx| {
+            let g = g_c.take(idx);
+            let m = &pm[idx * plane..(idx + 1) * plane];
+            let (it, rs) = poisson_fill_slice_validated(g, m, nlat, nlon, opts, constant_fallback);
+            *ni_c.take_one(idx) = it;
+            *rm_c.take_one(idx) = rs;
+        });
     } else {
         for k in 0..ngrid {
             let g = &mut packed_grids[k * plane..(k + 1) * plane];
@@ -775,11 +777,12 @@ fn solve_shared_mask_corder<T: GridFillFloat>(
         };
 
         if par && n_quads >= 2 {
-            quad_g
-                .par_chunks_mut(4 * plane)
-                .zip(quad_ni.par_chunks_mut(4))
-                .zip(quad_rm.par_chunks_mut(4))
-                .for_each(|((cg, ni4), rm4)| run_quad(cg, ni4, rm4));
+            let g_c = DisjointChunksMut::new(quad_g, 4 * plane);
+            let ni_c = DisjointChunksMut::new(quad_ni, 4);
+            let rm_c = DisjointChunksMut::new(quad_rm, 4);
+            par_for_each_index(g_c.len(), &|idx| {
+                run_quad(g_c.take(idx), ni_c.take(idx), rm_c.take(idx));
+            });
         } else {
             for ((cg, ni4), rm4) in quad_g
                 .chunks_mut(4 * plane)
@@ -841,11 +844,12 @@ fn solve_shared_mask_corder<T: GridFillFloat>(
     };
 
     if par {
-        grids[..nt * plane]
-            .par_chunks_mut(plane)
-            .zip(numiter.par_iter_mut())
-            .zip(resmax.par_iter_mut())
-            .for_each(|((g, ni), rm)| solve_rem(g, ni, rm));
+        let g_c = DisjointChunksMut::new(&mut grids[..nt * plane], plane);
+        let ni_c = DisjointChunksMut::new(&mut numiter, 1);
+        let rm_c = DisjointChunksMut::new(&mut resmax, 1);
+        par_for_each_index(g_c.len(), &|idx| {
+            solve_rem(g_c.take(idx), ni_c.take_one(idx), rm_c.take_one(idx));
+        });
     } else {
         for ((g, ni), rm) in grids[..nt * plane]
             .chunks_mut(plane)
@@ -1039,12 +1043,12 @@ pub fn poisson_fill_corder<T: GridFillFloat>(
     };
 
     if nt >= 2 && nt * plane >= PAR_WORK_THRESHOLD {
-        grids[..nt * plane]
-            .par_chunks_mut(plane)
-            .enumerate()
-            .zip(numiter.par_iter_mut())
-            .zip(resmax.par_iter_mut())
-            .for_each(|(((k, g), ni), rm)| solve_one((k, g, ni, rm)));
+        let g_c = DisjointChunksMut::new(&mut grids[..nt * plane], plane);
+        let ni_c = DisjointChunksMut::new(&mut numiter, 1);
+        let rm_c = DisjointChunksMut::new(&mut resmax, 1);
+        par_for_each_index(g_c.len(), &|k| {
+            solve_one((k, g_c.take(k), ni_c.take_one(k), rm_c.take_one(k)));
+        });
     } else {
         for ((k, g), (ni, rm)) in grids[..nt * plane]
             .chunks_mut(plane)

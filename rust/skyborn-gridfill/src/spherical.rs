@@ -1,7 +1,7 @@
 //! True spherical-metric conservative solver and reusable [`SphericalGridFillPlan`]
 //! for regular (with or without poles) and full Gaussian latitude-longitude grids.
 
-use rayon::prelude::*;
+use crate::parallel::{par_try_for_each_index, DisjointChunksMut};
 
 use crate::convergence::{
     compute_field_scale, compute_gap_radius_2d, optimal_sor_omega, resolve_max_iter,
@@ -385,20 +385,18 @@ impl SphericalGridFillPlan {
         };
 
         if nt >= 2 && nt * self.plane >= PAR_WORK_THRESHOLD {
-            let results: Vec<Result<GridFillInfo, String>> = grids[..nt * self.plane]
-                .par_chunks_mut(self.plane)
-                .map(|g_slice| {
-                    let mut work: Vec<f64> = g_slice.iter().map(|v| v.to_f64()).collect();
-                    let info = self.solve_work_slice(&mut work, opts)?;
-                    for &idx in &self.missing_cells {
-                        g_slice[idx] = T::from_f64(work[idx]);
-                    }
-                    Ok(info)
-                })
-                .collect();
-            for (dst, res) in infos.iter_mut().zip(results) {
-                *dst = res?;
-            }
+            let g_c = DisjointChunksMut::new(&mut grids[..nt * self.plane], self.plane);
+            let i_c = DisjointChunksMut::new(&mut infos, 1);
+            par_try_for_each_index(nt, |k| {
+                let g_slice = g_c.take(k);
+                let mut work: Vec<f64> = g_slice.iter().map(|v| v.to_f64()).collect();
+                let info = self.solve_work_slice(&mut work, opts)?;
+                for &idx in &self.missing_cells {
+                    g_slice[idx] = T::from_f64(work[idx]);
+                }
+                *i_c.take_one(k) = info;
+                Ok::<(), String>(())
+            })?;
         } else {
             for (g_slice, info_out) in grids[..nt * self.plane]
                 .chunks_mut(self.plane)
@@ -1311,22 +1309,18 @@ pub fn spherical_fill_batch<T: GridFillFloat>(
         let _ = compute_spherical_ring_metrics(colat_rad, &vec![nlon; nlat])?;
         let mut infos = vec![GridFillInfo::empty(); nt];
         if nt >= 2 && nt * plane >= PAR_WORK_THRESHOLD {
-            let results: Vec<Result<GridFillInfo, String>> = grids[..nt * plane]
-                .par_chunks_mut(plane)
-                .enumerate()
-                .map(|(k, g_slice)| {
-                    let plan = SphericalGridFillPlan::new(
-                        nlat,
-                        nlon,
-                        colat_rad,
-                        &m[k * plane..(k + 1) * plane],
-                    )?;
-                    plan.fill_slice(g_slice, opts)
-                })
-                .collect();
-            for (dst, res) in infos.iter_mut().zip(results) {
-                *dst = res?;
-            }
+            let g_c = DisjointChunksMut::new(&mut grids[..nt * plane], plane);
+            let i_c = DisjointChunksMut::new(&mut infos, 1);
+            par_try_for_each_index(nt, |k| {
+                let plan = SphericalGridFillPlan::new(
+                    nlat,
+                    nlon,
+                    colat_rad,
+                    &m[k * plane..(k + 1) * plane],
+                )?;
+                *i_c.take_one(k) = plan.fill_slice(g_c.take(k), opts)?;
+                Ok::<(), String>(())
+            })?;
         } else {
             for (k, (g_slice, dst)) in grids[..nt * plane]
                 .chunks_mut(plane)
@@ -1367,17 +1361,15 @@ pub fn spherical_fill_batch<T: GridFillFloat>(
 
     let mut infos = vec![GridFillInfo::empty(); nt];
     if nt >= 2 && nt * plane >= PAR_WORK_THRESHOLD {
-        let results: Vec<Result<GridFillInfo, String>> = grids[..nt * plane]
-            .par_chunks_mut(plane)
-            .map(|g_slice| {
-                let m_k = build_mask_for_slice(g_slice, plane);
-                let plan = SphericalGridFillPlan::new(nlat, nlon, colat_rad, &m_k)?;
-                plan.fill_slice(g_slice, opts)
-            })
-            .collect();
-        for (dst, res) in infos.iter_mut().zip(results) {
-            *dst = res?;
-        }
+        let g_c = DisjointChunksMut::new(&mut grids[..nt * plane], plane);
+        let i_c = DisjointChunksMut::new(&mut infos, 1);
+        par_try_for_each_index(nt, |k| {
+            let g_slice = g_c.take(k);
+            let m_k = build_mask_for_slice(g_slice, plane);
+            let plan = SphericalGridFillPlan::new(nlat, nlon, colat_rad, &m_k)?;
+            *i_c.take_one(k) = plan.fill_slice(g_slice, opts)?;
+            Ok::<(), String>(())
+        })?;
     } else {
         for (g_slice, dst) in grids[..nt * plane].chunks_mut(plane).zip(infos.iter_mut()) {
             let m_k = build_mask_for_slice(g_slice, plane);

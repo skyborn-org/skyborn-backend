@@ -9,12 +9,14 @@ import concurrent.futures
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import zlib
 from bisect import bisect_right
+from collections import Counter
 from dataclasses import dataclass
 
 sys.dont_write_bytecode = True
@@ -74,6 +76,15 @@ MAX_WORKFLOW_JOB_TIMEOUT_MINUTES = 60
 _YAML_KEY_RE = re.compile(r"""^(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9_.-]+))\s*:(?:\s*(.*))?$""")
 _YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>](?:[+-]?\d+|\d+[+-]?|[+-])?$")
 _INT_LITERAL_RE = re.compile(r"^[+-]?\d+$")
+RAYON_DISPATCH_ALLOWLIST = frozenset(
+    {
+        "rust/skyborn-core/src/parallel.rs",
+        "rust/skyborn-gridfill/src/parallel.rs",
+    }
+)
+RAW_RAYON_RE = re.compile(r"\.(?:into_par_iter|par_iter(?:_mut)?|par_chunks(?:_exact)?(?:_mut)?)\s*\(|\brayon::")
+RAYON_SYMBOL_CAP = 250
+WHEEL_MAX_BYTES = 5_767_168  # 5.5 MiB
 
 CPD_SKIP_DIRS = {"tests", "target", "tools", "extern", "archive", "legacy"}
 PYTHON_TOKEN_RE = re.compile(
@@ -291,6 +302,242 @@ def scan_dependabot_config(root: pathlib.Path) -> list[str]:
         return [f"missing {DEPENDABOT_CONFIG_REL_PATH}"]
     text = config_path.read_text(encoding="utf-8", errors="ignore")
     return check_dependabot_config_text(text, rel_path=DEPENDABOT_CONFIG_REL_PATH)
+
+
+def _strip_rust_comments_and_strings(line: str, block_depth: int) -> tuple[str, int]:
+    """Strip Rust comments and string literal interiors while tracking block-comment depth."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if block_depth > 0:
+            if line[i : i + 2] == "/*":
+                block_depth += 1
+                i += 2
+            elif line[i : i + 2] == "*/":
+                block_depth -= 1
+                i += 2
+            else:
+                i += 1
+            continue
+        if line[i : i + 2] == "//":
+            break
+        if line[i : i + 2] == "/*":
+            block_depth += 1
+            i += 2
+            continue
+        if line[i] == '"':
+            out.append('""')
+            i += 1
+            while i < n:
+                if line[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if line[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        out.append(line[i])
+        i += 1
+    return "".join(out), block_depth
+
+
+def check_raw_rayon_source(source: str, label: str) -> list[str]:
+    """Flag non-test raw Rayon dispatch calls outside allowlisted dispatcher modules."""
+    if label in RAYON_DISPATCH_ALLOWLIST:
+        return []
+    errors: list[str] = []
+    block_depth = 0
+    pending_cfg_test = False
+    test_brace_depth = 0
+    for lineno, raw_line in enumerate(source.splitlines(), 1):
+        code, block_depth = _strip_rust_comments_and_strings(raw_line, block_depth)
+        stripped = code.strip()
+        if test_brace_depth > 0:
+            test_brace_depth += code.count("{") - code.count("}")
+            if test_brace_depth < 0:
+                test_brace_depth = 0
+            continue
+        if pending_cfg_test:
+            if "{" in code:
+                test_brace_depth = code.count("{") - code.count("}")
+                pending_cfg_test = False
+            elif ";" in code:
+                pending_cfg_test = False
+            continue
+        if re.search(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]", code):
+            if "{" in code:
+                test_brace_depth = code.count("{") - code.count("}")
+            elif ";" not in code:
+                pending_cfg_test = True
+            continue
+        if not stripped:
+            continue
+        match = RAW_RAYON_RE.search(code)
+        if match:
+            errors.append(
+                f"raw Rayon dispatch outside centralized dispatcher: "
+                f"{label}:{lineno}: {match.group(0)} ({stripped})"
+            )
+    return errors
+
+
+def scan_raw_rayon_dispatch(root: pathlib.Path) -> list[str]:
+    """Enforce centralized type-erased Rayon dispatch across tracked non-test Rust sources."""
+    errors: list[str] = []
+    for path in _iter_tracked_files(root, ("rust",)):
+        if path.suffix != ".rs":
+            continue
+        rel_parts = path.relative_to(root).parts
+        if "tests" in rel_parts or path.name == "tests.rs":
+            continue
+        rel = path.relative_to(root).as_posix()
+        if rel in RAYON_DISPATCH_ALLOWLIST:
+            continue
+        errors.extend(
+            check_raw_rayon_source(path.read_text(encoding="utf-8", errors="ignore"), rel)
+        )
+    return errors
+
+
+def parse_size_sections(output: str) -> dict[str, int]:
+    """Parse section byte sizes from `size -A` / `llvm-size -A` output."""
+    sections: dict[str, int] = {}
+    for line in output.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[0].startswith(".") and parts[1].isdigit():
+            sections[parts[0]] = int(parts[1])
+    return sections
+
+
+def parse_nm_symbols(output: str) -> tuple[int, int, int, list[tuple[str, int, int]]]:
+    """Aggregate symbol sizes by prefix and count Rayon symbols from `nm -S --size-sort` output."""
+    totals: Counter[str] = Counter()
+    counts: Counter[str] = Counter()
+    rayon_syms = 0
+    rayon_bytes = 0
+    total_syms = 0
+    for line in output.splitlines():
+        parts = line.strip().split(None, 3)
+        if len(parts) == 4 and parts[1].isdigit():
+            sz = int(parts[1])
+            sym = parts[3]
+        elif len(parts) >= 3 and parts[0].isdigit():
+            sz = int(parts[0])
+            sym = " ".join(parts[2:])
+        else:
+            continue
+        total_syms += 1
+        if "rayon" in sym:
+            rayon_syms += 1
+            rayon_bytes += sz
+        prefix = "::".join(sym.split("<", 1)[0].split("::")[:2]) or sym[:40]
+        totals[prefix] += sz
+        counts[prefix] += 1
+    top = [(k, v, counts[k]) for k, v in totals.most_common(15)]
+    return total_syms, rayon_syms, rayon_bytes, top
+
+
+def run_elf_profile(
+    so_path: pathlib.Path,
+    *,
+    wheel_path: pathlib.Path | None = None,
+    max_rayon_symbols: int = RAYON_SYMBOL_CAP,
+    max_wheel_bytes: int = WHEEL_MAX_BYTES,
+    summary_path: str | None = None,
+) -> list[str]:
+    """Inspect an unstripped dist/release `.so` and optional wheel against symbol/size guardrails."""
+    errors: list[str] = []
+    if not so_path.is_file():
+        return [f"ELF artifact not found: {so_path}"]
+
+    size_bin = shutil.which("llvm-size") or shutil.which("size")
+    nm_bin = shutil.which("llvm-nm") or shutil.which("nm")
+    if size_bin is None or nm_bin is None:
+        return [f"missing ELF profiling tools (size={size_bin}, nm={nm_bin})"]
+
+    size_out = subprocess.check_output(
+        [size_bin, "-A", str(so_path)],
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    sections = parse_size_sections(size_out)
+
+    nm_proc = subprocess.run(
+        [nm_bin, "--defined-only", "-S", "--demangle", "--size-sort", "-t", "d", str(so_path)],
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        check=False,
+    )
+    if nm_proc.returncode != 0:
+        return [f"nm failed on {so_path}: {nm_proc.stderr.strip()}"]
+
+    total_syms, rayon_syms, rayon_bytes, top = parse_nm_symbols(nm_proc.stdout)
+    if total_syms == 0:
+        return [
+            f"ELF symbol table empty in {so_path} — build with CARGO_PROFILE_*_STRIP=none before profiling"
+        ]
+
+    wheel_bytes: int | None = None
+    if wheel_path is not None:
+        if not wheel_path.is_file():
+            errors.append(f"wheel artifact not found: {wheel_path}")
+        else:
+            wheel_bytes = wheel_path.stat().st_size
+            if wheel_bytes > max_wheel_bytes:
+                errors.append(
+                    f"wheel size {wheel_bytes} bytes exceeds cap {max_wheel_bytes} bytes ({wheel_path.name})"
+                )
+
+    text_b = sections.get(".text", 0)
+    eh_b = sections.get(".eh_frame", 0)
+    exc_b = sections.get(".gcc_except_table", 0)
+    print(
+        f"ELF_PROFILE: .text={text_b} .eh_frame={eh_b} .gcc_except_table={exc_b} "
+        f"total_syms={total_syms} rayon_syms={rayon_syms} rayon_bytes={rayon_bytes} "
+        f"(cap<={max_rayon_symbols})"
+    )
+    if rayon_syms > max_rayon_symbols:
+        errors.append(f"Rayon symbol count {rayon_syms} exceeds cap {max_rayon_symbols}")
+
+    if summary_path:
+        lines = [
+            "",
+            "### Rust ELF Symbol & Size Profile",
+            "",
+            "| Metric | Value | Guardrail |",
+            "| --- | ---: | ---: |",
+            f"| `.text` | {text_b:,} B | — |",
+            f"| `.eh_frame` | {eh_b:,} B | — |",
+            f"| `.gcc_except_table` | {exc_b:,} B | — |",
+            f"| Defined symbols | {total_syms:,} | — |",
+            f"| Rayon symbols | {rayon_syms:,} | `<= {max_rayon_symbols:,}` |",
+            f"| Rayon bytes | {rayon_bytes:,} B | — |",
+        ]
+        if wheel_bytes is not None:
+            lines.append(f"| Wheel size | {wheel_bytes:,} B | `<= {max_wheel_bytes:,}` B |")
+        if top:
+            lines.extend(
+                [
+                    "",
+                    "<details><summary>Top 15 symbol prefixes</summary>",
+                    "",
+                    "| Prefix | Bytes | Count |",
+                    "| --- | ---: | ---: |",
+                ]
+            )
+            for pref, bsz, cnt in top:
+                safe_pref = pref.replace("|", "\\|")
+                lines.append(f"| `{safe_pref}` | {bsz:,} | {cnt:,} |")
+            lines.append("</details>")
+        lines.append("")
+        with open(summary_path, "a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+    return errors
 
 
 def check_diff_added_line(path_str: str, lineno: str, line: str) -> str | None:
@@ -1014,6 +1261,23 @@ def run_self_test() -> None:
         '  - package-ecosystem: "pip"\n  - package-ecosystem: "github-actions"\n'
     )
     assert check_dependabot_config_text('version: 1\nupdates:\n  - package-ecosystem: "cargo"\n')
+    assert check_raw_rayon_source("x.par_chunks(4).for_each(f);\n", "rust/skyborn-stats/src/a.rs")
+    assert not check_raw_rayon_source(
+        "rayon::scope(|_| {});\n", "rust/skyborn-core/src/parallel.rs"
+    )
+    assert not check_raw_rayon_source(
+        "#[cfg(test)]\nmod tests {\n    use rayon::prelude::*;\n}\n",
+        "rust/skyborn-stats/src/a.rs",
+    )
+    assert parse_size_sections(".text 1234 0\n.eh_frame 56 0\n") == {
+        ".text": 1234,
+        ".eh_frame": 56,
+    }
+    ts, rs, rb, top = parse_nm_symbols(
+        "0000 0000000000000100 T rayon_core::scope\n"
+        "0000 0000000000000200 T skyborn_core::parallel::par_for_each_index\n"
+    )
+    assert (ts, rs, rb) == (2, 1, 100) and len(top) == 2
     print("SELF_TEST_OK")
 
 
@@ -1027,6 +1291,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_roadmap_stage_filenames(root))
     errors.extend(scan_dependabot_config(root))
     errors.extend(scan_workflow_job_timeouts(root))
+    errors.extend(scan_raw_rayon_dispatch(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
     return errors
@@ -1059,6 +1324,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cpd-min-tokens", type=int, default=120, help="Minimum tokens per clone.")
     parser.add_argument("--cpd-workers", type=int, default=0, help="Worker processes (0 = auto).")
     parser.add_argument("--cpd-summary", default=None, help="Optional Markdown summary output file.")
+    parser.add_argument(
+        "--elf-profile",
+        default=None,
+        help="Optional unstripped .so path to inspect ELF sections and symbol prefixes.",
+    )
+    parser.add_argument("--wheel", default=None, help="Optional built .whl path for size check.")
+    parser.add_argument(
+        "--elf-summary",
+        default=None,
+        help="Optional Markdown summary output file for --elf-profile.",
+    )
+    parser.add_argument(
+        "--max-rayon-symbols",
+        type=int,
+        default=RAYON_SYMBOL_CAP,
+        help="Maximum allowed Rayon-related symbols in --elf-profile.",
+    )
+    parser.add_argument(
+        "--max-wheel-bytes",
+        type=int,
+        default=WHEEL_MAX_BYTES,
+        help="Maximum allowed wheel size in bytes.",
+    )
     args = parser.parse_args(argv)
     if args.self_test:
         run_self_test()
@@ -1080,6 +1368,25 @@ def main(argv: list[str] | None = None) -> int:
             summary_path=args.cpd_summary,
         )
         errors.extend(cpd_errors)
+    if args.elf_profile:
+        errors.extend(
+            run_elf_profile(
+                pathlib.Path(args.elf_profile),
+                wheel_path=pathlib.Path(args.wheel) if args.wheel else None,
+                max_rayon_symbols=args.max_rayon_symbols,
+                max_wheel_bytes=args.max_wheel_bytes,
+                summary_path=args.elf_summary,
+            )
+        )
+    elif args.wheel:
+        wheel_path = pathlib.Path(args.wheel)
+        if not wheel_path.is_file():
+            errors.append(f"wheel artifact not found: {wheel_path}")
+        elif wheel_path.stat().st_size > args.max_wheel_bytes:
+            errors.append(
+                f"wheel size {wheel_path.stat().st_size} bytes exceeds cap "
+                f"{args.max_wheel_bytes} bytes ({wheel_path.name})"
+            )
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)

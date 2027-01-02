@@ -3,7 +3,7 @@
 use std::f64::consts::PI;
 use std::mem::MaybeUninit;
 
-use rayon::prelude::*;
+use skyborn_core::parallel::{par_for_each_init, DisjointChunksMut};
 use skyborn_core::PAR_WORK_THRESHOLD;
 
 use super::barot::{apply_centered_running_mean_unchecked, PreparedSourcePressure};
@@ -351,38 +351,39 @@ fn dbaroc_growth_rate_profiles_impl<G: OutSlot<f64>, I: OutSlot<i32>>(
 
     if nprofile >= 4 && total_work >= PAR_WORK_THRESHOLD {
         let chunk_cols = (nprofile / 64).clamp(1, 8);
-        growth
-            .par_chunks_mut(chunk_cols)
-            .zip(ier.par_chunks_mut(chunk_cols))
-            .enumerate()
-            .for_each_init(
-                || BarocProfileScratch::with_capacities(nlev_in, nlev_out, nw),
-                |scratch, (chunk_idx, (g_chunk, i_chunk))| {
-                    let col_start = chunk_idx * chunk_cols;
-                    for (local, (g_slot, i_slot)) in
-                        g_chunk.iter_mut().zip(i_chunk.iter_mut()).enumerate()
-                    {
-                        let col = col_start + local;
-                        let (g, code) = solve_one_profile(
-                            col,
-                            &u_input,
-                            &temperature_input,
-                            &prep_source,
-                            &target_pressure,
-                            f_cor[col],
-                            beta[col],
-                            smooth_window,
-                            wavenumber_mode,
-                            wavenumber_count,
-                            zonal_length[col],
-                            scratch,
-                            false,
-                        );
-                        g_slot.put(g);
-                        i_slot.put(code);
-                    }
-                },
-            );
+        let g_ch = DisjointChunksMut::new(growth, chunk_cols);
+        let i_ch = DisjointChunksMut::new(ier, chunk_cols);
+        par_for_each_init(
+            g_ch.len(),
+            || BarocProfileScratch::with_capacities(nlev_in, nlev_out, nw),
+            |scratch, chunk_idx| {
+                let g_chunk = g_ch.take(chunk_idx);
+                let i_chunk = i_ch.take(chunk_idx);
+                let col_start = chunk_idx * chunk_cols;
+                for (local, (g_slot, i_slot)) in
+                    g_chunk.iter_mut().zip(i_chunk.iter_mut()).enumerate()
+                {
+                    let col = col_start + local;
+                    let (g, code) = solve_one_profile(
+                        col,
+                        &u_input,
+                        &temperature_input,
+                        &prep_source,
+                        &target_pressure,
+                        f_cor[col],
+                        beta[col],
+                        smooth_window,
+                        wavenumber_mode,
+                        wavenumber_count,
+                        zonal_length[col],
+                        scratch,
+                        false,
+                    );
+                    g_slot.put(g);
+                    i_slot.put(code);
+                }
+            },
+        );
     } else {
         let mut scratch = BarocProfileScratch::with_capacities(nlev_in, nlev_out, nw);
         let allow_k_par = work_per_profile >= PAR_WORK_THRESHOLD;

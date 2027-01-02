@@ -6,7 +6,7 @@ use numpy::ndarray::{ArrayViewD, IxDyn};
 use numpy::{PyArray1, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use rayon::prelude::*;
+use skyborn_core::parallel::par_for_each_init;
 use skyborn_core::{BackendFloat, PAR_WORK_THRESHOLD};
 use skyborn_interp::int2p::{
     dinterp_pressure_1d_uninit as rs_dinterp_pressure_1d_uninit, interp_pressure_corder,
@@ -49,7 +49,8 @@ fn run_strided_nd_pin<P: BackendFloat, X: BackendFloat, O: BackendFloat>(
         let out_ptr = out_buf.as_mut_ptr() as usize;
         const TILE: usize = 64;
         let ntiles = total_cols.div_ceil(TILE);
-        (0..ntiles).into_par_iter().for_each_init(
+        par_for_each_init(
+            ntiles,
             || (Int2pScratch::with_capacity(nlev), vec![0usize; ndim]),
             |(scratch, idx), tile_idx| {
                 let col_start = tile_idx * TILE;
@@ -135,7 +136,8 @@ fn run_strided_1d_pin<P: BackendFloat, X: BackendFloat, O: BackendFloat>(
         let out_ptr = out_buf.as_mut_ptr() as usize;
         const TILE: usize = 64;
         let ntiles = total_cols.div_ceil(TILE);
-        (0..ntiles).into_par_iter().for_each_init(
+        par_for_each_init(
+            ntiles,
             || (Int2pScratch::with_capacity(nlev), vec![0usize; ndim]),
             |(scratch, idx), tile_idx| {
                 let col_start = tile_idx * TILE;

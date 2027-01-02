@@ -309,7 +309,7 @@ pub(crate) mod common {
 
     #[inline]
     pub(crate) fn adaptive_chunk_cols(ncols: usize) -> usize {
-        let threads = rayon::current_num_threads().max(1);
+        let threads = skyborn_core::parallel::current_num_threads();
         let target = (ncols / (threads * 4)).clamp(64, 512);
         // Align to 8-lane SIMD batch size so interior chunks have zero tail.
         (target + 7) & !7

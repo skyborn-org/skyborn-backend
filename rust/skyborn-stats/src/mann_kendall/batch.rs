@@ -1,6 +1,6 @@
 //! Rayon batch dispatch, L1 cache column tiling, and NaN-compressed v1/v2 fast paths.
 
-use rayon::prelude::*;
+use skyborn_core::parallel::{par_for_each_init, par_try_for_each_init, DisjointChunksMut};
 
 use super::autocorr::{
     hamed_rao_variance_with_slope_lag, modified_variance_with_slope_lag, pre_whiten_stats_series,
@@ -89,22 +89,26 @@ pub fn mk_score_var_batch(
 
     if should_parallelize(nseries, work_est) {
         let chunk_cols = coarse_chunk_cols(nseries);
-        data[..total]
-            .par_chunks(ntime * chunk_cols)
-            .zip(s_values.par_chunks_mut(chunk_cols))
-            .zip(var_values.par_chunks_mut(chunk_cols))
-            .for_each_init(
-                || MkWorkScratch::new(ntime),
-                |sc, ((d_chunk, s_chunk), v_chunk)| {
-                    for ((col, s_out), var_out) in d_chunk
-                        .chunks_exact(ntime)
-                        .zip(s_chunk.iter_mut())
-                        .zip(v_chunk.iter_mut())
-                    {
-                        run_col(col, s_out, var_out, sc);
-                    }
-                },
-            );
+        let src = &data[..total];
+        let s_chunks = DisjointChunksMut::new(s_values, chunk_cols);
+        let v_chunks = DisjointChunksMut::new(var_values, chunk_cols);
+        par_for_each_init(
+            s_chunks.len(),
+            || MkWorkScratch::new(ntime),
+            |sc, ci| {
+                let col0 = ci * chunk_cols;
+                let s_chunk = s_chunks.take(ci);
+                let v_chunk = v_chunks.take(ci);
+                let d_chunk = &src[col0 * ntime..(col0 + s_chunk.len()) * ntime];
+                for ((col, s_out), var_out) in d_chunk
+                    .chunks_exact(ntime)
+                    .zip(s_chunk.iter_mut())
+                    .zip(v_chunk.iter_mut())
+                {
+                    run_col(col, s_out, var_out, sc);
+                }
+            },
+        );
     } else {
         let mut sc = MkWorkScratch::new(ntime);
         for ((col, s_out), var_out) in data[..total]
@@ -141,14 +145,16 @@ pub fn sen_slope_batch(
 
     if should_parallelize(nseries, work_est) {
         let chunk_cols = coarse_chunk_cols(nseries);
-        data[..total]
-            .par_chunks(ntime * chunk_cols)
-            .zip(slopes.par_chunks_mut(chunk_cols))
-            .for_each_init(SenScratch::default, |sc, (d_chunk, out_chunk)| {
-                for (col, out) in d_chunk.chunks_exact(ntime).zip(out_chunk.iter_mut()) {
-                    *out = sen_slope_fast(col, &inv_lag, sc);
-                }
-            });
+        let src = &data[..total];
+        let out_chunks = DisjointChunksMut::new(slopes, chunk_cols);
+        par_for_each_init(out_chunks.len(), SenScratch::default, |sc, ci| {
+            let col0 = ci * chunk_cols;
+            let out_chunk = out_chunks.take(ci);
+            let d_chunk = &src[col0 * ntime..(col0 + out_chunk.len()) * ntime];
+            for (col, out) in d_chunk.chunks_exact(ntime).zip(out_chunk.iter_mut()) {
+                *out = sen_slope_fast(col, &inv_lag, sc);
+            }
+        });
     } else {
         let mut sc = SenScratch::default();
         for (col, out) in data[..total].chunks_exact(ntime).zip(slopes.iter_mut()) {
@@ -185,14 +191,16 @@ pub fn grouped_sen_slope_batch(
 
     if should_parallelize(nseries, work_est) {
         let chunk_cols = coarse_chunk_cols(nseries);
-        data[..total]
-            .par_chunks(ntime * chunk_cols)
-            .zip(slopes.par_chunks_mut(chunk_cols))
-            .for_each_init(SenScratch::default, |sc, (d_chunk, out_chunk)| {
-                for (col, out) in d_chunk.chunks_exact(ntime).zip(out_chunk.iter_mut()) {
-                    *out = grouped_sen_slope_series(col, period, &inv_lag, sc);
-                }
-            });
+        let src = &data[..total];
+        let out_chunks = DisjointChunksMut::new(slopes, chunk_cols);
+        par_for_each_init(out_chunks.len(), SenScratch::default, |sc, ci| {
+            let col0 = ci * chunk_cols;
+            let out_chunk = out_chunks.take(ci);
+            let d_chunk = &src[col0 * ntime..(col0 + out_chunk.len()) * ntime];
+            for (col, out) in d_chunk.chunks_exact(ntime).zip(out_chunk.iter_mut()) {
+                *out = grouped_sen_slope_series(col, period, &inv_lag, sc);
+            }
+        });
     } else {
         let mut sc = SenScratch::default();
         for (col, out) in data[..total].chunks_exact(ntime).zip(slopes.iter_mut()) {
@@ -238,24 +246,28 @@ pub fn grouped_correlated_stats_batch(
     let work_est = nseries.saturating_mul(ntime).saturating_mul(p);
     if should_parallelize(nseries, work_est) {
         let chunk_cols = coarse_chunk_cols(nseries);
-        data[..total]
-            .par_chunks(ntime * chunk_cols)
-            .zip(s_values.par_chunks_mut(chunk_cols))
-            .zip(var_values.par_chunks_mut(chunk_cols))
-            .for_each_init(
-                || GroupedCorrScratch::new(ncycles, p),
-                |sc, ((d_chunk, s_chunk), v_chunk)| {
-                    for ((col, s_out), var_out) in d_chunk
-                        .chunks_exact(ntime)
-                        .zip(s_chunk.iter_mut())
-                        .zip(v_chunk.iter_mut())
-                    {
-                        let (s, v, _) = correlated_grouped_stats_series(col, period, sc);
-                        *s_out = s;
-                        *var_out = v;
-                    }
-                },
-            );
+        let src = &data[..total];
+        let s_chunks = DisjointChunksMut::new(s_values, chunk_cols);
+        let v_chunks = DisjointChunksMut::new(var_values, chunk_cols);
+        par_for_each_init(
+            s_chunks.len(),
+            || GroupedCorrScratch::new(ncycles, p),
+            |sc, ci| {
+                let col0 = ci * chunk_cols;
+                let s_chunk = s_chunks.take(ci);
+                let v_chunk = v_chunks.take(ci);
+                let d_chunk = &src[col0 * ntime..(col0 + s_chunk.len()) * ntime];
+                for ((col, s_out), var_out) in d_chunk
+                    .chunks_exact(ntime)
+                    .zip(s_chunk.iter_mut())
+                    .zip(v_chunk.iter_mut())
+                {
+                    let (s, v, _) = correlated_grouped_stats_series(col, period, sc);
+                    *s_out = s;
+                    *var_out = v;
+                }
+            },
+        );
     } else {
         let mut sc = GroupedCorrScratch::new(ncycles, p);
         for ((col, s_out), var_out) in data[..total]
@@ -305,29 +317,34 @@ pub fn partial_stats_batch(
 
     if should_parallelize(nseries, work_est) {
         let chunk_cols = coarse_chunk_cols(nseries);
-        response[..total]
-            .par_chunks(ntime * chunk_cols)
-            .zip(covariate[..total].par_chunks(ntime * chunk_cols))
-            .zip(s_values.par_chunks_mut(chunk_cols))
-            .zip(var_values.par_chunks_mut(chunk_cols))
-            .zip(tau_values.par_chunks_mut(chunk_cols))
-            .for_each_init(
-                || PartialScratch::new(ntime),
-                |sc, ((((rx_ch, ry_ch), s_ch), v_ch), t_ch)| {
-                    for ((((rx, ry), s_out), var_out), tau_out) in rx_ch
-                        .chunks_exact(ntime)
-                        .zip(ry_ch.chunks_exact(ntime))
-                        .zip(s_ch.iter_mut())
-                        .zip(v_ch.iter_mut())
-                        .zip(t_ch.iter_mut())
-                    {
-                        let (s, v, tau) = partial_stats_series(rx, ry, sc);
-                        *s_out = s;
-                        *var_out = v;
-                        *tau_out = tau;
-                    }
-                },
-            );
+        let rx_src = &response[..total];
+        let ry_src = &covariate[..total];
+        let s_chunks = DisjointChunksMut::new(s_values, chunk_cols);
+        let v_chunks = DisjointChunksMut::new(var_values, chunk_cols);
+        let t_chunks = DisjointChunksMut::new(tau_values, chunk_cols);
+        par_for_each_init(
+            s_chunks.len(),
+            || PartialScratch::new(ntime),
+            |sc, ci| {
+                let col0 = ci * chunk_cols;
+                let s_ch = s_chunks.take(ci);
+                let v_ch = v_chunks.take(ci);
+                let t_ch = t_chunks.take(ci);
+                let span = col0 * ntime..(col0 + s_ch.len()) * ntime;
+                for ((((rx, ry), s_out), var_out), tau_out) in rx_src[span.clone()]
+                    .chunks_exact(ntime)
+                    .zip(ry_src[span].chunks_exact(ntime))
+                    .zip(s_ch.iter_mut())
+                    .zip(v_ch.iter_mut())
+                    .zip(t_ch.iter_mut())
+                {
+                    let (s, v, tau) = partial_stats_series(rx, ry, sc);
+                    *s_out = s;
+                    *var_out = v;
+                    *tau_out = tau;
+                }
+            },
+        );
     } else {
         let mut sc = PartialScratch::new(ntime);
         for ((((rx, ry), s_out), var_out), tau_out) in response[..total]
@@ -396,28 +413,34 @@ pub fn partial_stats_sen_batch(
 
     if should_parallelize(nseries, work_est) {
         let chunk_cols = coarse_chunk_cols(nseries);
-        response[..total]
-            .par_chunks(ntime * chunk_cols)
-            .zip(covariate[..total].par_chunks(ntime * chunk_cols))
-            .zip(s_values.par_chunks_mut(chunk_cols))
-            .zip(var_values.par_chunks_mut(chunk_cols))
-            .zip(tau_values.par_chunks_mut(chunk_cols))
-            .zip(slopes.par_chunks_mut(chunk_cols))
-            .for_each_init(
-                || PartialScratch::new(ntime),
-                |sc, (((((rx_ch, ry_ch), s_ch), v_ch), t_ch), sl_ch)| {
-                    for (((((rx, ry), s_out), var_out), tau_out), slope_out) in rx_ch
-                        .chunks_exact(ntime)
-                        .zip(ry_ch.chunks_exact(ntime))
-                        .zip(s_ch.iter_mut())
-                        .zip(v_ch.iter_mut())
-                        .zip(t_ch.iter_mut())
-                        .zip(sl_ch.iter_mut())
-                    {
-                        run_col(rx, ry, s_out, var_out, tau_out, slope_out, sc);
-                    }
-                },
-            );
+        let rx_src = &response[..total];
+        let ry_src = &covariate[..total];
+        let s_chunks = DisjointChunksMut::new(s_values, chunk_cols);
+        let v_chunks = DisjointChunksMut::new(var_values, chunk_cols);
+        let t_chunks = DisjointChunksMut::new(tau_values, chunk_cols);
+        let sl_chunks = DisjointChunksMut::new(slopes, chunk_cols);
+        par_for_each_init(
+            s_chunks.len(),
+            || PartialScratch::new(ntime),
+            |sc, ci| {
+                let col0 = ci * chunk_cols;
+                let s_ch = s_chunks.take(ci);
+                let v_ch = v_chunks.take(ci);
+                let t_ch = t_chunks.take(ci);
+                let sl_ch = sl_chunks.take(ci);
+                let span = col0 * ntime..(col0 + s_ch.len()) * ntime;
+                for (((((rx, ry), s_out), var_out), tau_out), slope_out) in rx_src[span.clone()]
+                    .chunks_exact(ntime)
+                    .zip(ry_src[span].chunks_exact(ntime))
+                    .zip(s_ch.iter_mut())
+                    .zip(v_ch.iter_mut())
+                    .zip(t_ch.iter_mut())
+                    .zip(sl_ch.iter_mut())
+                {
+                    run_col(rx, ry, s_out, var_out, tau_out, slope_out, sc);
+                }
+            },
+        );
     } else {
         let mut sc = PartialScratch::new(ntime);
         for (((((rx, ry), s_out), var_out), tau_out), slope_out) in response[..total]
@@ -478,27 +501,32 @@ where
 
     if should_parallelize(nseries, work_est) {
         let chunk_cols = coarse_chunk_cols(nseries);
-        data[..total]
-            .par_chunks(ntime * chunk_cols)
-            .zip(s_values.par_chunks_mut(chunk_cols))
-            .zip(var_values.par_chunks_mut(chunk_cols))
-            .zip(slopes.par_chunks_mut(chunk_cols))
-            .for_each_init(
-                || MkWorkScratch::new(ntime),
-                |sc, (((d_ch, s_ch), v_ch), sl_ch)| {
-                    for (((col, s_out), var_out), slope_out) in d_ch
-                        .chunks_exact(ntime)
-                        .zip(s_ch.iter_mut())
-                        .zip(v_ch.iter_mut())
-                        .zip(sl_ch.iter_mut())
-                    {
-                        let (s, slope, base_var) = compute_s_slope_base_var(col, &inv_lag, sc);
-                        *s_out = s;
-                        *slope_out = slope;
-                        *var_out = var_fn(col, base_var, slope, sc);
-                    }
-                },
-            );
+        let src = &data[..total];
+        let s_chunks = DisjointChunksMut::new(s_values, chunk_cols);
+        let v_chunks = DisjointChunksMut::new(var_values, chunk_cols);
+        let sl_chunks = DisjointChunksMut::new(slopes, chunk_cols);
+        par_for_each_init(
+            s_chunks.len(),
+            || MkWorkScratch::new(ntime),
+            |sc, ci| {
+                let col0 = ci * chunk_cols;
+                let s_ch = s_chunks.take(ci);
+                let v_ch = v_chunks.take(ci);
+                let sl_ch = sl_chunks.take(ci);
+                let d_ch = &src[col0 * ntime..(col0 + s_ch.len()) * ntime];
+                for (((col, s_out), var_out), slope_out) in d_ch
+                    .chunks_exact(ntime)
+                    .zip(s_ch.iter_mut())
+                    .zip(v_ch.iter_mut())
+                    .zip(sl_ch.iter_mut())
+                {
+                    let (s, slope, base_var) = compute_s_slope_base_var(col, &inv_lag, sc);
+                    *s_out = s;
+                    *slope_out = slope;
+                    *var_out = var_fn(col, base_var, slope, sc);
+                }
+            },
+        );
     } else {
         let mut sc = MkWorkScratch::new(ntime);
         for (((col, s_out), var_out), slope_out) in data[..total]
@@ -1088,36 +1116,41 @@ pub fn mk_batch_v2(
 
     if should_parallelize(nseries, work_est) {
         let par_cols = coarse_chunk_cols(nseries).max(tile_cols);
-        out.trend
-            .par_chunks_mut(par_cols)
-            .zip(out.h.par_chunks_mut(par_cols))
-            .zip(out.p.par_chunks_mut(par_cols))
-            .zip(out.z.par_chunks_mut(par_cols))
-            .zip(out.tau.par_chunks_mut(par_cols))
-            .zip(out.std_error.par_chunks_mut(par_cols))
-            .enumerate()
-            .try_for_each_init(
-                || MkV2Scratch::new(ntime, eff_period),
-                |sc, (chunk_idx, (((((tr, hh), pp), zz), tt), se))| {
-                    let base = chunk_idx * par_cols;
-                    let mut off = 0usize;
-                    while off < tr.len() {
-                        let end = (off + tile_cols).min(tr.len());
-                        process_tile(
-                            base + off,
-                            &mut tr[off..end],
-                            &mut hh[off..end],
-                            &mut pp[off..end],
-                            &mut zz[off..end],
-                            &mut tt[off..end],
-                            &mut se[off..end],
-                            sc,
-                        )?;
-                        off = end;
-                    }
-                    Ok(())
-                },
-            )?;
+        let tr_c = DisjointChunksMut::new(out.trend, par_cols);
+        let hh_c = DisjointChunksMut::new(out.h, par_cols);
+        let pp_c = DisjointChunksMut::new(out.p, par_cols);
+        let zz_c = DisjointChunksMut::new(out.z, par_cols);
+        let tt_c = DisjointChunksMut::new(out.tau, par_cols);
+        let se_c = DisjointChunksMut::new(out.std_error, par_cols);
+        par_try_for_each_init(
+            tr_c.len(),
+            || MkV2Scratch::new(ntime, eff_period),
+            |sc, chunk_idx| {
+                let tr = tr_c.take(chunk_idx);
+                let hh = hh_c.take(chunk_idx);
+                let pp = pp_c.take(chunk_idx);
+                let zz = zz_c.take(chunk_idx);
+                let tt = tt_c.take(chunk_idx);
+                let se = se_c.take(chunk_idx);
+                let base = chunk_idx * par_cols;
+                let mut off = 0usize;
+                while off < tr.len() {
+                    let end = (off + tile_cols).min(tr.len());
+                    process_tile(
+                        base + off,
+                        &mut tr[off..end],
+                        &mut hh[off..end],
+                        &mut pp[off..end],
+                        &mut zz[off..end],
+                        &mut tt[off..end],
+                        &mut se[off..end],
+                        sc,
+                    )?;
+                    off = end;
+                }
+                Ok(())
+            },
+        )?;
     } else {
         let mut sc = MkV2Scratch::new(ntime, eff_period);
         let mut off = 0usize;
@@ -1223,35 +1256,40 @@ pub fn mk_grouped_batch_v2(
 
     if should_parallelize(nseries, work_est) {
         let par_cols = coarse_chunk_cols(nseries).max(tile_cols);
-        out.trend
-            .par_chunks_mut(par_cols)
-            .zip(out.h.par_chunks_mut(par_cols))
-            .zip(out.p.par_chunks_mut(par_cols))
-            .zip(out.z.par_chunks_mut(par_cols))
-            .zip(out.tau.par_chunks_mut(par_cols))
-            .zip(out.std_error.par_chunks_mut(par_cols))
-            .enumerate()
-            .for_each_init(
-                || GroupedV2Scratch::new(ntime, ngroups),
-                |sc, (chunk_idx, (((((tr, hh), pp), zz), tt), se))| {
-                    let base = chunk_idx * par_cols;
-                    let mut off = 0usize;
-                    while off < tr.len() {
-                        let end = (off + tile_cols).min(tr.len());
-                        process_tile(
-                            base + off,
-                            &mut tr[off..end],
-                            &mut hh[off..end],
-                            &mut pp[off..end],
-                            &mut zz[off..end],
-                            &mut tt[off..end],
-                            &mut se[off..end],
-                            sc,
-                        );
-                        off = end;
-                    }
-                },
-            );
+        let tr_c = DisjointChunksMut::new(out.trend, par_cols);
+        let hh_c = DisjointChunksMut::new(out.h, par_cols);
+        let pp_c = DisjointChunksMut::new(out.p, par_cols);
+        let zz_c = DisjointChunksMut::new(out.z, par_cols);
+        let tt_c = DisjointChunksMut::new(out.tau, par_cols);
+        let se_c = DisjointChunksMut::new(out.std_error, par_cols);
+        par_for_each_init(
+            tr_c.len(),
+            || GroupedV2Scratch::new(ntime, ngroups),
+            |sc, chunk_idx| {
+                let tr = tr_c.take(chunk_idx);
+                let hh = hh_c.take(chunk_idx);
+                let pp = pp_c.take(chunk_idx);
+                let zz = zz_c.take(chunk_idx);
+                let tt = tt_c.take(chunk_idx);
+                let se = se_c.take(chunk_idx);
+                let base = chunk_idx * par_cols;
+                let mut off = 0usize;
+                while off < tr.len() {
+                    let end = (off + tile_cols).min(tr.len());
+                    process_tile(
+                        base + off,
+                        &mut tr[off..end],
+                        &mut hh[off..end],
+                        &mut pp[off..end],
+                        &mut zz[off..end],
+                        &mut tt[off..end],
+                        &mut se[off..end],
+                        sc,
+                    );
+                    off = end;
+                }
+            },
+        );
     } else {
         let mut sc = GroupedV2Scratch::new(ntime, ngroups);
         let mut off = 0usize;
@@ -1455,45 +1493,55 @@ pub fn mk_partial_batch_v2(
 
     if should_parallelize(nseries, work_est) {
         let par_cols = coarse_chunk_cols(nseries).max(tile_cols);
-        out.trend
-            .par_chunks_mut(par_cols)
-            .zip(out.h.par_chunks_mut(par_cols))
-            .zip(out.p.par_chunks_mut(par_cols))
-            .zip(out.z.par_chunks_mut(par_cols))
-            .zip(out.tau.par_chunks_mut(par_cols))
-            .zip(out.s.par_chunks_mut(par_cols))
-            .zip(out.var_s.par_chunks_mut(par_cols))
-            .zip(out.intercept.par_chunks_mut(par_cols))
-            .zip(out.std_error.par_chunks_mut(par_cols))
-            .zip(out.n.par_chunks_mut(par_cols))
-            .zip(out.n_dropped.par_chunks_mut(par_cols))
-            .enumerate()
-            .for_each_init(
-                || PartialV2Scratch::new(ntime),
-                |sc, (chunk_idx, ((((((((((tr, hh), pp), zz), tt), ss), vv), ii), se), nn), nd))| {
-                    let base = chunk_idx * par_cols;
-                    let mut off = 0usize;
-                    while off < tr.len() {
-                        let end = (off + tile_cols).min(tr.len());
-                        process_tile(
-                            base + off,
-                            &mut tr[off..end],
-                            &mut hh[off..end],
-                            &mut pp[off..end],
-                            &mut zz[off..end],
-                            &mut tt[off..end],
-                            &mut ss[off..end],
-                            &mut vv[off..end],
-                            &mut ii[off..end],
-                            &mut se[off..end],
-                            &mut nn[off..end],
-                            &mut nd[off..end],
-                            sc,
-                        );
-                        off = end;
-                    }
-                },
-            );
+        let tr_c = DisjointChunksMut::new(out.trend, par_cols);
+        let hh_c = DisjointChunksMut::new(out.h, par_cols);
+        let pp_c = DisjointChunksMut::new(out.p, par_cols);
+        let zz_c = DisjointChunksMut::new(out.z, par_cols);
+        let tt_c = DisjointChunksMut::new(out.tau, par_cols);
+        let ss_c = DisjointChunksMut::new(out.s, par_cols);
+        let vv_c = DisjointChunksMut::new(out.var_s, par_cols);
+        let ii_c = DisjointChunksMut::new(out.intercept, par_cols);
+        let se_c = DisjointChunksMut::new(out.std_error, par_cols);
+        let nn_c = DisjointChunksMut::new(out.n, par_cols);
+        let nd_c = DisjointChunksMut::new(out.n_dropped, par_cols);
+        par_for_each_init(
+            tr_c.len(),
+            || PartialV2Scratch::new(ntime),
+            |sc, chunk_idx| {
+                let tr = tr_c.take(chunk_idx);
+                let hh = hh_c.take(chunk_idx);
+                let pp = pp_c.take(chunk_idx);
+                let zz = zz_c.take(chunk_idx);
+                let tt = tt_c.take(chunk_idx);
+                let ss = ss_c.take(chunk_idx);
+                let vv = vv_c.take(chunk_idx);
+                let ii = ii_c.take(chunk_idx);
+                let se = se_c.take(chunk_idx);
+                let nn = nn_c.take(chunk_idx);
+                let nd = nd_c.take(chunk_idx);
+                let base = chunk_idx * par_cols;
+                let mut off = 0usize;
+                while off < tr.len() {
+                    let end = (off + tile_cols).min(tr.len());
+                    process_tile(
+                        base + off,
+                        &mut tr[off..end],
+                        &mut hh[off..end],
+                        &mut pp[off..end],
+                        &mut zz[off..end],
+                        &mut tt[off..end],
+                        &mut ss[off..end],
+                        &mut vv[off..end],
+                        &mut ii[off..end],
+                        &mut se[off..end],
+                        &mut nn[off..end],
+                        &mut nd[off..end],
+                        sc,
+                    );
+                    off = end;
+                }
+            },
+        );
     } else {
         let mut sc = PartialV2Scratch::new(ntime);
         let mut off = 0usize;

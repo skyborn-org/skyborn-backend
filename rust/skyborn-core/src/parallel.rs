@@ -1,0 +1,493 @@
+//! Centralized type-erased Rayon dispatch primitives shared across `skyborn-*` crates.
+//!
+//! Isolates all `rayon::` usage behind `#[inline(never)]` non-generic boundaries so caller
+//! monomorphizations never duplicate parallel scheduler, work-stealing, or zip-adapter
+//! machinery.
+
+use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+/// Return the active Rayon thread-pool width (at least `1`).
+#[inline]
+pub fn current_num_threads() -> usize {
+    rayon::current_num_threads().max(1)
+}
+
+/// Execute `worker` concurrently across `n_workers` logical workers on the active Rayon pool.
+///
+/// This is the single `rayon::scope` entry point for the entire workspace.
+#[inline(never)]
+pub fn par_run_workers(n_workers: usize, worker: &(dyn Fn() + Sync)) {
+    if n_workers <= 1 {
+        worker();
+        return;
+    }
+    rayon::scope(|scope| {
+        for _ in 1..n_workers {
+            scope.spawn(|_| worker());
+        }
+        worker();
+    });
+}
+
+/// Invoke `f(idx)` for every `idx` in `0..len` using lock-free dynamic scheduling.
+///
+/// Each index in `0..len` is guaranteed to be visited strictly once.
+#[inline(never)]
+pub fn par_for_each_index(len: usize, f: &(dyn Fn(usize) + Sync)) {
+    if len == 0 {
+        return;
+    }
+    if len == 1 {
+        f(0);
+        return;
+    }
+    let n_workers = current_num_threads().min(len);
+    if n_workers <= 1 {
+        for idx in 0..len {
+            f(idx);
+        }
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    par_run_workers(n_workers, &|| loop {
+        let idx = next.fetch_add(1, Ordering::Relaxed);
+        if idx >= len {
+            break;
+        }
+        f(idx);
+    });
+}
+
+/// Partition `0..len` into contiguous chunks of at most `chunk_size` elements and invoke
+/// `f(chunk_idx, start, end)` for each chunk.
+#[inline(never)]
+pub fn par_for_each_range(len: usize, chunk_size: usize, f: &(dyn Fn(usize, usize, usize) + Sync)) {
+    if len == 0 {
+        return;
+    }
+    let step = chunk_size.max(1);
+    let n_chunks = len.div_ceil(step);
+    par_for_each_index(n_chunks, &|cidx| {
+        let start = cidx * step;
+        let end = (start + step).min(len);
+        f(cidx, start, end);
+    });
+}
+
+/// Invoke `body(&mut scratch, idx)` for every `idx` in `0..len`, initializing one `scratch`
+/// value per active worker thread (`O(num_threads)`) and dropping it on that same worker thread.
+///
+/// Dispatches through the non-generic [`par_run_workers`] boundary so no Rayon scheduler code is
+/// monomorphized per caller type.
+pub fn par_for_each_init<S, Init, Body>(len: usize, init: Init, body: Body)
+where
+    Init: Fn() -> S + Sync,
+    Body: Fn(&mut S, usize) + Sync,
+{
+    if len == 0 {
+        return;
+    }
+    let n_workers = current_num_threads().min(len);
+    if n_workers <= 1 {
+        let mut scratch = init();
+        for idx in 0..len {
+            body(&mut scratch, idx);
+        }
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    par_run_workers(n_workers, &|| {
+        let first = next.fetch_add(1, Ordering::Relaxed);
+        if first >= len {
+            return;
+        }
+        let mut scratch = init();
+        body(&mut scratch, first);
+        loop {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            if idx >= len {
+                break;
+            }
+            body(&mut scratch, idx);
+        }
+    });
+}
+
+/// Invoke `f(idx) -> bool` for every `idx` in `0..len` and return `true` if any call returned
+/// `true`.
+#[inline(never)]
+pub fn par_for_each_any(len: usize, f: &(dyn Fn(usize) -> bool + Sync)) -> bool {
+    if len == 0 {
+        return false;
+    }
+    if len == 1 {
+        return f(0);
+    }
+    let n_workers = current_num_threads().min(len);
+    if n_workers <= 1 {
+        let mut any = false;
+        for idx in 0..len {
+            any |= f(idx);
+        }
+        return any;
+    }
+    let next = AtomicUsize::new(0);
+    let flag = AtomicBool::new(false);
+    par_run_workers(n_workers, &|| loop {
+        let idx = next.fetch_add(1, Ordering::Relaxed);
+        if idx >= len {
+            break;
+        }
+        if f(idx) {
+            flag.store(true, Ordering::Release);
+        }
+    });
+    flag.load(Ordering::Acquire)
+}
+
+/// Invoke `f(idx) -> Result<(), E>` across `0..len`, aborting early after the first error and
+/// returning that error.
+#[inline(never)]
+fn par_try_for_each_erased(len: usize, step: &(dyn Fn(usize) -> bool + Sync)) {
+    if len == 0 {
+        return;
+    }
+    if len == 1 {
+        let _ = step(0);
+        return;
+    }
+    let n_workers = current_num_threads().min(len);
+    if n_workers <= 1 {
+        for idx in 0..len {
+            if !step(idx) {
+                break;
+            }
+        }
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    par_run_workers(n_workers, &|| loop {
+        if aborted.load(Ordering::Acquire) {
+            break;
+        }
+        let idx = next.fetch_add(1, Ordering::Relaxed);
+        if idx >= len {
+            break;
+        }
+        if !step(idx) {
+            aborted.store(true, Ordering::Release);
+            break;
+        }
+    });
+}
+
+/// Invoke `f(idx) -> Result<(), E>` across `0..len`, stopping dispatch after the first `Err`.
+pub fn par_try_for_each_index<E, F>(len: usize, f: F) -> Result<(), E>
+where
+    E: Send,
+    F: Fn(usize) -> Result<(), E> + Sync,
+{
+    if len == 0 {
+        return Ok(());
+    }
+    if len == 1 {
+        return f(0);
+    }
+    let first_err: Mutex<Option<E>> = Mutex::new(None);
+    par_try_for_each_erased(len, &|idx| match f(idx) {
+        Ok(()) => true,
+        Err(err) => {
+            let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(err);
+            }
+            false
+        }
+    });
+    match first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// Invoke `body(&mut scratch, idx) -> Result<(), E>` across `0..len` with `O(num_threads)`
+/// per-worker scratch initialized and dropped on the same worker thread.
+pub fn par_try_for_each_init<S, E, Init, Body>(len: usize, init: Init, body: Body) -> Result<(), E>
+where
+    E: Send,
+    Init: Fn() -> S + Sync,
+    Body: Fn(&mut S, usize) -> Result<(), E> + Sync,
+{
+    if len == 0 {
+        return Ok(());
+    }
+    if len == 1 {
+        let mut scratch = init();
+        return body(&mut scratch, 0);
+    }
+    let n_workers = current_num_threads().min(len);
+    if n_workers <= 1 {
+        let mut scratch = init();
+        for idx in 0..len {
+            body(&mut scratch, idx)?;
+        }
+        return Ok(());
+    }
+    let next = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let first_err: Mutex<Option<E>> = Mutex::new(None);
+    par_run_workers(n_workers, &|| {
+        if aborted.load(Ordering::Acquire) {
+            return;
+        }
+        let first = next.fetch_add(1, Ordering::Relaxed);
+        if first >= len {
+            return;
+        }
+        let mut scratch = init();
+        let mut idx = first;
+        loop {
+            if let Err(err) = body(&mut scratch, idx) {
+                let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_none() {
+                    *guard = Some(err);
+                }
+                aborted.store(true, Ordering::Release);
+                return;
+            }
+            if aborted.load(Ordering::Acquire) {
+                return;
+            }
+            idx = next.fetch_add(1, Ordering::Relaxed);
+            if idx >= len {
+                return;
+            }
+        }
+    });
+    match first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+struct SlotGuard<T: Send> {
+    slots: Vec<UnsafeCell<MaybeUninit<T>>>,
+    ready: Vec<AtomicBool>,
+}
+
+// SAFETY: Concurrent workers only write strictly disjoint indices claimed from
+// `AtomicUsize::fetch_add(1)` inside `par_for_each_index`, and `T: Send`.
+unsafe impl<T: Send> Sync for SlotGuard<T> {}
+
+impl<T: Send> SlotGuard<T> {
+    fn new(len: usize) -> Self {
+        Self {
+            slots: (0..len)
+                .map(|_| UnsafeCell::new(MaybeUninit::uninit()))
+                .collect(),
+            ready: (0..len).map(|_| AtomicBool::new(false)).collect(),
+        }
+    }
+
+    /// # Safety
+    /// Caller must ensure each `idx < len` is written at most once across all threads.
+    #[inline]
+    unsafe fn write_slot(&self, idx: usize, val: T) {
+        let slot = &self.slots[idx];
+        // SAFETY: caller guarantees exclusive ownership of `idx` before setting `ready`.
+        unsafe { (*slot.get()).write(val) };
+        self.ready[idx].store(true, Ordering::Release);
+    }
+
+    fn into_vec(mut self) -> Vec<T> {
+        let slots = std::mem::take(&mut self.slots);
+        self.ready.clear();
+        let mut out = Vec::with_capacity(slots.len());
+        for cell in slots {
+            // SAFETY: all `0..len` slots were initialized before `into_vec`.
+            out.push(unsafe { cell.into_inner().assume_init() });
+        }
+        out
+    }
+}
+
+impl<T: Send> Drop for SlotGuard<T> {
+    fn drop(&mut self) {
+        for (slot, ready) in self.slots.iter_mut().zip(self.ready.iter_mut()) {
+            if *ready.get_mut() {
+                *ready.get_mut() = false;
+                // SAFETY: `ready` is true iff `slot` was written, and `&mut self` is exclusive.
+                unsafe { slot.get_mut().assume_init_drop() };
+            }
+        }
+    }
+}
+
+/// Evaluate `f(idx)` across `0..len` in parallel and collect results in index order.
+pub fn par_map_indexed<T: Send, F: Fn(usize) -> T + Sync>(len: usize, f: F) -> Vec<T> {
+    if len == 0 {
+        return Vec::new();
+    }
+    if len == 1 {
+        return vec![f(0)];
+    }
+    if current_num_threads().min(len) <= 1 {
+        return (0..len).map(f).collect();
+    }
+    let guard = SlotGuard::new(len);
+    par_for_each_index(len, &|idx| {
+        let val = f(idx);
+        // SAFETY: `par_for_each_index` visits each `idx in 0..len` strictly once.
+        unsafe { guard.write_slot(idx, val) };
+    });
+    guard.into_vec()
+}
+
+struct ChunkSlot<'a, T> {
+    claimed: AtomicBool,
+    data: UnsafeCell<MaybeUninit<&'a mut [T]>>,
+}
+
+impl<'a, T> ChunkSlot<'a, T> {
+    #[inline]
+    fn new(slice: &'a mut [T]) -> Self {
+        Self {
+            claimed: AtomicBool::new(false),
+            data: UnsafeCell::new(MaybeUninit::new(slice)),
+        }
+    }
+
+    #[inline]
+    fn take(&self) -> &'a mut [T] {
+        assert!(
+            !self.claimed.swap(true, Ordering::Acquire),
+            "parallel chunk claimed more than once"
+        );
+        // SAFETY: `claimed` atomically transitioned from `false` to `true`, so this thread has
+        // exclusive access to the initialized `MaybeUninit<&'a mut [T]>`, read exactly once.
+        unsafe { (*self.data.get()).assume_init_read() }
+    }
+}
+
+/// Disjoint mutable slice chunks that can be safely claimed once per index from parallel workers.
+///
+/// Built solely from safe `chunks_mut`, eliminating `unsafe` pointer arithmetic and multi-way
+/// Rayon `.zip()` monomorphization across caller crates while remaining sound under Stacked and
+/// Tree Borrows.
+pub struct DisjointChunksMut<'a, T> {
+    slots: Vec<ChunkSlot<'a, T>>,
+}
+
+// SAFETY: Each `ChunkSlot` yields its `&'a mut [T]` at most once via an atomic `claimed` swap,
+// and `&'a mut [T]: Send` when `T: Send`.
+unsafe impl<T: Send> Sync for DisjointChunksMut<'_, T> {}
+
+impl<'a, T> DisjointChunksMut<'a, T> {
+    /// Split `slice` into contiguous chunks of at most `chunk_size` elements.
+    #[inline]
+    pub fn new(slice: &'a mut [T], chunk_size: usize) -> Self {
+        let step = chunk_size.max(1);
+        let slots = slice.chunks_mut(step).map(ChunkSlot::new).collect();
+        Self { slots }
+    }
+
+    /// Wrap an iterator of already-disjoint mutable slices (for ragged chunk sizes).
+    #[inline]
+    pub fn from_slices(slices: impl IntoIterator<Item = &'a mut [T]>) -> Self {
+        let slots = slices.into_iter().map(ChunkSlot::new).collect();
+        Self { slots }
+    }
+
+    /// Number of disjoint chunks.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns `true` when there are no chunks.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Atomically claim and return the mutable slice at `idx`.
+    ///
+    /// Panics if `idx >= self.len()` or if chunk `idx` has already been claimed.
+    #[inline]
+    pub fn take(&self, idx: usize) -> &'a mut [T] {
+        self.slots[idx].take()
+    }
+
+    /// Atomically claim chunk `idx` and return a mutable reference to its sole element.
+    ///
+    /// Intended for `DisjointChunksMut::new(slice, 1)`.
+    #[inline]
+    pub fn take_one(&self, idx: usize) -> &'a mut T {
+        &mut self.take(idx)[0]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_par_for_each_index_and_range() {
+        let mut out = vec![0usize; 100];
+        let chunks = DisjointChunksMut::new(&mut out, 13);
+        let n = chunks.len();
+        par_for_each_range(100, 13, &|cidx, start, end| {
+            let dst = chunks.take(cidx);
+            assert_eq!(dst.len(), end - start);
+            for (k, slot) in dst.iter_mut().enumerate() {
+                *slot = start + k;
+            }
+        });
+        assert_eq!(n, 8);
+        assert!(out.iter().enumerate().all(|(i, &v)| i == v));
+    }
+
+    #[test]
+    fn test_par_for_each_init_and_try() {
+        let mut out = vec![0usize; 64];
+        let chunks = DisjointChunksMut::new(&mut out, 8);
+        par_for_each_init(
+            chunks.len(),
+            || Vec::<usize>::with_capacity(8),
+            |buf, cidx| {
+                buf.clear();
+                let dst = chunks.take(cidx);
+                for i in 0..dst.len() {
+                    buf.push(cidx * 8 + i);
+                }
+                dst.copy_from_slice(buf);
+            },
+        );
+        assert!(out.iter().enumerate().all(|(i, &v)| i == v));
+
+        let err: Result<(), usize> =
+            par_try_for_each_index(32, |idx| if idx == 17 { Err(idx) } else { Ok(()) });
+        assert_eq!(err, Err(17));
+    }
+
+    #[test]
+    fn test_par_map_indexed_and_any() {
+        let mapped = par_map_indexed(50, |i| i * i);
+        assert_eq!(mapped, (0..50).map(|i| i * i).collect::<Vec<_>>());
+        assert!(par_for_each_any(50, &|i| i == 42));
+        assert!(!par_for_each_any(50, &|i| i == 999));
+    }
+
+    #[test]
+    #[should_panic(expected = "claimed more than once")]
+    fn test_disjoint_chunks_double_claim_panics() {
+        let mut data = [0_i32; 8];
+        let chunks = DisjointChunksMut::new(&mut data, 4);
+        let _a = chunks.take(0);
+        let _b = chunks.take(0);
+    }
+}

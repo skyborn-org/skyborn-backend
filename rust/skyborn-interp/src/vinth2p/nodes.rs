@@ -2,8 +2,10 @@
 
 use std::mem::MaybeUninit;
 
-use rayon::prelude::*;
 use skyborn_core::fast_math::{fast_ln_f64_hp, fast_ln_f64_hp_slice};
+use skyborn_core::parallel::{
+    current_num_threads, par_for_each_index, par_for_each_init, DisjointChunksMut,
+};
 use skyborn_core::PAR_WORK_THRESHOLD;
 
 use super::geopotential_height_hybrid_nd;
@@ -175,27 +177,29 @@ fn vinth2p_nodes_pa_impl<S: F64OutSlot>(
     let precompute_ln = intyp == 2 && nlevi <= 2 * nlevo + 8;
 
     if ncol >= 2 && ncol * nlevo.max(nlevi) >= PAR_WORK_THRESHOLD {
-        let cols_per_block = ncol
-            .div_ceil(rayon::current_num_threads().max(1) * 4)
-            .clamp(64, 512);
-        dati.par_chunks(cols_per_block * nlevi)
-            .zip(dato.par_chunks_mut(cols_per_block * nlevo))
-            .zip(psfc.par_chunks(cols_per_block))
-            .for_each_init(
-                || {
-                    if nlevi > STACK_NLEVI_CAP {
-                        ColScratch::new(nlevi, intyp, precompute_ln)
-                    } else {
-                        ColScratch::new(0, 1, false)
-                    }
-                },
-                |scratch, ((block_in, block_out), ps_chunk)| {
-                    run_nodes_block(
-                        block_in, block_out, ps_chunk, None, None, 0, &prep, hbcofb, intyp, rule,
-                        kx, nlevi, nlevo, scratch,
-                    );
-                },
-            );
+        let cols_per_block = ncol.div_ceil(current_num_threads() * 4).clamp(64, 512);
+        let out_ch = DisjointChunksMut::new(dato, cols_per_block * nlevo);
+        par_for_each_init(
+            out_ch.len(),
+            || {
+                if nlevi > STACK_NLEVI_CAP {
+                    ColScratch::new(nlevi, intyp, precompute_ln)
+                } else {
+                    ColScratch::new(0, 1, false)
+                }
+            },
+            |scratch, bi| {
+                let block_out = out_ch.take(bi);
+                let col0 = bi * cols_per_block;
+                let ncols_b = block_out.len() / nlevo;
+                let block_in = &dati[col0 * nlevi..(col0 + ncols_b) * nlevi];
+                let ps_chunk = &psfc[col0..col0 + ncols_b];
+                run_nodes_block(
+                    block_in, block_out, ps_chunk, None, None, 0, &prep, hbcofb, intyp, rule, kx,
+                    nlevi, nlevo, scratch,
+                );
+            },
+        );
     } else {
         let mut scratch = if nlevi > STACK_NLEVI_CAP {
             ColScratch::new(nlevi, intyp, precompute_ln)
@@ -553,14 +557,13 @@ pub fn vinth2p_nodes_pa_c_in_uninit(
     };
 
     if ncol >= 2 && ncol * nlevo.max(nlevi) >= PAR_WORK_THRESHOLD {
-        dato_f
-            .par_chunks_mut(STRIP_W * nlevo)
-            .enumerate()
-            .for_each_init(make_scratch, |scratch, (strip_idx, out_chunk)| {
-                let col_start = strip_idx * STRIP_W;
-                let w = out_chunk.len() / nlevo;
-                run_strip(col_start, w, out_chunk, scratch);
-            });
+        let out_ch = DisjointChunksMut::new(dato_f, STRIP_W * nlevo);
+        par_for_each_init(out_ch.len(), make_scratch, |scratch, strip_idx| {
+            let out_chunk = out_ch.take(strip_idx);
+            let col_start = strip_idx * STRIP_W;
+            let w = out_chunk.len() / nlevo;
+            run_strip(col_start, w, out_chunk, scratch);
+        });
     } else {
         let mut scratch = make_scratch();
         for (strip_idx, out_chunk) in dato_f.chunks_mut(STRIP_W * nlevo).enumerate() {
@@ -616,41 +619,43 @@ fn vinth2p_ecmwf_nodes_pa_impl<S: F64OutSlot>(
     let precompute_ln = intyp == 2 && nlevi <= 2 * nlevo + 8;
 
     if ncol >= 2 && ncol * nlevo.max(nlevi) >= PAR_WORK_THRESHOLD {
-        let cols_per_block = ncol
-            .div_ceil(rayon::current_num_threads().max(1) * 4)
-            .clamp(64, 512);
-        dati.par_chunks(cols_per_block * nlevi)
-            .zip(dato.par_chunks_mut(cols_per_block * nlevo))
-            .zip(psfc.par_chunks(cols_per_block))
-            .zip(tbot.par_chunks(cols_per_block))
-            .zip(phis.par_chunks(cols_per_block))
-            .for_each_init(
-                || {
-                    if nlevi > STACK_NLEVI_CAP {
-                        ColScratch::new(nlevi, intyp, precompute_ln)
-                    } else {
-                        ColScratch::new(0, 1, false)
-                    }
-                },
-                |scratch, ((((block_in, block_out), ps_c), tb_c), ph_c)| {
-                    run_nodes_block(
-                        block_in,
-                        block_out,
-                        ps_c,
-                        Some(tb_c),
-                        Some(ph_c),
-                        varflg,
-                        &prep,
-                        hbcofb,
-                        intyp,
-                        rule,
-                        kx,
-                        nlevi,
-                        nlevo,
-                        scratch,
-                    );
-                },
-            );
+        let cols_per_block = ncol.div_ceil(current_num_threads() * 4).clamp(64, 512);
+        let out_ch = DisjointChunksMut::new(dato, cols_per_block * nlevo);
+        par_for_each_init(
+            out_ch.len(),
+            || {
+                if nlevi > STACK_NLEVI_CAP {
+                    ColScratch::new(nlevi, intyp, precompute_ln)
+                } else {
+                    ColScratch::new(0, 1, false)
+                }
+            },
+            |scratch, bi| {
+                let block_out = out_ch.take(bi);
+                let col0 = bi * cols_per_block;
+                let ncols_b = block_out.len() / nlevo;
+                let block_in = &dati[col0 * nlevi..(col0 + ncols_b) * nlevi];
+                let ps_c = &psfc[col0..col0 + ncols_b];
+                let tb_c = &tbot[col0..col0 + ncols_b];
+                let ph_c = &phis[col0..col0 + ncols_b];
+                run_nodes_block(
+                    block_in,
+                    block_out,
+                    ps_c,
+                    Some(tb_c),
+                    Some(ph_c),
+                    varflg,
+                    &prep,
+                    hbcofb,
+                    intyp,
+                    rule,
+                    kx,
+                    nlevi,
+                    nlevo,
+                    scratch,
+                );
+            },
+        );
     } else {
         let mut scratch = if nlevi > STACK_NLEVI_CAP {
             ColScratch::new(nlevi, intyp, precompute_ln)
@@ -787,11 +792,15 @@ fn delta_pressure_hybrid_pa_impl<S: F64OutSlot>(
     };
 
     if ncol >= 2 && ncol * nlevo >= 65_536 {
-        let n_threads = rayon::current_num_threads().clamp(1, 8);
+        let n_threads = current_num_threads().min(8);
         let cols_per_block = ncol.div_ceil(n_threads).max(512);
-        dph.par_chunks_mut(cols_per_block * nlevo)
-            .zip(psfc.par_chunks(cols_per_block))
-            .for_each(write_block);
+        let dph_ch = DisjointChunksMut::new(dph, cols_per_block * nlevo);
+        par_for_each_index(dph_ch.len(), &|bi| {
+            let block = dph_ch.take(bi);
+            let col0 = bi * cols_per_block;
+            let ncols_b = block.len() / nlevo;
+            write_block((block, &psfc[col0..col0 + ncols_b]));
+        });
     } else {
         write_block((dph, psfc));
     }
@@ -862,10 +871,13 @@ fn pressure_at_hybrid_levels_pa_impl<S: F64OutSlot>(
     };
 
     if ncol >= 2 && ncol * nlev >= PAR_WORK_THRESHOLD {
-        pressure
-            .par_chunks_mut(cols_per_block * nlev)
-            .zip(psfc.par_chunks(cols_per_block))
-            .for_each(write_block);
+        let p_ch = DisjointChunksMut::new(pressure, cols_per_block * nlev);
+        par_for_each_index(p_ch.len(), &|bi| {
+            let block = p_ch.take(bi);
+            let col0 = bi * cols_per_block;
+            let ncols_b = block.len() / nlev;
+            write_block((block, &psfc[col0..col0 + ncols_b]));
+        });
     } else {
         for pair in pressure
             .chunks_mut(cols_per_block * nlev)
@@ -1146,32 +1158,33 @@ fn sigma2hybrid_nodes_impl<S: F64OutSlot>(
     let prep = PreparedSigmaLevels::new(sigmai, intyp);
 
     if ncol >= 2 && ncol * nlevo.max(nlevi) >= PAR_WORK_THRESHOLD {
-        let cols_per_block = ncol
-            .div_ceil(rayon::current_num_threads().max(1) * 4)
-            .clamp(64, 512);
-        dati.par_chunks(cols_per_block * nlevi)
-            .zip(dato.par_chunks_mut(cols_per_block * nlevo))
-            .zip(sigmao.par_chunks(cols_per_block * nlevo))
-            .for_each(|((block_in, block_out), block_sig)| {
-                for ((col_in, col_out), sig_col) in block_in
-                    .chunks_exact(nlevi)
-                    .zip(block_out.chunks_exact_mut(nlevo))
-                    .zip(block_sig.chunks_exact(nlevo))
-                {
-                    let src = col_in;
-                    let mut sink = SlotSliceSink(col_out);
-                    sigma2hybrid_column(
-                        &src,
-                        &mut sink,
-                        sigmai,
-                        &prep,
-                        |k| sig_col[k],
-                        nlevo,
-                        intyp,
-                        spvl,
-                    );
-                }
-            });
+        let cols_per_block = ncol.div_ceil(current_num_threads() * 4).clamp(64, 512);
+        let out_ch = DisjointChunksMut::new(dato, cols_per_block * nlevo);
+        par_for_each_index(out_ch.len(), &|bi| {
+            let block_out = out_ch.take(bi);
+            let col0 = bi * cols_per_block;
+            let ncols_b = block_out.len() / nlevo;
+            let block_in = &dati[col0 * nlevi..(col0 + ncols_b) * nlevi];
+            let block_sig = &sigmao[col0 * nlevo..(col0 + ncols_b) * nlevo];
+            for ((col_in, col_out), sig_col) in block_in
+                .chunks_exact(nlevi)
+                .zip(block_out.chunks_exact_mut(nlevo))
+                .zip(block_sig.chunks_exact(nlevo))
+            {
+                let src = col_in;
+                let mut sink = SlotSliceSink(col_out);
+                sigma2hybrid_column(
+                    &src,
+                    &mut sink,
+                    sigmai,
+                    &prep,
+                    |k| sig_col[k],
+                    nlevo,
+                    intyp,
+                    spvl,
+                );
+            }
+        });
     } else {
         for j in 0..ncol {
             let src = &dati[j * nlevi..(j + 1) * nlevi];
@@ -1405,24 +1418,22 @@ pub fn sigma2hybrid_nodes_corder(
 
     if ninner == 1 {
         if parallel {
-            dati_flat
-                .par_chunks(in_plane)
-                .zip(dato_flat.par_chunks_mut(nlevo))
-                .zip(psfc.par_chunks(1))
-                .for_each(|((oi, oo), op)| {
-                    let inv_ps = 1.0 / op[0];
-                    let mut col_out = oo;
-                    sigma2hybrid_column(
-                        &oi,
-                        &mut col_out,
-                        sigmai,
-                        &prep,
-                        |k| scaled_a[k].mul_add(inv_ps, hybm[k]),
-                        nlevo,
-                        intyp,
-                        spvl,
-                    );
-                });
+            let out_ch = DisjointChunksMut::new(dato_flat, nlevo);
+            par_for_each_index(out_ch.len(), &|o_idx| {
+                let oi = &dati_flat[o_idx * in_plane..(o_idx + 1) * in_plane];
+                let mut col_out = out_ch.take(o_idx);
+                let inv_ps = 1.0 / psfc[o_idx];
+                sigma2hybrid_column(
+                    &oi,
+                    &mut col_out,
+                    sigmai,
+                    &prep,
+                    |k| scaled_a[k].mul_add(inv_ps, hybm[k]),
+                    nlevo,
+                    intyp,
+                    spvl,
+                );
+            });
         } else {
             for ((oi, oo), op) in dati_flat
                 .chunks(in_plane)
@@ -1451,7 +1462,8 @@ pub fn sigma2hybrid_nodes_corder(
     let out_ptr = DisjointF64Ptr(dato_flat.as_mut_ptr());
 
     if parallel {
-        (0..total_strips).into_par_iter().for_each_init(
+        par_for_each_init(
+            total_strips,
             || SigmaStripScratch::new(nlevi, nlevo),
             |scratch, strip_id| {
                 let outer = strip_id / strips_per_outer;

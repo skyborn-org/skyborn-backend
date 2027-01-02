@@ -556,7 +556,7 @@ pub(super) fn validate_paired_batch(
 
 #[inline]
 pub(super) fn coarse_chunk_cols(nseries: usize) -> usize {
-    let nthreads = rayon::current_num_threads().max(1);
+    let nthreads = skyborn_core::parallel::current_num_threads();
     (nseries / (nthreads * 4)).max(1)
 }
 

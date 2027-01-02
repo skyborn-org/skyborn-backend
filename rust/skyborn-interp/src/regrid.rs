@@ -2,7 +2,9 @@
 
 use std::mem::MaybeUninit;
 
-use rayon::prelude::*;
+use skyborn_core::parallel::{
+    par_for_each_any, par_for_each_index, par_for_each_init, par_for_each_range, DisjointChunksMut,
+};
 use skyborn_core::PAR_WORK_THRESHOLD;
 use std::f64::consts::PI;
 
@@ -891,9 +893,10 @@ fn conservative_regrid_impl<S: F64OutSlot>(
     let work_est = outer_size * (src_plane + tgt_plane);
     let all_no_nan = work_est >= PAR_WORK_THRESHOLD
         && outer_size <= 24
-        && !field[..outer_size * src_plane]
-            .par_chunks(src_plane)
-            .any(|frame| frame.iter().any(|v| v.is_nan()));
+        && !par_for_each_any(outer_size, &|f| {
+            let start = f * src_plane;
+            field[start..start + src_plane].iter().any(|v| v.is_nan())
+        });
 
     if all_no_nan && work_est >= PAR_WORK_THRESHOLD {
         let mut tmp_all = vec![0.0_f64; outer_size * tmp_plane];
@@ -901,52 +904,59 @@ fn conservative_regrid_impl<S: F64OutSlot>(
         let tgt_block = (ntgt_lon / 4).clamp(16, 64);
 
         // Pass 1 across all `(frame, lon_block)` tiles in parallel
-        tmp_all
-            .par_chunks_mut(tmp_plane)
-            .zip(field[..outer_size * src_plane].par_chunks(src_plane))
-            .for_each(|(tmp_frame, field_frame)| {
-                tmp_frame
-                    .par_chunks_mut(lon_block * ntgt_lat)
-                    .zip(field_frame.par_chunks(lon_block * nsrc_lat))
-                    .for_each(|(tmp_chunk, f_chunk)| {
-                        let nlon = tmp_chunk.len() / ntgt_lat;
-                        pass1_nonan(
-                            f_chunk,
-                            lat_weights,
-                            &lat_plan,
-                            nsrc_lat,
-                            ntgt_lat,
-                            nlon,
-                            tmp_chunk,
-                        );
-                    });
-            });
+        let tmp_blocks_per_frame = tmp_plane.div_ceil(lon_block * ntgt_lat);
+        let src_blocks_per_frame = src_plane.div_ceil(lon_block * nsrc_lat);
+        debug_assert_eq!(tmp_blocks_per_frame, src_blocks_per_frame);
+        let mut tmp_slices: Vec<&mut [f64]> = Vec::with_capacity(outer_size * tmp_blocks_per_frame);
+        for tmp_frame in tmp_all.chunks_mut(tmp_plane) {
+            tmp_slices.extend(tmp_frame.chunks_mut(lon_block * ntgt_lat));
+        }
+        let tmp_ch = DisjointChunksMut::from_slices(tmp_slices);
+        par_for_each_index(tmp_ch.len(), &|tid| {
+            let frame_idx = tid / tmp_blocks_per_frame;
+            let b_idx = tid % tmp_blocks_per_frame;
+            let f_start = frame_idx * src_plane + b_idx * lon_block * nsrc_lat;
+            let f_end = (f_start + lon_block * nsrc_lat).min((frame_idx + 1) * src_plane);
+            let tmp_chunk = tmp_ch.take(tid);
+            let nlon = tmp_chunk.len() / ntgt_lat;
+            pass1_nonan(
+                &field[f_start..f_end],
+                lat_weights,
+                &lat_plan,
+                nsrc_lat,
+                ntgt_lat,
+                nlon,
+                tmp_chunk,
+            );
+        });
 
         // Pass 2 across all `(frame, tgt_lon_block)` tiles in parallel
-        out[..outer_size * tgt_plane]
-            .par_chunks_mut(tgt_plane)
-            .zip(tmp_all.par_chunks(tmp_plane))
-            .for_each(|(out_frame, tmp_frame)| {
-                out_frame
-                    .par_chunks_mut(tgt_block * ntgt_lat)
-                    .enumerate()
-                    .for_each_init(Vec::new, |row_scratch, (b_idx, out_chunk)| {
-                        let tgt_start = b_idx * tgt_block;
-                        let tgt_count = out_chunk.len() / ntgt_lat;
-                        pass2_nonan(
-                            tmp_frame,
-                            lon_weights,
-                            &lon_plan,
-                            lat_sums,
-                            nsrc_lon,
-                            ntgt_lat,
-                            tgt_start,
-                            tgt_count,
-                            out_chunk,
-                            row_scratch,
-                        );
-                    });
-            });
+        let out_blocks_per_frame = tgt_plane.div_ceil(tgt_block * ntgt_lat);
+        let mut out_slices: Vec<&mut [S]> = Vec::with_capacity(outer_size * out_blocks_per_frame);
+        for out_frame in out[..outer_size * tgt_plane].chunks_mut(tgt_plane) {
+            out_slices.extend(out_frame.chunks_mut(tgt_block * ntgt_lat));
+        }
+        let out_ch = DisjointChunksMut::from_slices(out_slices);
+        par_for_each_init(out_ch.len(), Vec::new, |row_scratch, tid| {
+            let frame_idx = tid / out_blocks_per_frame;
+            let b_idx = tid % out_blocks_per_frame;
+            let tmp_frame = &tmp_all[frame_idx * tmp_plane..(frame_idx + 1) * tmp_plane];
+            let out_chunk = out_ch.take(tid);
+            let tgt_start = b_idx * tgt_block;
+            let tgt_count = out_chunk.len() / ntgt_lat;
+            pass2_nonan(
+                tmp_frame,
+                lon_weights,
+                &lon_plan,
+                lat_sums,
+                nsrc_lon,
+                ntgt_lat,
+                tgt_start,
+                tgt_count,
+                out_chunk,
+                row_scratch,
+            );
+        });
         return;
     }
 
@@ -1007,10 +1017,12 @@ fn conservative_regrid_impl<S: F64OutSlot>(
     };
 
     if outer_size >= 2 && outer_size * tgt_plane >= PAR_WORK_THRESHOLD {
-        field[..outer_size * src_plane]
-            .par_chunks(src_plane)
-            .zip(out[..outer_size * tgt_plane].par_chunks_mut(tgt_plane))
-            .for_each_init(FrameScratch::default, run_frame);
+        let src = &field[..outer_size * src_plane];
+        let out_ch = DisjointChunksMut::new(&mut out[..outer_size * tgt_plane], tgt_plane);
+        par_for_each_init(out_ch.len(), FrameScratch::default, |st, idx| {
+            let f_s = &src[idx * src_plane..(idx + 1) * src_plane];
+            run_frame(st, (f_s, out_ch.take(idx)));
+        });
     } else {
         let mut st = FrameScratch::default();
         for pair in field[..outer_size * src_plane]
@@ -1160,10 +1172,14 @@ fn bilinear_regrid_nd_impl<S: F64OutSlot>(
     };
 
     if outer_size >= 2 && outer_size * tgt_plane >= PAR_WORK_THRESHOLD {
-        field[..outer_size * src_plane]
-            .par_chunks(src_plane)
-            .zip(out[..outer_size * tgt_plane].par_chunks_mut(tgt_plane))
-            .for_each(run_slice);
+        let src = &field[..outer_size * src_plane];
+        let out_ch = DisjointChunksMut::new(&mut out[..outer_size * tgt_plane], tgt_plane);
+        par_for_each_index(out_ch.len(), &|idx| {
+            run_slice((
+                &src[idx * src_plane..(idx + 1) * src_plane],
+                out_ch.take(idx),
+            ));
+        });
     } else {
         for pair in field[..outer_size * src_plane]
             .chunks(src_plane)
@@ -1256,10 +1272,10 @@ pub fn nearest_neighbor_indices(
     };
 
     if ntgt_lon * ntgt_lat * nsrc_lon * nsrc_lat >= PAR_WORK_THRESHOLD * 4 {
-        indices
-            .par_chunks_mut(ntgt_lat)
-            .enumerate()
-            .for_each(solve_row);
+        let idx_ch = DisjointChunksMut::new(&mut indices, ntgt_lat);
+        par_for_each_index(idx_ch.len(), &|row| {
+            solve_row((row, idx_ch.take(row)));
+        });
     } else {
         for pair in indices.chunks_mut(ntgt_lat).enumerate() {
             solve_row(pair);
@@ -1312,10 +1328,11 @@ pub fn nearest_regrid_apply_bytes(
     };
 
     if outer_size >= 2 && outer_size.saturating_mul(target_size) >= PAR_WORK_THRESHOLD {
-        field_bytes[..total_src]
-            .par_chunks(src_stride)
-            .zip(out_bytes[..total_tgt].par_chunks_mut(tgt_stride))
-            .for_each(run_slice);
+        let src = &field_bytes[..total_src];
+        let dst_ch = DisjointChunksMut::new(&mut out_bytes[..total_tgt], tgt_stride);
+        par_for_each_range(total_src, src_stride, &|idx, s0, s1| {
+            run_slice((&src[s0..s1], dst_ch.take(idx)));
+        });
     } else {
         for pair in field_bytes[..total_src]
             .chunks(src_stride)

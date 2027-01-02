@@ -1,6 +1,6 @@
 //! Duchon (1979) Lanczos-windowed sinc filter weights and 1D/2D/3D reflect & periodic convolutions.
 
-use rayon::prelude::*;
+use skyborn_core::parallel::{current_num_threads, par_for_each_range, DisjointChunksMut};
 use std::cell::RefCell;
 use std::f64::consts::PI;
 use std::mem::MaybeUninit;
@@ -325,9 +325,10 @@ pub fn apply_filter_1d_uninit(data: &[f64], weights: &[f64], out: &mut [MaybeUni
     }
     let dst = &mut out[..n];
     if n * nwt >= LANCZOS_PAR_OPS_THRESHOLD {
-        let chunk = (n / rayon::current_num_threads().max(1)).max(1024);
-        dst.par_chunks_mut(chunk).enumerate().for_each(|(ci, d)| {
-            convolve_1d_reflect_range_uninit(data, weights, ci * chunk, d);
+        let chunk = (n / current_num_threads()).max(1024);
+        let chunks = DisjointChunksMut::new(dst, chunk);
+        par_for_each_range(n, chunk, &|ci, start, _| {
+            convolve_1d_reflect_range_uninit(data, weights, start, chunks.take(ci));
         });
     } else {
         convolve_1d_reflect_range_uninit(data, weights, 0, dst);
@@ -356,9 +357,10 @@ pub fn apply_filter_1d_periodic_uninit(
     }
     let dst = &mut out[..n];
     if n * nwt >= LANCZOS_PAR_OPS_THRESHOLD {
-        let chunk = (n / rayon::current_num_threads().max(1)).max(1024);
-        dst.par_chunks_mut(chunk).enumerate().for_each(|(ci, d)| {
-            convolve_1d_periodic_range_uninit(data, weights, ci * chunk, d);
+        let chunk = (n / current_num_threads()).max(1024);
+        let chunks = DisjointChunksMut::new(dst, chunk);
+        par_for_each_range(n, chunk, &|ci, start, _| {
+            convolve_1d_periodic_range_uninit(data, weights, start, chunks.take(ci));
         });
     } else {
         convolve_1d_periodic_range_uninit(data, weights, 0, dst);
@@ -396,17 +398,18 @@ pub fn apply_filter_1d_batch_uninit(
         }
     };
     if nseries >= 2 && total_ops >= LANCZOS_PAR_OPS_THRESHOLD {
-        let target_tasks = rayon::current_num_threads().max(1) * 4;
+        let target_tasks = current_num_threads() * 4;
         let rows_per_task = (nseries / target_tasks).max(4);
         let chunk_elems = rows_per_task * n;
-        data[..total]
-            .par_chunks(chunk_elems)
-            .zip(out[..total].par_chunks_mut(chunk_elems))
-            .for_each(|(s_blk, d_blk)| {
-                for pair in s_blk.chunks(n).zip(d_blk.chunks_mut(n)) {
-                    run_one(pair);
-                }
-            });
+        let src = &data[..total];
+        let out_chunks = DisjointChunksMut::new(&mut out[..total], chunk_elems);
+        par_for_each_range(total, chunk_elems, &|ci, start, end| {
+            let s_blk = &src[start..end];
+            let d_blk = out_chunks.take(ci);
+            for pair in s_blk.chunks(n).zip(d_blk.chunks_mut(n)) {
+                run_one(pair);
+            }
+        });
     } else {
         for pair in data[..total].chunks(n).zip(out[..total].chunks_mut(n)) {
             run_one(pair);
@@ -574,18 +577,17 @@ fn filter_outer_axis_uninit(
     let total = outer * inner;
     let total_ops = total.saturating_mul(weights.len());
     if outer >= 2 && total_ops >= LANCZOS_PAR_OPS_THRESHOLD {
-        let target_tasks = rayon::current_num_threads().max(1) * 4;
+        let target_tasks = current_num_threads() * 4;
         let rows_per_task = (outer / target_tasks).max(4);
         let chunk_elems = rows_per_task * inner;
-        dst[..total]
-            .par_chunks_mut(chunk_elems)
-            .enumerate()
-            .for_each(|(ci, d_blk)| {
-                let row0 = ci * rows_per_task;
-                for (off, dst_row) in d_blk.chunks_mut(inner).enumerate() {
-                    filter_outer_axis_row(src, outer, inner, weights, row0 + off, dst_row);
-                }
-            });
+        let out_chunks = DisjointChunksMut::new(&mut dst[..total], chunk_elems);
+        par_for_each_range(total, chunk_elems, &|ci, _, _| {
+            let row0 = ci * rows_per_task;
+            let d_blk = out_chunks.take(ci);
+            for (off, dst_row) in d_blk.chunks_mut(inner).enumerate() {
+                filter_outer_axis_row(src, outer, inner, weights, row0 + off, dst_row);
+            }
+        });
     } else {
         for (o, dst_row) in dst[..total].chunks_mut(inner).enumerate() {
             filter_outer_axis_row(src, outer, inner, weights, o, dst_row);
@@ -670,21 +672,21 @@ pub fn apply_filter_3d_c_uninit(
     // Pass 2: y (middle axis within each z-plane of shape (ny, nx))
     let total_ops_y = total.saturating_mul(weights_y.len());
     if nz >= 2 && total_ops_y >= LANCZOS_PAR_OPS_THRESHOLD {
-        temp1
-            .par_chunks(plane_yx)
-            .zip(temp2_uninit.par_chunks_mut(plane_yx))
-            .for_each(|(src_p, dst_p)| {
-                for i in 0..ny {
-                    filter_outer_axis_row(
-                        src_p,
-                        ny,
-                        nx,
-                        weights_y,
-                        i,
-                        &mut dst_p[i * nx..(i + 1) * nx],
-                    );
-                }
-            });
+        let out_chunks = DisjointChunksMut::new(temp2_uninit, plane_yx);
+        par_for_each_range(total, plane_yx, &|ci, start, end| {
+            let src_p = &temp1[start..end];
+            let dst_p = out_chunks.take(ci);
+            for i in 0..ny {
+                filter_outer_axis_row(
+                    src_p,
+                    ny,
+                    nx,
+                    weights_y,
+                    i,
+                    &mut dst_p[i * nx..(i + 1) * nx],
+                );
+            }
+        });
     } else {
         for (src_p, dst_p) in temp1
             .chunks(plane_yx)
@@ -738,21 +740,21 @@ pub fn apply_filter_3d_f_uninit(
     // Pass 2: y (per x-plane of shape (ny, nz) in F-order)
     let total_ops_y = total.saturating_mul(weights_y.len());
     if nx >= 2 && total_ops_y >= LANCZOS_PAR_OPS_THRESHOLD {
-        temp1
-            .par_chunks(plane_zy)
-            .zip(temp2_uninit.par_chunks_mut(plane_zy))
-            .for_each(|(src_p, dst_p)| {
-                for i in 0..ny {
-                    filter_outer_axis_row(
-                        src_p,
-                        ny,
-                        nz,
-                        weights_y,
-                        i,
-                        &mut dst_p[i * nz..(i + 1) * nz],
-                    );
-                }
-            });
+        let out_chunks = DisjointChunksMut::new(temp2_uninit, plane_zy);
+        par_for_each_range(total, plane_zy, &|ci, start, end| {
+            let src_p = &temp1[start..end];
+            let dst_p = out_chunks.take(ci);
+            for i in 0..ny {
+                filter_outer_axis_row(
+                    src_p,
+                    ny,
+                    nz,
+                    weights_y,
+                    i,
+                    &mut dst_p[i * nz..(i + 1) * nz],
+                );
+            }
+        });
     } else {
         for (src_p, dst_p) in temp1
             .chunks(plane_zy)
