@@ -388,42 +388,107 @@ impl CurvSpatialBbox {
     }
 }
 
+fn point_bin_count(n_points: usize) -> usize {
+    if n_points <= 4_096 {
+        CURV_BINS
+    } else if n_points <= 32_768 {
+        32
+    } else if n_points <= 262_144 {
+        64
+    } else {
+        128
+    }
+}
+
 struct CurvPointBins {
     bbox: CurvSpatialBbox,
-    offsets: [usize; CURV_BINS * CURV_BINS + 1],
+    nbins: usize,
+    inv_dx: f64,
+    inv_dy: f64,
+    offsets: Vec<usize>,
     entries: Vec<u32>,
 }
 
 impl CurvPointBins {
     fn build(xi: &[f64], yi: &[f64], bbox: CurvSpatialBbox) -> Self {
-        let mut counts = [0usize; CURV_BINS * CURV_BINS];
+        let nbins = point_bin_count(xi.len());
+        let total_bins = nbins * nbins;
+        let dx = bbox.max_x - bbox.min_x;
+        let dy = bbox.max_y - bbox.min_y;
+        let inv_dx = if dx > 0.0 && dx.is_finite() {
+            (nbins as f64) / dx
+        } else {
+            0.0
+        };
+        let inv_dy = if dy > 0.0 && dy.is_finite() {
+            (nbins as f64) / dy
+        } else {
+            0.0
+        };
+        let max_bin = (nbins - 1) as f64;
+        let bin_x = |x: f64| -> usize {
+            if inv_dx == 0.0 {
+                0
+            } else {
+                ((x - bbox.min_x) * inv_dx).clamp(0.0, max_bin) as usize
+            }
+        };
+        let bin_y = |y: f64| -> usize {
+            if inv_dy == 0.0 {
+                0
+            } else {
+                ((y - bbox.min_y) * inv_dy).clamp(0.0, max_bin) as usize
+            }
+        };
+
+        let mut counts = vec![0usize; total_bins];
         for (&x, &y) in xi.iter().zip(yi.iter()) {
             if x.is_nan() || y.is_nan() {
                 continue;
             }
-            let b = bbox.bin_y(y) * CURV_BINS + bbox.bin_x(x);
+            let b = bin_y(y) * nbins + bin_x(x);
             counts[b] += 1;
         }
-        let mut offsets = [0usize; CURV_BINS * CURV_BINS + 1];
-        for i in 0..CURV_BINS * CURV_BINS {
+        let mut offsets = vec![0usize; total_bins + 1];
+        for i in 0..total_bins {
             offsets[i + 1] = offsets[i] + counts[i];
         }
-        let total = offsets[CURV_BINS * CURV_BINS];
+        let total = offsets[total_bins];
         let mut entries = vec![0u32; total];
-        let mut write_pos = [0usize; CURV_BINS * CURV_BINS];
-        write_pos.copy_from_slice(&offsets[..CURV_BINS * CURV_BINS]);
+        let mut write_pos = offsets[..total_bins].to_vec();
         for (idx, (&x, &y)) in xi.iter().zip(yi.iter()).enumerate() {
             if x.is_nan() || y.is_nan() {
                 continue;
             }
-            let b = bbox.bin_y(y) * CURV_BINS + bbox.bin_x(x);
+            let b = bin_y(y) * nbins + bin_x(x);
             entries[write_pos[b]] = idx as u32;
             write_pos[b] += 1;
         }
         Self {
             bbox,
+            nbins,
+            inv_dx,
+            inv_dy,
             offsets,
             entries,
+        }
+    }
+
+    #[inline(always)]
+    fn bin_x(&self, x: f64) -> usize {
+        if self.inv_dx == 0.0 {
+            0
+        } else {
+            ((x - self.bbox.min_x) * self.inv_dx).clamp(0.0, (self.nbins - 1) as f64) as usize
+        }
+    }
+
+    #[inline(always)]
+    fn bin_y(&self, y: f64) -> usize {
+        if self.inv_dy == 0.0 {
+            0
+        } else {
+            ((y - self.bbox.min_y) * self.inv_dy).clamp(0.0, (self.nbins - 1) as f64) as usize
         }
     }
 
@@ -439,7 +504,7 @@ impl CurvPointBins {
             return None;
         }
         if eps == 0.0 {
-            let b = self.bbox.bin_y(yo) * CURV_BINS + self.bbox.bin_x(xo);
+            let b = self.bin_y(yo) * self.nbins + self.bin_x(xo);
             for &idx_u32 in &self.entries[self.offsets[b]..self.offsets[b + 1]] {
                 let idx = idx_u32 as usize;
                 if xi[idx] == xo && yi[idx] == yo {
@@ -448,16 +513,16 @@ impl CurvPointBins {
             }
             return None;
         }
-        let bx_lo = self.bbox.bin_x(xo - eps);
-        let bx_hi = self.bbox.bin_x(xo + eps);
-        let by_lo = self.bbox.bin_y(yo - eps);
-        let by_hi = self.bbox.bin_y(yo + eps);
+        let bx_lo = self.bin_x(xo - eps);
+        let bx_hi = self.bin_x(xo + eps);
+        let by_lo = self.bin_y(yo - eps);
+        let by_hi = self.bin_y(yo + eps);
         let x_lo = xo - eps;
         let x_hi = xo + eps;
         let y_lo = yo - eps;
         let y_hi = yo + eps;
         if bx_lo == bx_hi && by_lo == by_hi {
-            let b = by_lo * CURV_BINS + bx_lo;
+            let b = by_lo * self.nbins + bx_lo;
             for &idx_u32 in &self.entries[self.offsets[b]..self.offsets[b + 1]] {
                 let idx = idx_u32 as usize;
                 let xv = xi[idx];
@@ -471,7 +536,7 @@ impl CurvPointBins {
         let mut best = usize::MAX;
         for by in by_lo..=by_hi {
             for bx in bx_lo..=bx_hi {
-                let b = by * CURV_BINS + bx;
+                let b = by * self.nbins + bx;
                 for &idx_u32 in &self.entries[self.offsets[b]..self.offsets[b + 1]] {
                     let idx = idx_u32 as usize;
                     if idx >= best {
@@ -491,6 +556,110 @@ impl CurvPointBins {
         } else {
             Some(best)
         }
+    }
+
+    /// Collect source point indices and inverse-distance-squared weights inside the
+    /// spherical cap of radius `dlat` (degrees) around `(xo_n, yo_n)`.
+    ///
+    /// Returns the number of geodesic distance evaluations performed.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_cap_candidates(
+        &self,
+        xi: &[f64],
+        yi: &[f64],
+        src_sincos: &[(f64, f64)],
+        xo_n: f64,
+        yo_n: f64,
+        sin_yo: f64,
+        cos_yo: f64,
+        dlat: f64,
+        sin_dlat: f64,
+        cands: &mut Vec<(usize, f64)>,
+    ) -> usize {
+        cands.clear();
+        if xo_n.is_nan() || yo_n.is_nan() || self.entries.is_empty() {
+            return 0;
+        }
+        let y_lower = yo_n - dlat;
+        let y_upper = yo_n + dlat;
+        if y_upper < self.bbox.min_y || y_lower > self.bbox.max_y {
+            return 0;
+        }
+
+        let by_lo = self.bin_y(y_lower);
+        let by_hi = self.bin_y(y_upper);
+
+        // When the spherical cap reaches or encloses a pole, all longitudes can fall
+        // within `dlat` degrees, so scan every longitude bin in `[by_lo, by_hi]`.
+        let polar_cap = yo_n.abs() + dlat >= 90.0 || cos_yo <= 0.0 || sin_dlat >= cos_yo;
+        let dlon_max = if polar_cap {
+            180.0
+        } else {
+            // Exact spherical longitude half-width `asin(sin(dlat) / cos(yo_n))` in degrees,
+            // padded by a small rounding epsilon so no point inside the cap is pruned.
+            ((sin_dlat / cos_yo).asin() / RADIANS_PER_DEGREE + 1e-6).min(180.0)
+        };
+
+        let mut x_ranges = [(0usize, 0usize); 3];
+        let mut n_x_ranges = 0usize;
+        if polar_cap || dlon_max >= 180.0 {
+            x_ranges[0] = (0, self.nbins - 1);
+            n_x_ranges = 1;
+        } else {
+            // Query up to three wrapped longitude intervals in ascending order and merge
+            // overlapping/adjacent bin ranges so each `(by, bx)` bin is scanned at most once.
+            for center in [xo_n - 360.0, xo_n, xo_n + 360.0] {
+                let x_lo = center - dlon_max;
+                let x_hi = center + dlon_max;
+                if x_hi < self.bbox.min_x || x_lo > self.bbox.max_x {
+                    continue;
+                }
+                let bx_lo = self.bin_x(x_lo);
+                let bx_hi = self.bin_x(x_hi);
+                if n_x_ranges > 0 && bx_lo <= x_ranges[n_x_ranges - 1].1 + 1 {
+                    x_ranges[n_x_ranges - 1].1 = x_ranges[n_x_ranges - 1].1.max(bx_hi);
+                } else {
+                    x_ranges[n_x_ranges] = (bx_lo, bx_hi);
+                    n_x_ranges += 1;
+                }
+            }
+        }
+
+        let mut geodesic_evals = 0usize;
+        for by in by_lo..=by_hi {
+            let row_base = by * self.nbins;
+            for &(bx_lo, bx_hi) in &x_ranges[..n_x_ranges] {
+                for bx in bx_lo..=bx_hi {
+                    let b = row_base + bx;
+                    for &idx_u32 in &self.entries[self.offsets[b]..self.offsets[b + 1]] {
+                        let idx = idx_u32 as usize;
+                        let yv = yi[idx];
+                        if yv < y_lower || yv > y_upper {
+                            continue;
+                        }
+                        let xv = xi[idx];
+                        if !polar_cap {
+                            let dlon = (xo_n - xv)
+                                .abs()
+                                .min((360.0 - xo_n + xv).abs())
+                                .min((360.0 - xv + xo_n).abs());
+                            if dlon > dlon_max {
+                                continue;
+                            }
+                        }
+                        geodesic_evals += 1;
+                        let (sv, cv) = src_sincos[idx];
+                        let dist = dgcdist_core_precomp_both(
+                            yo_n, xo_n, sin_yo, cos_yo, yv, xv, sv, cv, 2,
+                        );
+                        if dist <= dlat && dist > 0.0 {
+                            cands.push((idx, 1.0 / (dist * dist)));
+                        }
+                    }
+                }
+            }
+        }
+        geodesic_evals
     }
 }
 
@@ -687,24 +856,6 @@ fn drcm2points_into_slot<S: F64OutSlot>(
     let k = if kval <= 0 { 1usize } else { kval as usize };
     let plane = nxi * nyi;
 
-    let mut row_min_lat = vec![0.0_f64; nyi];
-    let mut row_max_lat = vec![0.0_f64; nyi];
-    for iy in 0..nyi {
-        let row = &yi[iy * nxi..(iy + 1) * nxi];
-        let mut mn = f64::INFINITY;
-        let mut mx = f64::NEG_INFINITY;
-        for &v in row {
-            if v < mn {
-                mn = v;
-            }
-            if v > mx {
-                mx = v;
-            }
-        }
-        row_min_lat[iy] = mn;
-        row_max_lat[iy] = mx;
-    }
-
     let chklat: Vec<f64> = (0..nyi).map(|iy| yi[iy * nxi]).collect();
     let chklon: Vec<f64> = xi[..nxi].to_vec();
     let use_fast_path =
@@ -731,10 +882,13 @@ fn drcm2points_into_slot<S: F64OutSlot>(
         .map(|&y| (y * RADIANS_PER_DEGREE).sin_cos())
         .collect();
 
-    let rearth = 6371.0_f64;
+    // Intentional fix of legacy Fortran `rcm2points.f90:L375-L418` unit mismatch:
+    // legacy code computed `dkm` (~555.97 km for `dlat = 5.0` deg) while calling
+    // `dgcdist_core(..., iu = 2)` which returns degrees, allowing points across
+    // the entire latitude band to enter the fallback average. Here we consistently
+    // compare degree distance (`iu = 2`) against `dlat = 5.0` degrees.
     let dlat = 5.0_f64;
-    let pi = 4.0_f64 * 1.0_f64.atan();
-    let dkm = dlat * (2.0 * pi * rearth) / 360.0;
+    let sin_dlat = (dlat * RADIANS_PER_DEGREE).sin();
 
     let xmsg_is_nan = xmsg.is_nan();
 
@@ -742,6 +896,9 @@ fn drcm2points_into_slot<S: F64OutSlot>(
         out_ng.fill(xmsg);
         let xo_n = xo[nxy];
         let yo_n = yo[nxy];
+        if xo_n.is_nan() || yo_n.is_nan() {
+            return;
+        }
 
         // Pass 1: Exact-match pass via O(1) spatial bins preserving lexicographical first match.
         if let Some(idx) = point_bins.find_exact(xi, yi, xo_n, yo_n, 0.0) {
@@ -840,28 +997,19 @@ fn drcm2points_into_slot<S: F64OutSlot>(
             return;
         }
 
-        // Pass 3: Fixed-radius inverse-distance fallback with reused scratch & precomputed trig.
-        let y_lower = yo_n - dlat;
-        let y_upper = yo_n + dlat;
-        cands.clear();
-        for iy in 0..nyi {
-            if row_max_lat[iy] >= y_lower && row_min_lat[iy] <= y_upper {
-                let row = iy * nxi;
-                for ix in 0..nxi {
-                    let idx = row + ix;
-                    let yv = yi[idx];
-                    if yv >= y_lower && yv <= y_upper {
-                        let (sv, cv) = src_sincos[idx];
-                        let dist = dgcdist_core_precomp_both(
-                            yo_n, xo_n, sin_yo, cos_yo, yv, xi[idx], sv, cv, 2,
-                        );
-                        if dist <= dkm && dist > 0.0 {
-                            cands.push((idx, 1.0 / (dist * dist)));
-                        }
-                    }
-                }
-            }
-        }
+        // Pass 3: Fixed 5-degree spherical-cap inverse-distance fallback via `CurvPointBins`.
+        point_bins.collect_cap_candidates(
+            xi,
+            yi,
+            &src_sincos,
+            xo_n,
+            yo_n,
+            sin_yo,
+            cos_yo,
+            dlat,
+            sin_dlat,
+            cands,
+        );
 
         if !cands.is_empty() {
             for (ng, dst) in out_ng.iter_mut().enumerate() {
@@ -2178,5 +2326,351 @@ mod tests {
                 assert!((a - b).abs() < 1e-14);
             }
         }
+    }
+
+    fn brute_force_pass3_reference(
+        ngrd: usize,
+        yi: &[f64],
+        xi: &[f64],
+        fi: &[f64],
+        yo_n: f64,
+        xo_n: f64,
+        xmsg: f64,
+    ) -> Vec<f64> {
+        let mut out = vec![xmsg; ngrd];
+        if xo_n.is_nan() || yo_n.is_nan() {
+            return out;
+        }
+        let xmsg_is_nan = xmsg.is_nan();
+        let plane = xi.len();
+        let dlat = 5.0_f64;
+        let mut cands = Vec::new();
+        for idx in 0..plane {
+            let yv = yi[idx];
+            let xv = xi[idx];
+            if yv.is_nan() || xv.is_nan() {
+                continue;
+            }
+            if yv < yo_n - dlat || yv > yo_n + dlat {
+                continue;
+            }
+            let dist = dgcdist_core(yo_n, xo_n, yv, xv, 2);
+            if dist > 0.0 && dist <= dlat {
+                cands.push((idx, 1.0 / (dist * dist)));
+            }
+        }
+        for (ng, dst) in out.iter_mut().enumerate() {
+            let base = ng * plane;
+            let mut sumf = 0.0_f64;
+            let mut sumw = 0.0_f64;
+            for &(idx, wv) in &cands {
+                let fv = fi[base + idx];
+                if !is_xmsg(fv, xmsg, xmsg_is_nan) {
+                    sumf += fv * wv;
+                    sumw += wv;
+                }
+            }
+            if sumw > 0.0 {
+                *dst = sumf / sumw;
+            }
+        }
+        out
+    }
+
+    fn assert_close_or_xmsg(got: f64, expected: f64, xmsg: f64, label: &str) {
+        if xmsg.is_nan() {
+            if expected.is_nan() {
+                assert!(got.is_nan(), "{label}: expected NaN, got {got}");
+            } else {
+                assert!(
+                    (got - expected).abs() <= 1e-13,
+                    "{label}: got {got} vs expected {expected} (diff={})",
+                    (got - expected).abs()
+                );
+            }
+        } else if expected == xmsg {
+            assert_eq!(got, xmsg, "{label}: expected xmsg {xmsg}, got {got}");
+        } else {
+            assert!(
+                (got - expected).abs() <= 1e-13,
+                "{label}: got {got} vs expected {expected} (diff={})",
+                (got - expected).abs()
+            );
+        }
+    }
+
+    #[test]
+    fn pass3_interior_hole_boundary_out_of_range_and_nan_targets() {
+        let nxi = 25usize;
+        let nyi = 15usize;
+        let ngrd = 3usize;
+        let plane = nxi * nyi;
+        let mut xi = Vec::with_capacity(plane);
+        let mut yi = Vec::with_capacity(plane);
+        let mut fi_sent = vec![0.0_f64; plane * ngrd];
+        let mut fi_nan = vec![0.0_f64; plane * ngrd];
+        let sent = -999.0_f64;
+
+        for iy in 0..nyi {
+            for ix in 0..nxi {
+                let lon = 100.0 + ix as f64 * 1.5;
+                let lat = 20.0 + iy as f64 * 1.5;
+                let idx = iy * nxi + ix;
+                xi.push(lon);
+                yi.push(lat);
+                for ng in 0..ngrd {
+                    let in_hole = (5..=9).contains(&iy) && (8..=14).contains(&ix);
+                    let extra_hole = ng == 1 && (4..=10).contains(&iy) && (7..=15).contains(&ix);
+                    let val = if in_hole || extra_hole {
+                        sent
+                    } else {
+                        lat * 0.4 + lon * 0.1 + ng as f64 * 3.0
+                    };
+                    fi_sent[ng * plane + idx] = val;
+                    fi_nan[ng * plane + idx] = if val == sent { f64::NAN } else { val };
+                }
+            }
+        }
+
+        // Interior hole target, coastal boundary targets (<5 deg), out-of-range targets (>5 deg),
+        // and NaN target coordinates.
+        let yo = [30.5, 17.5, 43.0, 30.0, 5.0, f64::NAN, 30.0];
+        let xo = [116.5, 115.0, 120.0, 96.5, 50.0, 115.0, f64::NAN];
+        let nxyo = yo.len();
+
+        let (fo_s, ier_s) = drcm2points(
+            ngrd, nyi, nxi, &yi, &xi, &fi_sent, nxyo, &yo, &xo, sent, 0, 1, 1,
+        )
+        .unwrap();
+        let (fo_n, ier_n) = drcm2points(
+            ngrd,
+            nyi,
+            nxi,
+            &yi,
+            &xi,
+            &fi_nan,
+            nxyo,
+            &yo,
+            &xo,
+            f64::NAN,
+            0,
+            1,
+            1,
+        )
+        .unwrap();
+        assert_eq!(ier_s, 0);
+        assert_eq!(ier_n, 0);
+
+        for pt in 0..nxyo {
+            let exp_s = brute_force_pass3_reference(ngrd, &yi, &xi, &fi_sent, yo[pt], xo[pt], sent);
+            let exp_n =
+                brute_force_pass3_reference(ngrd, &yi, &xi, &fi_nan, yo[pt], xo[pt], f64::NAN);
+            for ng in 0..ngrd {
+                let got_s = fo_s[ng * nxyo + pt];
+                let got_n = fo_n[ng * nxyo + pt];
+                assert_close_or_xmsg(got_s, exp_s[ng], sent, &format!("sent pt={pt} ng={ng}"));
+                assert_close_or_xmsg(got_n, exp_n[ng], f64::NAN, &format!("nan pt={pt} ng={ng}"));
+            }
+            // Out-of-range point (pt=4) and NaN targets (pt=5,6) must remain xmsg.
+            if pt >= 4 {
+                for ng in 0..ngrd {
+                    assert_eq!(fo_s[ng * nxyo + pt], sent);
+                    assert!(fo_n[ng * nxyo + pt].is_nan());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pass3_antimeridian_wraparound_matches_bruteforce() {
+        let sent = -999.0_f64;
+
+        // Case A: [-180, 180] longitude convention, targets at -179.5 and 179.5 just outside lat edge
+        let nxi = 72usize;
+        let nyi = 10usize;
+        let plane = nxi * nyi;
+        let mut xi_pm = Vec::with_capacity(plane);
+        let mut yi_pm = Vec::with_capacity(plane);
+        let mut fi_pm = Vec::with_capacity(plane);
+        for iy in 0..nyi {
+            for ix in 0..nxi {
+                let lon = -177.5 + ix as f64 * 5.0; // [-177.5, 177.5]
+                let lat = 10.0 + iy as f64 * 2.0; // [10.0, 28.0]
+                xi_pm.push(lon);
+                yi_pm.push(lat);
+                fi_pm.push((lon * RADIANS_PER_DEGREE).cos() * 10.0 + lat);
+            }
+        }
+        // Targets at lat=7.5 (2.5 deg south of grid edge -> forces Pass 3) near +/-180
+        let yo_pm = [7.5, 7.5, 30.5, 30.5];
+        let xo_pm = [-179.5, 179.5, -179.5, 179.5];
+        let (fo_pm, ier_pm) = drcm2points(
+            1, nyi, nxi, &yi_pm, &xi_pm, &fi_pm, 4, &yo_pm, &xo_pm, sent, 0, 1, 1,
+        )
+        .unwrap();
+        assert_eq!(ier_pm, 0);
+        for pt in 0..4 {
+            let exp =
+                brute_force_pass3_reference(1, &yi_pm, &xi_pm, &fi_pm, yo_pm[pt], xo_pm[pt], sent);
+            assert_ne!(
+                exp[0], sent,
+                "expected valid wrap-around neighbors at pt={pt}"
+            );
+            assert_close_or_xmsg(fo_pm[pt], exp[0], sent, &format!("pm180 pt={pt}"));
+        }
+
+        // Case B: [0, 360] longitude convention, targets at 0.5 and 359.5
+        let mut xi_360 = Vec::with_capacity(plane);
+        let mut yi_360 = Vec::with_capacity(plane);
+        let mut fi_360 = Vec::with_capacity(plane);
+        for iy in 0..nyi {
+            for ix in 0..nxi {
+                let lon = 2.5 + ix as f64 * 5.0; // [2.5, 357.5]
+                let lat = 10.0 + iy as f64 * 2.0;
+                xi_360.push(lon);
+                yi_360.push(lat);
+                fi_360.push((lon * RADIANS_PER_DEGREE).sin() * 10.0 + lat);
+            }
+        }
+        let yo_360 = [7.5, 7.5, 30.5, 30.5];
+        let xo_360 = [0.5, 359.5, 0.5, 359.5];
+        let (fo_360, ier_360) = drcm2points(
+            1, nyi, nxi, &yi_360, &xi_360, &fi_360, 4, &yo_360, &xo_360, sent, 0, 1, 1,
+        )
+        .unwrap();
+        assert_eq!(ier_360, 0);
+        for pt in 0..4 {
+            let exp = brute_force_pass3_reference(
+                1, &yi_360, &xi_360, &fi_360, yo_360[pt], xo_360[pt], sent,
+            );
+            assert_ne!(
+                exp[0], sent,
+                "expected valid 0/360 wrap neighbors at pt={pt}"
+            );
+            assert_close_or_xmsg(fo_360[pt], exp[0], sent, &format!("deg360 pt={pt}"));
+        }
+    }
+
+    #[test]
+    fn pass3_polar_caps_and_non_monotonic_curvilinear_match_bruteforce() {
+        let sent = -999.0_f64;
+
+        // Polar cap test (North & South poles, |yo| >= 85)
+        let nxi = 36usize;
+        let nyi = 6usize;
+        let plane = nxi * nyi;
+        for sign in [1.0_f64, -1.0_f64] {
+            let mut xi = Vec::with_capacity(plane);
+            let mut yi = Vec::with_capacity(plane);
+            let mut fi = Vec::with_capacity(plane);
+            for iy in 0..nyi {
+                for ix in 0..nxi {
+                    let lon = -175.0 + ix as f64 * 10.0;
+                    let lat = sign * (82.0 + iy as f64 * 1.2); // 82.0 .. 88.0 (or -82 .. -88)
+                    xi.push(lon);
+                    yi.push(lat);
+                    fi.push(lat + 0.05 * lon);
+                }
+            }
+            // Targets poleward of grid (|yo| = 89.2, 85.5 with missing hole) -> Pass 3
+            let yo = [sign * 89.2, sign * 89.8];
+            let xo = [15.0, -140.0];
+            let (fo, ier) =
+                drcm2points(1, nyi, nxi, &yi, &xi, &fi, 2, &yo, &xo, sent, 0, 1, 1).unwrap();
+            assert_eq!(ier, 0);
+            for pt in 0..2 {
+                let exp = brute_force_pass3_reference(1, &yi, &xi, &fi, yo[pt], xo[pt], sent);
+                assert_ne!(exp[0], sent);
+                assert_close_or_xmsg(fo[pt], exp[0], sent, &format!("polar sign={sign} pt={pt}"));
+            }
+        }
+
+        // Non-monotonic curvilinear grid (forces CurvCellBins + Pass 3 on missing hole)
+        let nm_x = 16usize;
+        let nm_y = 14usize;
+        let nm_plane = nm_x * nm_y;
+        let mut xi = Vec::with_capacity(nm_plane);
+        let mut yi = Vec::with_capacity(nm_plane);
+        let mut fi = Vec::with_capacity(nm_plane);
+        for iy in 0..nm_y {
+            for ix in 0..nm_x {
+                // Deliberately reverse & warp coordinates so grid is non-monotonic.
+                let lon = 140.0 - ix as f64 * 1.4 + 0.8 * (iy as f64 * 0.5).sin();
+                let lat = 45.0 - iy as f64 * 1.2 + 0.7 * (ix as f64 * 0.4).cos();
+                xi.push(lon);
+                yi.push(lat);
+                let in_hole = (4..=9).contains(&iy) && (5..=10).contains(&ix);
+                fi.push(if in_hole { sent } else { 2.0 * lat - 0.3 * lon });
+            }
+        }
+        // Targets inside missing hole and just outside boundary
+        let yo = [37.0, 27.0, 47.0];
+        let xo = [130.0, 132.0, 135.0];
+        let (fo, ier) =
+            drcm2points(1, nm_y, nm_x, &yi, &xi, &fi, 3, &yo, &xo, sent, 0, 1, 1).unwrap();
+        assert_eq!(ier, 0);
+        for pt in 0..3 {
+            let exp = brute_force_pass3_reference(1, &yi, &xi, &fi, yo[pt], xo[pt], sent);
+            assert_ne!(exp[0], sent);
+            assert_close_or_xmsg(fo[pt], exp[0], sent, &format!("nonmono pt={pt}"));
+        }
+    }
+
+    #[test]
+    fn pass3_geodesic_evals_bounded_by_local_cap_density_not_nxi() {
+        // Keep grid spacing constant (0.5 deg) while quadrupling grid longitude width `nxi`.
+        let nyi = 40usize;
+        let dlat = 5.0_f64;
+        let sin_dlat = (dlat * RADIANS_PER_DEGREE).sin();
+        let yo_n = 30.0_f64;
+        let (sin_yo, cos_yo) = (yo_n * RADIANS_PER_DEGREE).sin_cos();
+
+        let eval_for_nxi = |nxi: usize| -> (usize, usize) {
+            let plane = nxi * nyi;
+            let mut xi = Vec::with_capacity(plane);
+            let mut yi = Vec::with_capacity(plane);
+            for iy in 0..nyi {
+                for ix in 0..nxi {
+                    xi.push(10.0 + ix as f64 * 0.5);
+                    yi.push(20.0 + iy as f64 * 0.5);
+                }
+            }
+            let bbox = CurvSpatialBbox::from_coords(&xi, &yi);
+            let bins = CurvPointBins::build(&xi, &yi, bbox);
+            let src_sincos: Vec<(f64, f64)> = yi
+                .iter()
+                .map(|&y| (y * RADIANS_PER_DEGREE).sin_cos())
+                .collect();
+            let xo_n = 10.0 + (nxi as f64 * 0.5) * 0.5;
+            let mut cands = Vec::new();
+            let evals = bins.collect_cap_candidates(
+                &xi,
+                &yi,
+                &src_sincos,
+                xo_n,
+                yo_n,
+                sin_yo,
+                cos_yo,
+                dlat,
+                sin_dlat,
+                &mut cands,
+            );
+            (evals, cands.len())
+        };
+
+        let (evals_80, cands_80) = eval_for_nxi(80);
+        let (evals_320, cands_320) = eval_for_nxi(320);
+
+        // Both grids have identical local cap density around the midpoint target.
+        assert_eq!(cands_80, cands_320);
+        assert_eq!(
+            evals_80, evals_320,
+            "geodesic evals must not scale with nxi: nxi=80 -> {evals_80}, nxi=320 -> {evals_320}"
+        );
+        // Full latitude-band scan on nxi=320 would evaluate 21 * 320 = 6,720 points.
+        assert!(
+            evals_320 < 1_000,
+            "expected local-cap bounded evals (< 1000), got {evals_320}"
+        );
     }
 }

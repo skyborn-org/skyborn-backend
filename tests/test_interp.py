@@ -1091,6 +1091,10 @@ def test_differential_oracle_rcm2points_and_rcm2rgrid():
     pts_lat = np.array([25.0, 32.5, 40.0, 5.0])  # includes out-of-domain point
     pts_lon = np.array([108.0, 116.0, 124.0, 90.0])
 
+    # Note: Pass 3 intentionally fixes the legacy v0.1.0 Fortran unit mismatch
+    # (`rcm2points.f90` compared degree distance `iu=2` against kilometer `dkm`),
+    # so points > 5 deg great-circle distance no longer enter Pass 3 fallback.
+    # The interior Pass 2 and far out-of-domain points here retain full parity.
     for opt in (0, 1, 2):
         po_r = drcm2points(lat2d_f, lon2d_f, fi_2, pts_lat, pts_lon, xmsg=xmsg, opt=opt)
         po_o = p_oracle.drcm2points(lat2d_f, lon2d_f, fi_2, pts_lat, pts_lon, xmsg=xmsg, opt=opt)
@@ -1241,3 +1245,27 @@ def test_rcm_legacy_rejects_ndim_gt_3_with_corder_guidance():
     assert out_rgrid.shape == (2, 2, 2, 2)
     out_rcm = drgrid2rcm_corder(lat1d, lon1d, fi_4d_c, lat2d_c, lon2d_c)
     assert out_rcm.shape == (2, 2, 3, 3)
+
+
+def test_rcm2points_pass3_five_degree_cap():
+    """Verify Pass 3 enforces the 5-degree spherical cap (excluding distant longitudes)."""
+    lat_1d = np.linspace(20.0, 32.0, 7, dtype=np.float64)
+    lon_1d = np.linspace(100.0, 140.0, 21, dtype=np.float64)
+    lon2d, lat2d = np.meshgrid(lon_1d, lat_1d)
+    # Give points near lon=100 value 10.0 and points far east (lon>=120) value 1000.0.
+    fi_c = np.where(lon2d <= 106.0, 10.0, 1000.0).astype(np.float64)
+    # Target 2 deg south of southern edge at lon=100 -> forces Pass 3; all points
+    # within 5 deg great-circle distance have lon <= 106 (value 10.0).
+    pts_lat = np.array([18.0, 18.0], dtype=np.float64)
+    pts_lon = np.array([100.0, 80.0], dtype=np.float64)  # second point is >5 deg away
+
+    out_c = drcm2points_corder(lat2d, lon2d, fi_c, pts_lat, pts_lon, opt=0)
+    assert np.isclose(out_c[0], 10.0, rtol=0.0, atol=1e-12)
+    assert np.isnan(out_c[1])
+
+    lat2d_f = np.asfortranarray(lat2d.T)
+    lon2d_f = np.asfortranarray(lon2d.T)
+    fi_f = np.asfortranarray(fi_c.T[:, :, None])
+    out_f = drcm2points(lat2d_f, lon2d_f, fi_f, pts_lat, pts_lon, xmsg=-999.0, opt=0)
+    assert np.isclose(out_f[0, 0], 10.0, rtol=0.0, atol=1e-12)
+    assert out_f[1, 0] == -999.0
