@@ -137,6 +137,10 @@ fn fill_batch_allocations_scale_with_workers_not_slice_count() {
         );
 
         // Parallel path: compare nt = 8 vs nt = 24 (3x more slices).
+        // Under work-stealing, nt = 8 may activate fewer than `n_threads` workers while nt = 24
+        // activates all of them, so bound nt = 24 by `O(num_threads)` workspaces rather than
+        // requiring identical active worker counts across both runs.
+        let n_threads = rayon::current_num_threads().max(1);
         let mut par_8 = make_spherical_batch(8);
         reset_counters();
         let _ = s_plan.fill_batch(&mut par_8, 8, &opts).unwrap();
@@ -147,16 +151,18 @@ fn fill_batch_allocations_scale_with_workers_not_slice_count() {
         let _ = s_plan.fill_batch(&mut par_24, 24, &opts).unwrap();
         let (allocs_24, bytes_24) = read_counters();
 
-        // If per-slice allocations returned, allocs_24 would exceed allocs_8 by ~160+
-        // and bytes_24 would exceed bytes_8 by > 16 * plane * 8 bytes.
+        // If per-slice allocations returned, allocs_24 would exceed `n_threads * seq_allocs`
+        // and bytes_24 would exceed `n_threads * seq_bytes` substantially (e.g. 24x instead of <=4x).
         let max_extra_bytes = plane * std::mem::size_of::<f64>();
+        let alloc_bound = (seq_allocs * n_threads + 16).max(allocs_8 + 12);
+        let byte_bound = (seq_bytes * n_threads + max_extra_bytes).max(bytes_8 + max_extra_bytes);
         assert!(
-            allocs_24 <= allocs_8 + 12,
-            "spherical parallel {method:?}: allocs grew with nt (nt=8: {allocs_8}, nt=24: {allocs_24})"
+            allocs_24 <= alloc_bound,
+            "spherical parallel {method:?}: allocs grew past O(num_threads) (seq={seq_allocs}, nt=8: {allocs_8}, nt=24: {allocs_24}, threads={n_threads})"
         );
         assert!(
-            bytes_24 <= bytes_8 + max_extra_bytes,
-            "spherical parallel {method:?}: bytes grew with nt (nt=8: {bytes_8}, nt=24: {bytes_24}, seq={seq_bytes})"
+            bytes_24 <= byte_bound,
+            "spherical parallel {method:?}: bytes grew past O(num_threads) (seq={seq_bytes}, nt=8: {bytes_8}, nt=24: {bytes_24}, threads={n_threads})"
         );
 
         if matches!(method, FillMethod::Harmonic) {
@@ -230,6 +236,12 @@ fn fill_batch_allocations_scale_with_workers_not_slice_count() {
             omega: None,
         };
 
+        let n_threads = rayon::current_num_threads().max(1);
+        let mut r_seq = make_reduced_batch(1);
+        reset_counters();
+        let _ = r_plan.fill_batch(&mut r_seq, 1, &opts).unwrap();
+        let (r_seq_allocs, r_seq_bytes) = read_counters();
+
         let mut r_par_8 = make_reduced_batch(8);
         reset_counters();
         let _ = r_plan.fill_batch(&mut r_par_8, 8, &opts).unwrap();
@@ -241,13 +253,16 @@ fn fill_batch_allocations_scale_with_workers_not_slice_count() {
         let (r_allocs_24, r_bytes_24) = read_counters();
 
         let max_extra_bytes = npoints * std::mem::size_of::<f64>();
+        let r_alloc_bound = (r_seq_allocs * n_threads + 16).max(r_allocs_8 + 12);
+        let r_byte_bound =
+            (r_seq_bytes * n_threads + max_extra_bytes).max(r_bytes_8 + max_extra_bytes);
         assert!(
-            r_allocs_24 <= r_allocs_8 + 12,
-            "reduced parallel {method:?}: allocs grew with nt (nt=8: {r_allocs_8}, nt=24: {r_allocs_24})"
+            r_allocs_24 <= r_alloc_bound,
+            "reduced parallel {method:?}: allocs grew past O(num_threads) (seq={r_seq_allocs}, nt=8: {r_allocs_8}, nt=24: {r_allocs_24}, threads={n_threads})"
         );
         assert!(
-            r_bytes_24 <= r_bytes_8 + max_extra_bytes,
-            "reduced parallel {method:?}: bytes grew with nt (nt=8: {r_bytes_8}, nt=24: {r_bytes_24})"
+            r_bytes_24 <= r_byte_bound,
+            "reduced parallel {method:?}: bytes grew past O(num_threads) (seq={r_seq_bytes}, nt=8: {r_bytes_8}, nt=24: {r_bytes_24}, threads={n_threads})"
         );
     }
 }
