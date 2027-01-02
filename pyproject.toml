@@ -55,6 +55,7 @@ manifest-path = "rust/skybornbackend-py/Cargo.toml"
 python-source = "src"
 strip = true
 exclude = [
+    "AGENTS.md",
     "assets/**",
     "legacy/**",
     "tools/**",
