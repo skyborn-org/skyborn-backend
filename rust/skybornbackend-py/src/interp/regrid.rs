@@ -19,6 +19,10 @@ use skyborn_interp::regrid::{
     nearest_neighbor_indices as rs_nearest_indices, nearest_regrid_apply_bytes,
 };
 
+use crate::array_utils::{
+    borrow_c_contiguous, checked_mul_dims, checked_mul_dims3, checked_shape_product,
+    copy_iter_to_vec,
+};
 use crate::{borrow_1d_slice, maybe_detach};
 
 fn validate_na_thres_py(na_thres: f64) -> PyResult<()> {
@@ -48,7 +52,9 @@ fn extract_mask_slice<'a>(
             return Ok(Some(Cow::Borrowed(slice)));
         }
     }
-    let copied: Vec<bool> = m.as_array().iter().copied().collect();
+    let view = m.as_array();
+    let len = checked_mul_dims(nsrc_lon, nsrc_lat, "regrid mask")?;
+    let copied: Vec<bool> = copy_iter_to_vec(view.iter().copied(), len, "regrid mask")?;
     Ok(Some(Cow::Owned(copied)))
 }
 
@@ -155,27 +161,21 @@ fn conservative_regrid<'py>(
     let mask_cow = extract_mask_slice(&mask, nsrc_lon, nsrc_lat)?;
     let mask_slice = mask_cow.as_deref();
 
-    let outer_size: usize = f_shape[..ndim - 2].iter().product();
+    let outer_size = checked_shape_product(&f_shape[..ndim - 2], "conservative_regrid")?;
     let mut out_shape = f_shape[..ndim - 2].to_vec();
     out_shape.push(ntgt_lon);
     out_shape.push(ntgt_lat);
 
-    let f_contig = f_arr.as_standard_layout();
+    let f_contig = borrow_c_contiguous(&f_arr, "conservative_regrid field")?;
     let lw_view = lon_weights.as_array();
     let aw_view = lat_weights.as_array();
-    let lw_contig = lw_view.as_standard_layout();
-    let aw_contig = aw_view.as_standard_layout();
-    let f_slice = f_contig
-        .as_slice()
-        .ok_or_else(|| PyValueError::new_err("field must be contiguous"))?;
-    let lw_slice = lw_contig
-        .as_slice()
-        .ok_or_else(|| PyValueError::new_err("lon_weights must be contiguous"))?;
-    let aw_slice = aw_contig
-        .as_slice()
-        .ok_or_else(|| PyValueError::new_err("lat_weights must be contiguous"))?;
+    let lw_contig = borrow_c_contiguous(&lw_view, "conservative_regrid lon_weights")?;
+    let aw_contig = borrow_c_contiguous(&aw_view, "conservative_regrid lat_weights")?;
+    let f_slice: &[f64] = &f_contig;
+    let lw_slice: &[f64] = &lw_contig;
+    let aw_slice: &[f64] = &aw_contig;
 
-    let out_len = outer_size * ntgt_lon * ntgt_lat;
+    let out_len = checked_mul_dims3(outer_size, ntgt_lon, ntgt_lat, "conservative_regrid")?;
     // SAFETY: `rs_cons_regrid_uninit` initializes all `out_len` elements when `Ok(())`.
     unsafe {
         let py_out = PyArray::<f64, IxDyn>::new(py, IxDyn(&out_shape), false);
@@ -223,11 +223,9 @@ fn bilinear_regrid<'py>(
     validate_na_thres_py(na_thres)?;
     let mask_cow = extract_mask_slice(&mask, slon.len(), slat.len())?;
     let mask_slice = mask_cow.as_deref();
-    let f_contig = f_arr.as_standard_layout();
-    let f_slice = f_contig
-        .as_slice()
-        .ok_or_else(|| PyValueError::new_err("field must be contiguous"))?;
-    let out_len = tlon.len() * tlat.len();
+    let f_contig = borrow_c_contiguous(&f_arr, "bilinear_regrid field")?;
+    let f_slice: &[f64] = &f_contig;
+    let out_len = checked_mul_dims(tlon.len(), tlat.len(), "bilinear_regrid")?;
     // SAFETY: `rs_bilinear_regrid_nd_uninit` initializes all `out_len` elements when `Ok(())`.
     unsafe {
         let py_out = PyArray2::<f64>::new(py, [tlon.len(), tlat.len()], false);
@@ -292,16 +290,14 @@ fn bilinear_regrid_nd<'py>(
     validate_na_thres_py(na_thres)?;
     let mask_cow = extract_mask_slice(&mask, slon.len(), slat.len())?;
     let mask_slice = mask_cow.as_deref();
-    let outer_size: usize = f_shape[..ndim - 2].iter().product();
+    let outer_size = checked_shape_product(&f_shape[..ndim - 2], "bilinear_regrid_nd")?;
     let mut out_shape = f_shape[..ndim - 2].to_vec();
     out_shape.push(tlon.len());
     out_shape.push(tlat.len());
 
-    let f_contig = f_arr.as_standard_layout();
-    let f_slice = f_contig
-        .as_slice()
-        .ok_or_else(|| PyValueError::new_err("field must be contiguous"))?;
-    let out_len = outer_size * tlon.len() * tlat.len();
+    let f_contig = borrow_c_contiguous(&f_arr, "bilinear_regrid_nd field")?;
+    let f_slice: &[f64] = &f_contig;
+    let out_len = checked_mul_dims3(outer_size, tlon.len(), tlat.len(), "bilinear_regrid_nd")?;
     // SAFETY: `rs_bilinear_regrid_nd_uninit` initializes all `out_len` elements when `Ok(())`.
     unsafe {
         let py_out = PyArray::<f64, IxDyn>::new(py, IxDyn(&out_shape), false);

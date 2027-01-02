@@ -25,7 +25,10 @@ use skyborn_interp::vinth2p::{
     vinth2p_nodes_pa_uninit as rs_vinth2p_nodes_pa_uninit,
 };
 
-use crate::array_utils::{extract_f64_1d_named as extract_f64_1d, pack_2d_f_order};
+use crate::array_utils::{
+    checked_mul_dims, checked_mul_dims3, extract_f64_1d_named as extract_f64_1d, pack_2d_f_order,
+    try_vec_filled_py,
+};
 use crate::maybe_detach;
 
 // ============================================================================
@@ -70,7 +73,7 @@ fn extract_f64_2d_f<'py>(
         }
         let view = arr.as_array();
         return Ok(F64MatF::Owned {
-            buf: pack_2d_f_order(&view),
+            buf: pack_2d_f_order(&view)?,
             shape,
         });
     }
@@ -78,7 +81,7 @@ fn extract_f64_2d_f<'py>(
         let view = arr32.as_array();
         let shape = (view.shape()[0], view.shape()[1]);
         return Ok(F64MatF::Owned {
-            buf: pack_2d_f_order(&view),
+            buf: pack_2d_f_order(&view)?,
             shape,
         });
     }
@@ -95,7 +98,7 @@ fn extract_f64_2d_f<'py>(
     let view = arr.as_array();
     let shape = (view.shape()[0], view.shape()[1]);
     Ok(F64MatF::Owned {
-        buf: pack_2d_f_order(&view),
+        buf: pack_2d_f_order(&view)?,
         shape,
     })
 }
@@ -113,7 +116,8 @@ where
     if let Some(slice) = view.view_mut().reversed_axes().into_slice() {
         f(slice).map_err(PyValueError::new_err)?;
     } else {
-        let mut buf = vec![0.0_f64; rows * cols];
+        let total = checked_mul_dims(rows, cols, "with_rw_2d_f_order")?;
+        let mut buf = try_vec_filled_py(0.0_f64, total, "with_rw_2d_f_order")?;
         f(&mut buf).map_err(PyValueError::new_err)?;
         for j in 0..cols {
             for i in 0..rows {
@@ -135,7 +139,7 @@ where
     if let Ok(slice) = arr.as_slice_mut() {
         f(slice).map_err(PyValueError::new_err)?;
     } else {
-        let mut buf = vec![0.0_f64; len];
+        let mut buf = try_vec_filled_py(0.0_f64, len, "with_rw_1d_c_order")?;
         f(&mut buf).map_err(PyValueError::new_err)?;
         let mut view = arr.as_array_mut();
         for (dst, &src) in view.iter_mut().zip(buf.iter()) {
@@ -158,9 +162,7 @@ unsafe fn alloc_f_array2_uninit<'py, F>(
 where
     F: FnOnce(&mut [MaybeUninit<f64>]) -> Result<(), String>,
 {
-    let len = rows
-        .checked_mul(cols)
-        .ok_or_else(|| PyValueError::new_err("array size overflow"))?;
+    let len = checked_mul_dims(rows, cols, "alloc_f_array2_uninit")?;
     // SAFETY: Caller guarantees `f` initializes all `len = rows * cols` slots before returning `Ok`.
     unsafe {
         let out_arr = PyArray2::<f64>::new(py, [rows, cols], true);
@@ -733,8 +735,17 @@ fn dgeopotential_height_hybrid_corder_pa_into<'py>(
     let nouter_u = nonneg_dim(nouter, "nouter")?;
     let nlev_u = nonneg_dim(nlev, "nlev")?;
     let ninner_u = nonneg_dim(ninner, "ninner")?;
-    let total = nouter_u * nlev_u * ninner_u;
-    let cols = nouter_u * ninner_u;
+    let total = checked_mul_dims3(
+        nouter_u,
+        nlev_u,
+        ninner_u,
+        "dgeopotential_height_hybrid_corder_pa_into",
+    )?;
+    let cols = checked_mul_dims(
+        nouter_u,
+        ninner_u,
+        "dgeopotential_height_hybrid_corder_pa_into",
+    )?;
 
     if t_s.len() != total
         || q_s.len() != total
@@ -920,12 +931,23 @@ fn dsigma2hybrid_nodes_corder_into<'py>(
         nonneg_dim(nlevi, "nlevi")?
     };
 
-    let in_len = nouter_u * nlevi_u * ninner_u;
-    let out_len = nouter_u * nlevo_u * ninner_u;
+    let cols = checked_mul_dims(nouter_u, ninner_u, "dsigma2hybrid_nodes_corder_into")?;
+    let in_len = checked_mul_dims3(
+        nouter_u,
+        nlevi_u,
+        ninner_u,
+        "dsigma2hybrid_nodes_corder_into",
+    )?;
+    let out_len = checked_mul_dims3(
+        nouter_u,
+        nlevo_u,
+        ninner_u,
+        "dsigma2hybrid_nodes_corder_into",
+    )?;
     if sigmai_s.len() != nlevi_u
         || hyam_s.len() != nlevo_u
         || hybm_s.len() != nlevo_u
-        || psfc_s.len() != nouter_u * ninner_u
+        || psfc_s.len() != cols
         || dati_s.len() != in_len
         || dato_flat.shape()[0] != out_len
     {
@@ -935,7 +957,7 @@ fn dsigma2hybrid_nodes_corder_into<'py>(
     }
 
     with_rw_1d_c_order(dato_flat, out_len, |out_slice| {
-        maybe_detach(py, nouter_u * ninner_u * nlevo_u.max(nlevi_u), || {
+        maybe_detach(py, cols.saturating_mul(nlevo_u.max(nlevi_u)), || {
             rs_sigma2hybrid_nodes_corder(
                 dati_s, out_slice, sigmai_s, hyam_s, hybm_s, p0, psfc_s, intyp, spvl, nouter_u,
                 nlevi_u, ninner_u, nlevo_u,
@@ -977,11 +999,12 @@ fn dvinth2p_nodes_corder_pa_into<'py>(
     let ninner_u = nonneg_dim(ninner, "ninner")?;
     let nlevi_u = hbcofa_s.len();
     let nlevo_u = plevo_s.len();
-    let in_len = nouter_u * nlevi_u * ninner_u;
-    let out_len = nouter_u * nlevo_u * ninner_u;
+    let cols = checked_mul_dims(nouter_u, ninner_u, "dvinth2p_nodes_corder_pa_into")?;
+    let in_len = checked_mul_dims3(nouter_u, nlevi_u, ninner_u, "dvinth2p_nodes_corder_pa_into")?;
+    let out_len = checked_mul_dims3(nouter_u, nlevo_u, ninner_u, "dvinth2p_nodes_corder_pa_into")?;
 
     if hbcofb_s.len() != nlevi_u
-        || psfc_s.len() != nouter_u * ninner_u
+        || psfc_s.len() != cols
         || dati_s.len() != in_len
         || dato_flat.shape()[0] != out_len
     {
@@ -991,7 +1014,7 @@ fn dvinth2p_nodes_corder_pa_into<'py>(
     }
 
     with_rw_1d_c_order(dato_flat, out_len, |out_slice| {
-        maybe_detach(py, nouter_u * ninner_u * nlevo_u.max(nlevi_u), || {
+        maybe_detach(py, cols.saturating_mul(nlevo_u.max(nlevi_u)), || {
             rs_vinth2p_nodes_corder_pa(
                 dati_s, out_slice, hbcofa_s, hbcofb_s, p0, plevo_s, intyp, psfc_s, spvl, kxtrp,
                 nouter_u, nlevi_u, ninner_u,
@@ -1040,9 +1063,19 @@ fn dvinth2p_ecmwf_nodes_corder_pa_into<'py>(
     let ninner_u = nonneg_dim(ninner, "ninner")?;
     let nlevi_u = hbcofa_s.len();
     let nlevo_u = plevo_s.len();
-    let cols = nouter_u * ninner_u;
-    let in_len = nouter_u * nlevi_u * ninner_u;
-    let out_len = nouter_u * nlevo_u * ninner_u;
+    let cols = checked_mul_dims(nouter_u, ninner_u, "dvinth2p_ecmwf_nodes_corder_pa_into")?;
+    let in_len = checked_mul_dims3(
+        nouter_u,
+        nlevi_u,
+        ninner_u,
+        "dvinth2p_ecmwf_nodes_corder_pa_into",
+    )?;
+    let out_len = checked_mul_dims3(
+        nouter_u,
+        nlevo_u,
+        ninner_u,
+        "dvinth2p_ecmwf_nodes_corder_pa_into",
+    )?;
 
     if hbcofb_s.len() != nlevi_u
         || psfc_s.len() != cols
@@ -1057,7 +1090,7 @@ fn dvinth2p_ecmwf_nodes_corder_pa_into<'py>(
     }
 
     with_rw_1d_c_order(dato_flat, out_len, |out_slice| {
-        maybe_detach(py, cols * nlevo_u.max(nlevi_u), || {
+        maybe_detach(py, cols.saturating_mul(nlevo_u.max(nlevi_u)), || {
             rs_vinth2p_ecmwf_nodes_corder_pa(
                 dati_s, out_slice, hbcofa_s, hbcofb_s, p0, plevo_s, intyp, psfc_s, spvl, kxtrp,
                 nouter_u, nlevi_u, ninner_u, varflg, tbot_s, phis_s,

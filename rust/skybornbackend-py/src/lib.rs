@@ -28,7 +28,12 @@ where
     if arr.is_c_contiguous() {
         Ok(Cow::Borrowed(arr.as_slice()?))
     } else {
-        Ok(Cow::Owned(arr.as_array().iter().copied().collect()))
+        let view = arr.as_array();
+        Ok(Cow::Owned(array_utils::copy_iter_to_vec(
+            view.iter().copied(),
+            view.len(),
+            "borrow_1d_slice",
+        )?))
     }
 }
 

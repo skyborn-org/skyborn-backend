@@ -14,7 +14,10 @@ use skyborn_interp::isentropic::{
 };
 
 use super::common::{decode_other_coords, extract_1d_targets, scatter_to_strided_out};
-use crate::array_utils::{extract_f64_1d, normalize_axis, FloatOut, FloatReadonly};
+use crate::array_utils::{
+    checked_mul_dims3, checked_shape_product, copy_iter_to_vec, extract_f64_1d, normalize_axis,
+    try_vec_filled_py, FloatOut, FloatReadonly,
+};
 use crate::maybe_detach;
 
 fn extract_bool_or_int(ob: &Bound<'_, PyAny>) -> PyResult<bool> {
@@ -268,9 +271,11 @@ where
     O: BackendFloat,
 {
     let nlev = data_shape[axis];
-    let nouter: usize = data_shape[..axis].iter().product();
-    let ninner: usize = data_shape[axis + 1..].iter().product();
-    let work = nouter * ninner * (nlev + theta_levels.len());
+    let nouter = checked_shape_product(&data_shape[..axis], "interp_to_isentropic_nd")?;
+    let ninner = checked_shape_product(&data_shape[axis + 1..], "interp_to_isentropic_nd")?;
+    let work = nouter
+        .saturating_mul(ninner)
+        .saturating_mul(nlev.saturating_add(theta_levels.len()));
 
     let temp_bcast;
     let temp_aligned: &ArrayViewD<'_, T> = if temp_view.shape() == data_shape {
@@ -310,7 +315,11 @@ where
             })
             .map_err(PyValueError::new_err)?;
         } else {
-            let p_owned: Vec<P> = pres_view.iter().copied().collect();
+            let p_owned: Vec<P> = copy_iter_to_vec(
+                pres_view.iter().copied(),
+                pres_view.len(),
+                "interp_to_isentropic_nd pressure",
+            )?;
             maybe_detach(py, work, || {
                 run_strided_1d_pres(
                     data_view,
@@ -414,12 +423,12 @@ where
     T: BackendFloat,
     P: BackendFloat,
 {
-    let total_out: usize = out_shape.iter().product();
+    let total_out = checked_shape_product(out_shape, "interp_to_isentropic_nd")?;
 
     match out_arg {
         None => {
             if default_f64 {
-                let mut out_vec = vec![0.0_f64; total_out];
+                let mut out_vec = try_vec_filled_py(0.0_f64, total_out, "interp_to_isentropic_nd")?;
                 dispatch_compute(
                     py,
                     data_view,
@@ -438,7 +447,7 @@ where
                 let py_out = PyArray1::from_vec(py, out_vec).reshape(IxDyn(out_shape))?;
                 Ok(py_out.into_any().unbind())
             } else {
-                let mut out_vec = vec![0.0_f32; total_out];
+                let mut out_vec = try_vec_filled_py(0.0_f32, total_out, "interp_to_isentropic_nd")?;
                 dispatch_compute(
                     py,
                     data_view,
@@ -479,7 +488,8 @@ where
                             out_sl,
                         )?;
                     } else {
-                        let mut tmp = vec![0.0_f64; total_out];
+                        let mut tmp =
+                            try_vec_filled_py(0.0_f64, total_out, "interp_to_isentropic_nd")?;
                         dispatch_compute(
                             py,
                             data_view,
@@ -517,7 +527,8 @@ where
                             out_sl,
                         )?;
                     } else {
-                        let mut tmp = vec![0.0_f32; total_out];
+                        let mut tmp =
+                            try_vec_filled_py(0.0_f32, total_out, "interp_to_isentropic_nd")?;
                         dispatch_compute(
                             py,
                             data_view,
@@ -591,8 +602,18 @@ fn dinterp_to_isentropic_corder_into<'py>(
     let p_sl = p_seq.as_slice();
     let theta_sl = theta_seq.as_slice();
 
-    let in_expected = nouter_u * nlev_u * ninner_u;
-    let out_expected = nouter_u * theta_sl.len() * ninner_u;
+    let in_expected = checked_mul_dims3(
+        nouter_u,
+        nlev_u,
+        ninner_u,
+        "dinterp_to_isentropic_corder_into",
+    )?;
+    let out_expected = checked_mul_dims3(
+        nouter_u,
+        theta_sl.len(),
+        ninner_u,
+        "dinterp_to_isentropic_corder_into",
+    )?;
     if d_sl.len() != in_expected || t_sl.len() != in_expected || p_sl.len() != in_expected {
         return Err(PyValueError::new_err(
             "input flat buffers must have length nouter*nlev*ninner",
@@ -604,7 +625,9 @@ fn dinterp_to_isentropic_corder_into<'py>(
         ));
     }
 
-    let work = nouter_u * ninner_u * (nlev_u + theta_sl.len());
+    let work = nouter_u
+        .saturating_mul(ninner_u)
+        .saturating_mul(nlev_u.saturating_add(theta_sl.len()));
     maybe_detach(py, work, || {
         rs_dinterp_to_isentropic_corder_into(
             d_sl, t_sl, p_sl, theta_sl, out_sl, p0, kappa, spvl, kxtrp, nouter_u, nlev_u, ninner_u,

@@ -22,7 +22,7 @@ use skyborn_stats::mann_kendall::{
     Series1D, Tensor3D,
 };
 
-use crate::array_utils::pack_2d_f_order;
+use crate::array_utils::{checked_mul_dims, pack_2d_f_order, try_vec_filled_py};
 use crate::maybe_detach;
 
 fn mk_err(err: MannKendallError) -> PyErr {
@@ -60,8 +60,9 @@ impl<'py> F64MatF<'py> {
     }
 }
 
-fn pack_2d_c_to_f_tiled(src: &[f64], rows: usize, cols: usize) -> Vec<f64> {
-    let mut out = vec![0.0_f64; rows * cols];
+fn pack_2d_c_to_f_tiled(src: &[f64], rows: usize, cols: usize) -> PyResult<Vec<f64>> {
+    let total = checked_mul_dims(rows, cols, "pack_2d_c_to_f_tiled")?;
+    let mut out = try_vec_filled_py(0.0_f64, total, "pack_2d_c_to_f_tiled")?;
     const TILE: usize = 32;
     let mut r0 = 0;
     while r0 < rows {
@@ -79,7 +80,7 @@ fn pack_2d_c_to_f_tiled(src: &[f64], rows: usize, cols: usize) -> Vec<f64> {
         }
         r0 += TILE;
     }
-    out
+    Ok(out)
 }
 
 fn extract_f64_2d_f<'py>(
@@ -101,14 +102,14 @@ fn extract_f64_2d_f<'py>(
         if arr.is_c_contiguous() {
             if let Ok(sl) = arr.as_slice() {
                 return Ok(F64MatF::Owned {
-                    buf: pack_2d_c_to_f_tiled(sl, shape.0, shape.1),
+                    buf: pack_2d_c_to_f_tiled(sl, shape.0, shape.1)?,
                     shape,
                 });
             }
         }
         let view = arr.as_array();
         return Ok(F64MatF::Owned {
-            buf: pack_2d_f_order(&view),
+            buf: pack_2d_f_order(&view)?,
             shape,
         });
     }
@@ -116,7 +117,7 @@ fn extract_f64_2d_f<'py>(
         let view = arr32.as_array();
         let shape = (view.shape()[0], view.shape()[1]);
         return Ok(F64MatF::Owned {
-            buf: pack_2d_f_order(&view),
+            buf: pack_2d_f_order(&view)?,
             shape,
         });
     }
@@ -142,7 +143,7 @@ fn extract_f64_2d_f<'py>(
     }
     let view = arr.as_array();
     Ok(F64MatF::Owned {
-        buf: pack_2d_f_order(&view),
+        buf: pack_2d_f_order(&view)?,
         shape,
     })
 }

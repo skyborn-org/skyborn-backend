@@ -90,7 +90,7 @@ fn extract_f64_2d<'py>(
         }
         let view = arr.as_array();
         return Ok(F64Mat2D::OwnedF {
-            buf: pack_2d_f_order(&view),
+            buf: pack_2d_f_order(&view)?,
             shape,
         });
     }
@@ -98,7 +98,7 @@ fn extract_f64_2d<'py>(
         let view = arr32.as_array();
         let shape = (view.shape()[0], view.shape()[1]);
         return Ok(F64Mat2D::OwnedF {
-            buf: pack_2d_f_order(&view),
+            buf: pack_2d_f_order(&view)?,
             shape,
         });
     }
@@ -115,7 +115,7 @@ fn extract_f64_2d<'py>(
     let view = arr.as_array();
     let shape = (view.shape()[0], view.shape()[1]);
     Ok(F64Mat2D::OwnedF {
-        buf: pack_2d_f_order(&view),
+        buf: pack_2d_f_order(&view)?,
         shape,
     })
 }

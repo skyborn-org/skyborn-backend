@@ -15,7 +15,9 @@ use skyborn_stats::lanczos::{
     compute_lanczos_weights as rs_weights, LanczosBoundary, LanczosError, MAX_LANCZOS_WINDOW,
 };
 
-use crate::array_utils::ptr_uninit_mut;
+use crate::array_utils::{
+    checked_mul_dims, checked_mul_dims3, ptr_uninit_mut, try_vec_with_capacity_py,
+};
 use crate::{borrow_1d_slice, maybe_detach};
 
 #[pyfunction]
@@ -68,7 +70,9 @@ fn apply_filter_1d<'py>(
         let u = ptr_uninit_mut(out.data(), n);
         (out, u)
     };
-    maybe_detach(py, n * w.len(), || rs_apply_1d_uninit(&d, &w, out_uninit));
+    maybe_detach(py, n.saturating_mul(w.len()), || {
+        rs_apply_1d_uninit(&d, &w, out_uninit)
+    });
     Ok(py_out.unbind())
 }
 
@@ -94,7 +98,7 @@ fn apply_filter_1d_periodic<'py>(
         let u = ptr_uninit_mut(out.data(), n);
         (out, u)
     };
-    maybe_detach(py, n * w.len(), || {
+    maybe_detach(py, n.saturating_mul(w.len()), || {
         rs_apply_1d_periodic_uninit(&d, &w, out_uninit)
     });
     Ok(py_out.unbind())
@@ -119,28 +123,29 @@ fn apply_filter_1d_batch<'py>(
     let view = data.as_array();
     let (nseries, n) = (view.shape()[0], view.shape()[1]);
     let w = borrow_1d_slice(&weights)?;
-    let total = nseries * n;
+    let total = checked_mul_dims(nseries, n, "apply_filter_1d_batch")?;
+    let packed_owned;
+    let d_slice: &[f64] = if let Some(s) = view.as_slice() {
+        s
+    } else {
+        let mut packed = try_vec_with_capacity_py(total, "apply_filter_1d_batch")?;
+        for row in 0..nseries {
+            for col in 0..n {
+                packed.push(view[[row, col]]);
+            }
+        }
+        packed_owned = packed;
+        &packed_owned
+    };
     // SAFETY: `py_out` is uniquely owned with `total` elements initialized by `rs_apply_1d_batch_uninit`.
     let (py_out, out_uninit) = unsafe {
         let out = PyArray2::<f64>::new(py, [nseries, n], false);
         let u = ptr_uninit_mut(out.data(), total);
         (out, u)
     };
-    if let Some(d_slice) = view.as_slice() {
-        maybe_detach(py, total.saturating_mul(w.len()), || {
-            rs_apply_1d_batch_uninit(d_slice, nseries, n, &w, periodic, out_uninit);
-        });
-    } else {
-        let mut packed = Vec::with_capacity(total);
-        for row in 0..nseries {
-            for col in 0..n {
-                packed.push(view[[row, col]]);
-            }
-        }
-        maybe_detach(py, total.saturating_mul(w.len()), || {
-            rs_apply_1d_batch_uninit(&packed, nseries, n, &w, periodic, out_uninit);
-        });
-    }
+    maybe_detach(py, total.saturating_mul(w.len()), || {
+        rs_apply_1d_batch_uninit(d_slice, nseries, n, &w, periodic, out_uninit);
+    });
     Ok(py_out.unbind())
 }
 
@@ -179,46 +184,38 @@ fn apply_filter_1d_batch_skipna<'py>(
     let view = data.as_array();
     let (nseries, n) = (view.shape()[0], view.shape()[1]);
     let w = borrow_1d_slice(&weights)?;
-    let total = nseries * n;
+    let total = checked_mul_dims(nseries, n, "apply_filter_1d_batch_skipna")?;
+    let packed_owned;
+    let d_slice: &[f64] = if let Some(s) = view.as_slice() {
+        s
+    } else {
+        let mut packed = try_vec_with_capacity_py(total, "apply_filter_1d_batch_skipna")?;
+        for row in 0..nseries {
+            for col in 0..n {
+                packed.push(view[[row, col]]);
+            }
+        }
+        packed_owned = packed;
+        &packed_owned
+    };
     // SAFETY: `py_out` is uniquely owned with `total` elements initialized by `rs_apply_1d_batch_skipna_uninit`.
     let (py_out, out_uninit) = unsafe {
         let out = PyArray2::<f64>::new(py, [nseries, n], false);
         let u = ptr_uninit_mut(out.data(), total);
         (out, u)
     };
-    if let Some(d_slice) = view.as_slice() {
-        maybe_detach(py, total.saturating_mul(w.len()), || {
-            rs_apply_1d_batch_skipna_uninit(
-                d_slice,
-                nseries,
-                n,
-                &w,
-                boundary_mode,
-                fill_value,
-                min_periods_usize,
-                out_uninit,
-            );
-        });
-    } else {
-        let mut packed = Vec::with_capacity(total);
-        for row in 0..nseries {
-            for col in 0..n {
-                packed.push(view[[row, col]]);
-            }
-        }
-        maybe_detach(py, total.saturating_mul(w.len()), || {
-            rs_apply_1d_batch_skipna_uninit(
-                &packed,
-                nseries,
-                n,
-                &w,
-                boundary_mode,
-                fill_value,
-                min_periods_usize,
-                out_uninit,
-            );
-        });
-    }
+    maybe_detach(py, total.saturating_mul(w.len()), || {
+        rs_apply_1d_batch_skipna_uninit(
+            d_slice,
+            nseries,
+            n,
+            &w,
+            boundary_mode,
+            fill_value,
+            min_periods_usize,
+            out_uninit,
+        );
+    });
     Ok(py_out.unbind())
 }
 
@@ -238,8 +235,8 @@ fn apply_filter_2d<'py>(
     let (ny, nx) = (v.shape()[0], v.shape()[1]);
     let wy = borrow_1d_slice(&weights_y)?;
     let wx = borrow_1d_slice(&weights_x)?;
-    let total = ny * nx;
-    let work = total * (wy.len() + wx.len());
+    let total = checked_mul_dims(ny, nx, "apply_filter_2d")?;
+    let work = total.saturating_mul(wy.len().saturating_add(wx.len()));
 
     if let Some(c_sl) = v.as_slice() {
         // SAFETY: `py_out` is uniquely owned with `total` elements initialized by `apply_filter_2d_c_uninit`.
@@ -264,7 +261,7 @@ fn apply_filter_2d<'py>(
         });
         Ok(py_out.unbind())
     } else {
-        let mut packed = Vec::with_capacity(total);
+        let mut packed = try_vec_with_capacity_py(total, "apply_filter_2d")?;
         for i in 0..ny {
             for j in 0..nx {
                 packed.push(v[[i, j]]);
@@ -304,8 +301,8 @@ fn apply_filter_3d<'py>(
     let wz = borrow_1d_slice(&weights_z)?;
     let wy = borrow_1d_slice(&weights_y)?;
     let wx = borrow_1d_slice(&weights_x)?;
-    let total = nz * ny * nx;
-    let work = total * (wz.len() + wy.len() + wx.len());
+    let total = checked_mul_dims3(nz, ny, nx, "apply_filter_3d")?;
+    let work = total.saturating_mul(wz.len().saturating_add(wy.len()).saturating_add(wx.len()));
 
     if let Some(c_sl) = v.as_slice() {
         // SAFETY: `py_out` is uniquely owned with `total` elements initialized by `apply_filter_3d_c_uninit`.
@@ -330,7 +327,7 @@ fn apply_filter_3d<'py>(
         });
         Ok(py_out.unbind())
     } else {
-        let mut packed = Vec::with_capacity(total);
+        let mut packed = try_vec_with_capacity_py(total, "apply_filter_3d")?;
         for k in 0..nz {
             for i in 0..ny {
                 for j in 0..nx {

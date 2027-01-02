@@ -24,6 +24,10 @@ use skyborn_gridfill::{
     FillMethod, GridFillFloat, GridFillInfo, GridFillOptions, InitMode, MaxIterSpec, ToleranceSpec,
 };
 
+use crate::array_utils::{
+    checked_mul_dims, checked_shape_product, copy_iter_to_vec, try_vec_filled_py,
+    try_vec_with_capacity_py,
+};
 use crate::{borrow_1d_slice, detach_with_workers, maybe_detach, PAR_WORK_THRESHOLD};
 
 const DEFAULT_SCREENED_LENGTH_RAD: f64 = 2_000_000.0 / 6_371_220.0;
@@ -205,7 +209,13 @@ fn borrow_mask_dyn<'py>(
     if m_arr.is_c_contiguous() {
         Ok(Some(Cow::Borrowed(m_arr.as_slice()?)))
     } else {
-        Ok(Some(Cow::Owned(m_arr.as_array().iter().copied().collect())))
+        let len = checked_shape_product(m_shape, "gridfill mask")?;
+        let view = m_arr.as_array();
+        Ok(Some(Cow::Owned(copy_iter_to_vec(
+            view.iter().copied(),
+            len,
+            "gridfill mask",
+        )?)))
     }
 }
 
@@ -374,7 +384,7 @@ fn return_fill_result(
     tol: ToleranceSpec,
 ) -> PyResult<Py<PyAny>> {
     if return_info {
-        let mut dicts = Vec::with_capacity(infos.len());
+        let mut dicts = try_vec_with_capacity_py(infos.len(), "gridfill return_info")?;
         for info in &infos {
             dicts.push(info_to_pydict(py, info)?);
         }
@@ -464,7 +474,10 @@ fn poisson_fill_grids<'py>(
             m_raw_strides[1] / item_m,
             m_raw_strides[2] / item_m,
         ];
-        let work = (ngrid * nlat * nlon).saturating_mul(itermax.min(100) as usize);
+        let work = ngrid
+            .saturating_mul(nlat)
+            .saturating_mul(nlon)
+            .saturating_mul(itermax.min(100) as usize);
         if work >= PAR_WORK_THRESHOLD {
             let mut g_owned = copy_slice_to_vec(grids.as_slice()?)?;
             let m_owned = copy_slice_to_vec(masks.as_slice()?)?;
@@ -501,11 +514,12 @@ fn poisson_fill_grids<'py>(
     } else {
         // Non-contiguous/strided `grids` (e.g. Fortran order or `rollaxis` view): pack into `(ngrid, nlat, nlon)` planes,
         // solve in parallel without GIL, then write updated missing cells back.
-        let plane = nlat * nlon;
+        let plane = checked_mul_dims(nlat, nlon, "poisson_fill_grids")?;
+        let total = checked_mul_dims(ngrid, plane, "poisson_fill_grids")?;
         let g_view = grids.as_array();
         let m_view = masks.as_array();
-        let mut packed_g = Vec::with_capacity(ngrid * plane);
-        let mut packed_m = Vec::with_capacity(ngrid * plane);
+        let mut packed_g = try_vec_with_capacity_py(total, "poisson_fill_grids")?;
+        let mut packed_m = try_vec_with_capacity_py(total, "poisson_fill_grids")?;
         for k in 0..ngrid {
             for i in 0..nlat {
                 for j in 0..nlon {
@@ -514,12 +528,12 @@ fn poisson_fill_grids<'py>(
                 }
             }
         }
-        let work = (ngrid * plane) * (itermax.min(100) as usize);
-        let res = maybe_detach(py, work, || {
+        let work = total.saturating_mul(itermax.min(100) as usize);
+        let mut ni = try_vec_filled_py(0_u32, ngrid, "poisson_fill_grids")?;
+        let mut rm = try_vec_filled_py(0.0_f64, ngrid, "poisson_fill_grids")?;
+        maybe_detach(py, work, || {
             use skyborn_core::parallel::{par_try_for_each_index, DisjointChunksMut};
-            let mut ni = vec![0_u32; ngrid];
-            let mut rm = vec![0.0_f64; ngrid];
-            if ngrid >= 2 && ngrid * plane >= PAR_WORK_THRESHOLD {
+            if ngrid >= 2 && total >= PAR_WORK_THRESHOLD {
                 let gp_ch = DisjointChunksMut::new(&mut packed_g, plane);
                 let ni_ch = DisjointChunksMut::new(&mut ni, 1);
                 let rm_ch = DisjointChunksMut::new(&mut rm, 1);
@@ -554,7 +568,7 @@ fn poisson_fill_grids<'py>(
                     rm[k] = rs;
                 }
             }
-            Ok::<_, PyErr>((ni, rm))
+            Ok::<_, PyErr>(())
         })?;
         let mut g_mut = grids.as_array_mut();
         for k in 0..ngrid {
@@ -568,7 +582,7 @@ fn poisson_fill_grids<'py>(
                 }
             }
         }
-        res
+        (ni, rm)
     };
 
     Ok((
@@ -586,7 +600,7 @@ fn split_leading_spatial(shape: &[usize], op: &str) -> PyResult<(usize, usize, u
     }
     let nlat = shape[shape.len() - 2];
     let nlon = shape[shape.len() - 1];
-    let nt: usize = shape[..shape.len() - 2].iter().product();
+    let nt = checked_shape_product(&shape[..shape.len() - 2], op)?;
     Ok((nt, nlat, nlon))
 }
 
@@ -597,7 +611,7 @@ fn split_leading_reduced(shape: &[usize], npoints: usize, op: &str) -> PyResult<
             shape
         )));
     }
-    Ok(shape[..shape.len() - 1].iter().product())
+    checked_shape_product(&shape[..shape.len() - 1], op)
 }
 
 fn poisson_fill_corder_typed<'py, T: numpy::Element + GridFillFloat>(
@@ -908,9 +922,11 @@ fn spherical_poisson_fill_uv<'py>(
 
 fn parse_pl(pl: PyReadonlyArray1<'_, i64>) -> PyResult<Vec<usize>> {
     let raw = borrow_1d_slice(&pl)?;
-    raw.iter()
-        .map(|&v| usize::try_from(v).map_err(|_| PyValueError::new_err("pl entries must be >= 0")))
-        .collect()
+    let mut out = try_vec_with_capacity_py(raw.len(), "parse_pl")?;
+    for &v in raw.iter() {
+        out.push(usize::try_from(v).map_err(|_| PyValueError::new_err("pl entries must be >= 0"))?);
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1202,11 +1218,13 @@ impl SphericalPlan {
     ) -> PyResult<Self> {
         let shape = mask.shape();
         let (nlat, nlon) = (shape[0], shape[1]);
-        let colat_vec = borrow_1d_f64(&colat_rad)?.into_owned();
+        let colat_vec = cow_into_owned_checked(borrow_1d_f64(&colat_rad)?)?;
         let mask_vec: Vec<i32> = if mask.is_c_contiguous() {
-            mask.as_slice()?.to_vec()
+            copy_slice_to_vec(mask.as_slice()?)?
         } else {
-            mask.as_array().iter().copied().collect()
+            let len = checked_mul_dims(nlat, nlon, "SphericalPlan mask")?;
+            let view = mask.as_array();
+            copy_iter_to_vec(view.iter().copied(), len, "SphericalPlan mask")?
         };
         let inner = detach_with_workers(py, || {
             SphericalGridFillPlan::new(nlat, nlon, &colat_vec, &mask_vec)
@@ -1484,12 +1502,8 @@ impl ReducedPlan {
         mask: PyReadonlyArray1<'_, i32>,
     ) -> PyResult<Self> {
         let pl_vec = parse_pl(pl)?;
-        let colat_vec = borrow_1d_f64(&colat_rad)?.into_owned();
-        let mask_vec: Vec<i32> = if mask.is_c_contiguous() {
-            mask.as_slice()?.to_vec()
-        } else {
-            mask.as_array().iter().copied().collect()
-        };
+        let colat_vec = cow_into_owned_checked(borrow_1d_f64(&colat_rad)?)?;
+        let mask_vec = cow_into_owned_checked(borrow_1d_slice(&mask)?)?;
         let inner = detach_with_workers(py, || {
             ReducedGridFillPlan::new(&pl_vec, &colat_vec, &mask_vec)
         })
