@@ -356,29 +356,27 @@ fn poisson_fill_grids<'py>(
         }
         let work = (ngrid * plane) * (itermax.min(100) as usize);
         let res = maybe_detach(py, work, || {
-            use rayon::prelude::*;
+            use skyborn_core::parallel::{par_try_for_each_index, DisjointChunksMut};
             let mut ni = vec![0_u32; ngrid];
             let mut rm = vec![0.0_f64; ngrid];
             if ngrid >= 2 && ngrid * plane >= PAR_WORK_THRESHOLD {
-                packed_g
-                    .par_chunks_mut(plane)
-                    .zip(packed_m.par_chunks(plane))
-                    .zip(ni.par_iter_mut())
-                    .zip(rm.par_iter_mut())
-                    .try_for_each(|(((gp, mp), n_out), r_out)| {
-                        let (it, rs) = poisson_fill_slice_inplace_with_const(
-                            gp,
-                            mp,
-                            nlat,
-                            nlon,
-                            &opts,
-                            initial_value,
-                        )
-                        .map_err(PyValueError::new_err)?;
-                        *n_out = it;
-                        *r_out = rs;
-                        Ok::<_, PyErr>(())
-                    })?;
+                let gp_ch = DisjointChunksMut::new(&mut packed_g, plane);
+                let ni_ch = DisjointChunksMut::new(&mut ni, 1);
+                let rm_ch = DisjointChunksMut::new(&mut rm, 1);
+                par_try_for_each_index(ngrid, |k| {
+                    let (it, rs) = poisson_fill_slice_inplace_with_const(
+                        gp_ch.take(k),
+                        &packed_m[k * plane..(k + 1) * plane],
+                        nlat,
+                        nlon,
+                        &opts,
+                        initial_value,
+                    )
+                    .map_err(PyValueError::new_err)?;
+                    *ni_ch.take_one(k) = it;
+                    *rm_ch.take_one(k) = rs;
+                    Ok::<_, PyErr>(())
+                })?;
             } else {
                 for k in 0..ngrid {
                     let gp = &mut packed_g[k * plane..(k + 1) * plane];

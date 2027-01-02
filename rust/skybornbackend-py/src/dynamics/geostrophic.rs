@@ -7,7 +7,7 @@ use numpy::{PyArray2, PyArray3, PyArray4, PyArrayMethods, PyUntypedArrayMethods}
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
-use rayon::prelude::*;
+use skyborn_core::parallel::{par_for_each_index, DisjointChunksMut};
 use skyborn_core::BackendFloat;
 use skyborn_dynamics::geostrophic::{
     z2geouv_3d_uninit as rs_z2geouv_3d_uninit, z2geouv_4d_uninit as rs_z2geouv_4d_uninit,
@@ -396,26 +396,27 @@ fn eval_3d_strided<T: BackendFloat>(
         } else if total >= GEOSTROPHIC_PAR_THRESHOLD {
             let slices_per_chunk = (GEOSTROPHIC_PAR_THRESHOLD / slice_len.max(1)).max(1);
             let chunk_elems = slices_per_chunk * slice_len;
-            ug.par_chunks_mut(chunk_elems)
-                .zip(vg.par_chunks_mut(chunk_elems))
-                .enumerate()
-                .for_each(|(chunk_idx, (ug_chunk, vg_chunk))| {
-                    let k_start = chunk_idx * slices_per_chunk;
-                    for (local_k, (ugs, vgs)) in ug_chunk
-                        .chunks_exact_mut(slice_len)
-                        .zip(vg_chunk.chunks_exact_mut(slice_len))
-                        .enumerate()
-                    {
-                        let k = k_start + local_k;
-                        grid.eval_strided_uninit(
-                            |nl, ml| view[[nl, ml, k]].to_f64(),
-                            zmsg,
-                            ugs,
-                            vgs,
-                            false,
-                        );
-                    }
-                });
+            let ug_ch = DisjointChunksMut::new(ug, chunk_elems);
+            let vg_ch = DisjointChunksMut::new(vg, chunk_elems);
+            par_for_each_index(ug_ch.len(), &|chunk_idx| {
+                let ug_chunk = ug_ch.take(chunk_idx);
+                let vg_chunk = vg_ch.take(chunk_idx);
+                let k_start = chunk_idx * slices_per_chunk;
+                for (local_k, (ugs, vgs)) in ug_chunk
+                    .chunks_exact_mut(slice_len)
+                    .zip(vg_chunk.chunks_exact_mut(slice_len))
+                    .enumerate()
+                {
+                    let k = k_start + local_k;
+                    grid.eval_strided_uninit(
+                        |nl, ml| view[[nl, ml, k]].to_f64(),
+                        zmsg,
+                        ugs,
+                        vgs,
+                        false,
+                    );
+                }
+            });
         } else {
             for (k, (ugs, vgs)) in ug
                 .chunks_exact_mut(slice_len)
@@ -464,28 +465,29 @@ fn eval_4d_strided<T: BackendFloat>(
         } else if total >= GEOSTROPHIC_PAR_THRESHOLD {
             let slices_per_chunk = (GEOSTROPHIC_PAR_THRESHOLD / slice_len.max(1)).max(1);
             let chunk_elems = slices_per_chunk * slice_len;
-            ug.par_chunks_mut(chunk_elems)
-                .zip(vg.par_chunks_mut(chunk_elems))
-                .enumerate()
-                .for_each(|(chunk_idx, (ug_chunk, vg_chunk))| {
-                    let s_start = chunk_idx * slices_per_chunk;
-                    for (local_s, (ugs, vgs)) in ug_chunk
-                        .chunks_exact_mut(slice_len)
-                        .zip(vg_chunk.chunks_exact_mut(slice_len))
-                        .enumerate()
-                    {
-                        let s = s_start + local_s;
-                        let k = s % n3rd;
-                        let t = s / n3rd;
-                        grid.eval_strided_uninit(
-                            |nl, ml| view[[nl, ml, k, t]].to_f64(),
-                            zmsg,
-                            ugs,
-                            vgs,
-                            false,
-                        );
-                    }
-                });
+            let ug_ch = DisjointChunksMut::new(ug, chunk_elems);
+            let vg_ch = DisjointChunksMut::new(vg, chunk_elems);
+            par_for_each_index(ug_ch.len(), &|chunk_idx| {
+                let ug_chunk = ug_ch.take(chunk_idx);
+                let vg_chunk = vg_ch.take(chunk_idx);
+                let s_start = chunk_idx * slices_per_chunk;
+                for (local_s, (ugs, vgs)) in ug_chunk
+                    .chunks_exact_mut(slice_len)
+                    .zip(vg_chunk.chunks_exact_mut(slice_len))
+                    .enumerate()
+                {
+                    let s = s_start + local_s;
+                    let k = s % n3rd;
+                    let t = s / n3rd;
+                    grid.eval_strided_uninit(
+                        |nl, ml| view[[nl, ml, k, t]].to_f64(),
+                        zmsg,
+                        ugs,
+                        vgs,
+                        false,
+                    );
+                }
+            });
         } else {
             for (s, (ugs, vgs)) in ug
                 .chunks_exact_mut(slice_len)

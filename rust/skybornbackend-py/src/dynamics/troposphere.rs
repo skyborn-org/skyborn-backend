@@ -9,7 +9,7 @@ use numpy::{
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use rayon::prelude::*;
+use skyborn_core::parallel::{par_for_each_init, DisjointChunksMut};
 use skyborn_core::BackendFloat;
 use skyborn_dynamics::troposphere::{
     is_missing_value, tropopause_grid_2d_c_order_uninit as rs_tropopause_grid_2d_c_order_uninit,
@@ -97,27 +97,31 @@ fn run_2d_strided<T: BackendFloat>(
 
         if total >= TROPOPAUSE_PAR_THRESHOLD && nspatial >= 2 {
             let chunk_pts = (TROPOPAUSE_PAR_THRESHOLD / nlev.max(1)).clamp(1, nspatial);
-            ptrop_hpa
-                .par_chunks_mut(chunk_pts)
-                .zip(htrop_m.par_chunks_mut(chunk_pts))
-                .zip(itrop.par_chunks_mut(chunk_pts))
-                .zip(lapse_rate.par_chunks_mut(chunk_pts))
-                .zip(success.par_chunks_mut(chunk_pts))
-                .enumerate()
-                .for_each_init(
-                    || TropopauseScratch::with_capacity(nlev),
-                    |scratch, (chunk_idx, ((((p_c, h_c), i_c), l_c), s_c))| {
-                        let start = chunk_idx * chunk_pts;
-                        for local in 0..p_c.len() {
-                            let res = eval_i(start + local, scratch);
-                            p_c[local].write(res.ptrop_hpa);
-                            h_c[local].write(res.htrop_m);
-                            i_c[local].write(res.itrop);
-                            l_c[local].write(res.lapse_rate);
-                            s_c[local].write(res.success);
-                        }
-                    },
-                );
+            let p_ch = DisjointChunksMut::new(ptrop_hpa, chunk_pts);
+            let h_ch = DisjointChunksMut::new(htrop_m, chunk_pts);
+            let i_ch = DisjointChunksMut::new(itrop, chunk_pts);
+            let l_ch = DisjointChunksMut::new(lapse_rate, chunk_pts);
+            let s_ch = DisjointChunksMut::new(success, chunk_pts);
+            par_for_each_init(
+                p_ch.len(),
+                || TropopauseScratch::with_capacity(nlev),
+                |scratch, chunk_idx| {
+                    let p_c = p_ch.take(chunk_idx);
+                    let h_c = h_ch.take(chunk_idx);
+                    let i_c = i_ch.take(chunk_idx);
+                    let l_c = l_ch.take(chunk_idx);
+                    let s_c = s_ch.take(chunk_idx);
+                    let start = chunk_idx * chunk_pts;
+                    for local in 0..p_c.len() {
+                        let res = eval_i(start + local, scratch);
+                        p_c[local].write(res.ptrop_hpa);
+                        h_c[local].write(res.htrop_m);
+                        i_c[local].write(res.itrop);
+                        l_c[local].write(res.lapse_rate);
+                        s_c[local].write(res.success);
+                    }
+                },
+            );
         } else {
             let mut scratch = TropopauseScratch::with_capacity(nlev);
             for i in 0..nspatial {
@@ -182,27 +186,31 @@ fn run_3d_impl<F>(
 
         if total >= TROPOPAUSE_PAR_THRESHOLD && nspatial >= 2 {
             let chunk_pts = (TROPOPAUSE_PAR_THRESHOLD / nlev.max(1)).clamp(1, nspatial);
-            ptrop_hpa
-                .par_chunks_mut(chunk_pts)
-                .zip(htrop_m.par_chunks_mut(chunk_pts))
-                .zip(itrop.par_chunks_mut(chunk_pts))
-                .zip(lapse_rate.par_chunks_mut(chunk_pts))
-                .zip(success_f.par_chunks_mut(chunk_pts))
-                .enumerate()
-                .for_each_init(
-                    || TropopauseScratch::with_capacity(nlev),
-                    |scratch, (chunk_idx, ((((p_c, h_c), i_c), l_c), s_c))| {
-                        let start = chunk_idx * chunk_pts;
-                        for local in 0..p_c.len() {
-                            let res = eval_flat(start + local, scratch);
-                            p_c[local].write(res.ptrop_hpa);
-                            h_c[local].write(res.htrop_m);
-                            i_c[local].write(res.itrop);
-                            l_c[local].write(res.lapse_rate);
-                            s_c[local].write(res.success);
-                        }
-                    },
-                );
+            let p_ch = DisjointChunksMut::new(ptrop_hpa, chunk_pts);
+            let h_ch = DisjointChunksMut::new(htrop_m, chunk_pts);
+            let i_ch = DisjointChunksMut::new(itrop, chunk_pts);
+            let l_ch = DisjointChunksMut::new(lapse_rate, chunk_pts);
+            let s_ch = DisjointChunksMut::new(success_f, chunk_pts);
+            par_for_each_init(
+                p_ch.len(),
+                || TropopauseScratch::with_capacity(nlev),
+                |scratch, chunk_idx| {
+                    let p_c = p_ch.take(chunk_idx);
+                    let h_c = h_ch.take(chunk_idx);
+                    let i_c = i_ch.take(chunk_idx);
+                    let l_c = l_ch.take(chunk_idx);
+                    let s_c = s_ch.take(chunk_idx);
+                    let start = chunk_idx * chunk_pts;
+                    for local in 0..p_c.len() {
+                        let res = eval_flat(start + local, scratch);
+                        p_c[local].write(res.ptrop_hpa);
+                        h_c[local].write(res.htrop_m);
+                        i_c[local].write(res.itrop);
+                        l_c[local].write(res.lapse_rate);
+                        s_c[local].write(res.success);
+                    }
+                },
+            );
         } else {
             let mut scratch = TropopauseScratch::with_capacity(nlev);
             for flat in 0..nspatial {
@@ -270,27 +278,31 @@ fn run_4d_impl<F>(
 
         if total >= TROPOPAUSE_PAR_THRESHOLD && total_out >= 2 {
             let chunk_pts = (TROPOPAUSE_PAR_THRESHOLD / nlev.max(1)).clamp(1, total_out);
-            ptrop_hpa
-                .par_chunks_mut(chunk_pts)
-                .zip(htrop_m.par_chunks_mut(chunk_pts))
-                .zip(itrop.par_chunks_mut(chunk_pts))
-                .zip(lapse_rate.par_chunks_mut(chunk_pts))
-                .zip(success_f.par_chunks_mut(chunk_pts))
-                .enumerate()
-                .for_each_init(
-                    || TropopauseScratch::with_capacity(nlev),
-                    |scratch, (chunk_idx, ((((p_c, h_c), i_c), l_c), s_c))| {
-                        let start = chunk_idx * chunk_pts;
-                        for local in 0..p_c.len() {
-                            let res = eval_flat(start + local, scratch);
-                            p_c[local].write(res.ptrop_hpa);
-                            h_c[local].write(res.htrop_m);
-                            i_c[local].write(res.itrop);
-                            l_c[local].write(res.lapse_rate);
-                            s_c[local].write(res.success);
-                        }
-                    },
-                );
+            let p_ch = DisjointChunksMut::new(ptrop_hpa, chunk_pts);
+            let h_ch = DisjointChunksMut::new(htrop_m, chunk_pts);
+            let i_ch = DisjointChunksMut::new(itrop, chunk_pts);
+            let l_ch = DisjointChunksMut::new(lapse_rate, chunk_pts);
+            let s_ch = DisjointChunksMut::new(success_f, chunk_pts);
+            par_for_each_init(
+                p_ch.len(),
+                || TropopauseScratch::with_capacity(nlev),
+                |scratch, chunk_idx| {
+                    let p_c = p_ch.take(chunk_idx);
+                    let h_c = h_ch.take(chunk_idx);
+                    let i_c = i_ch.take(chunk_idx);
+                    let l_c = l_ch.take(chunk_idx);
+                    let s_c = s_ch.take(chunk_idx);
+                    let start = chunk_idx * chunk_pts;
+                    for local in 0..p_c.len() {
+                        let res = eval_flat(start + local, scratch);
+                        p_c[local].write(res.ptrop_hpa);
+                        h_c[local].write(res.htrop_m);
+                        i_c[local].write(res.itrop);
+                        l_c[local].write(res.lapse_rate);
+                        s_c[local].write(res.success);
+                    }
+                },
+            );
         } else {
             let mut scratch = TropopauseScratch::with_capacity(nlev);
             for flat in 0..total_out {
@@ -893,27 +905,31 @@ fn run_c_order_nd_typed<T: BackendFloat + numpy::Element>(
 
         if total >= TROPOPAUSE_PAR_THRESHOLD && out_len >= 2 {
             let chunk_pts = (TROPOPAUSE_PAR_THRESHOLD / nlev.max(1)).clamp(1, out_len);
-            p_raw
-                .par_chunks_mut(chunk_pts)
-                .zip(h_raw.par_chunks_mut(chunk_pts))
-                .zip(i_raw.par_chunks_mut(chunk_pts))
-                .zip(l_raw.par_chunks_mut(chunk_pts))
-                .zip(s_raw.par_chunks_mut(chunk_pts))
-                .enumerate()
-                .for_each_init(
-                    || (TropopauseScratch::with_capacity(nlev), vec![0usize; ndim]),
-                    |(scratch, idx), (chunk_idx, ((((p_c, h_c), i_c), l_c), s_c))| {
-                        let start = chunk_idx * chunk_pts;
-                        for local in 0..p_c.len() {
-                            let res = eval_flat(start + local, scratch, idx);
-                            p_c[local].write(res.ptrop_hpa);
-                            h_c[local].write(res.htrop_m);
-                            i_c[local].write(res.itrop);
-                            l_c[local].write(res.lapse_rate);
-                            s_c[local].write(res.success);
-                        }
-                    },
-                );
+            let p_ch = DisjointChunksMut::new(p_raw, chunk_pts);
+            let h_ch = DisjointChunksMut::new(h_raw, chunk_pts);
+            let i_ch = DisjointChunksMut::new(i_raw, chunk_pts);
+            let l_ch = DisjointChunksMut::new(l_raw, chunk_pts);
+            let s_ch = DisjointChunksMut::new(s_raw, chunk_pts);
+            par_for_each_init(
+                p_ch.len(),
+                || (TropopauseScratch::with_capacity(nlev), vec![0usize; ndim]),
+                |(scratch, idx), chunk_idx| {
+                    let p_c = p_ch.take(chunk_idx);
+                    let h_c = h_ch.take(chunk_idx);
+                    let i_c = i_ch.take(chunk_idx);
+                    let l_c = l_ch.take(chunk_idx);
+                    let s_c = s_ch.take(chunk_idx);
+                    let start = chunk_idx * chunk_pts;
+                    for local in 0..p_c.len() {
+                        let res = eval_flat(start + local, scratch, idx);
+                        p_c[local].write(res.ptrop_hpa);
+                        h_c[local].write(res.htrop_m);
+                        i_c[local].write(res.itrop);
+                        l_c[local].write(res.lapse_rate);
+                        s_c[local].write(res.success);
+                    }
+                },
+            );
         } else {
             let mut scratch = TropopauseScratch::with_capacity(nlev);
             let mut idx = vec![0usize; ndim];

@@ -8,10 +8,10 @@
 //!   and `NaN` / custom `spvl` missing-value handling.
 
 use crate::int2p::MissingSpec;
-use rayon::prelude::*;
 use skyborn_core::fast_math::{
     fast_exp_f64_hp, fast_exp_f64_hp_x8, fast_ln_f64_hp, fast_ln_f64_hp_x4,
 };
+use skyborn_core::parallel::{par_for_each_init, DisjointChunksMut};
 use skyborn_core::{BackendFloat, PAR_WORK_THRESHOLD};
 use std::cmp::Ordering;
 
@@ -555,37 +555,39 @@ pub fn dinterp_to_isentropic_corder_into(
     let out_plane = ntheta * ninner;
 
     if par && ninner == 1 {
-        data_flat
-            .par_chunks(nlev)
-            .zip(temp_flat.par_chunks(nlev))
-            .zip(pressure_flat.par_chunks(nlev))
-            .zip(output_flat.par_chunks_mut(ntheta))
-            .for_each_init(
-                || IsentropicScratch::with_capacity(nlev),
-                |scratch, (((d_col, t_col), p_col), out_col)| {
-                    eval_isentropic_column_legacy(
-                        d_col
-                            .iter()
-                            .copied()
-                            .zip(t_col.iter().copied())
-                            .zip(p_col.iter().copied())
-                            .map(|((d, t), p)| (d, t, p)),
-                        theta_levels,
-                        theta_mono,
-                        p0,
-                        kappa,
-                        spvl,
-                        extrap,
-                        scratch,
-                        |k, v| out_col[k] = v,
-                    );
-                },
-            );
+        let out_ch = DisjointChunksMut::new(output_flat, ntheta);
+        par_for_each_init(
+            out_ch.len(),
+            || IsentropicScratch::with_capacity(nlev),
+            |scratch, col_idx| {
+                let d_col = &data_flat[col_idx * nlev..(col_idx + 1) * nlev];
+                let t_col = &temp_flat[col_idx * nlev..(col_idx + 1) * nlev];
+                let p_col = &pressure_flat[col_idx * nlev..(col_idx + 1) * nlev];
+                let out_col = out_ch.take(col_idx);
+                eval_isentropic_column_legacy(
+                    d_col
+                        .iter()
+                        .copied()
+                        .zip(t_col.iter().copied())
+                        .zip(p_col.iter().copied())
+                        .map(|((d, t), p)| (d, t, p)),
+                    theta_levels,
+                    theta_mono,
+                    p0,
+                    kappa,
+                    spvl,
+                    extrap,
+                    scratch,
+                    |k, v| out_col[k] = v,
+                );
+            },
+        );
     } else if ninner >= 4 && par {
         let strips_per_outer = ninner.div_ceil(STRIP_W);
         let total_strips = nouter * strips_per_outer;
         let out_ptr = DisjointMutPtr(output_flat.as_mut_ptr());
-        (0..total_strips).into_par_iter().for_each_init(
+        par_for_each_init(
+            total_strips,
             || IsentropicStripScratch::with_capacity(nlev, ntheta),
             |scratch, strip_id| {
                 let outer = strip_id / strips_per_outer;
@@ -622,37 +624,39 @@ pub fn dinterp_to_isentropic_corder_into(
             },
         );
     } else if par && nouter >= 16 {
-        data_flat
-            .par_chunks(in_plane)
-            .zip(temp_flat.par_chunks(in_plane))
-            .zip(pressure_flat.par_chunks(in_plane))
-            .zip(output_flat.par_chunks_mut(out_plane))
-            .for_each_init(
-                || IsentropicScratch::with_capacity(nlev),
-                |scratch, (((d_slice, t_slice), p_slice), out_slice)| {
-                    for inner in 0..ninner {
-                        eval_isentropic_column_legacy(
-                            (0..nlev).map(|k| {
-                                let idx = k * ninner + inner;
-                                (d_slice[idx], t_slice[idx], p_slice[idx])
-                            }),
-                            theta_levels,
-                            theta_mono,
-                            p0,
-                            kappa,
-                            spvl,
-                            extrap,
-                            scratch,
-                            |k, v| out_slice[k * ninner + inner] = v,
-                        );
-                    }
-                },
-            );
+        let out_ch = DisjointChunksMut::new(output_flat, out_plane);
+        par_for_each_init(
+            out_ch.len(),
+            || IsentropicScratch::with_capacity(nlev),
+            |scratch, o_idx| {
+                let d_slice = &data_flat[o_idx * in_plane..(o_idx + 1) * in_plane];
+                let t_slice = &temp_flat[o_idx * in_plane..(o_idx + 1) * in_plane];
+                let p_slice = &pressure_flat[o_idx * in_plane..(o_idx + 1) * in_plane];
+                let out_slice = out_ch.take(o_idx);
+                for inner in 0..ninner {
+                    eval_isentropic_column_legacy(
+                        (0..nlev).map(|k| {
+                            let idx = k * ninner + inner;
+                            (d_slice[idx], t_slice[idx], p_slice[idx])
+                        }),
+                        theta_levels,
+                        theta_mono,
+                        p0,
+                        kappa,
+                        spvl,
+                        extrap,
+                        scratch,
+                        |k, v| out_slice[k * ninner + inner] = v,
+                    );
+                }
+            },
+        );
     } else if par {
         let out_ptr = DisjointMutPtr(output_flat.as_mut_ptr());
         const TILE: usize = 64;
         let ntiles = total_cols.div_ceil(TILE);
-        (0..ntiles).into_par_iter().for_each_init(
+        par_for_each_init(
+            ntiles,
             || IsentropicScratch::with_capacity(nlev),
             |scratch, tile_idx| {
                 let col_start = tile_idx * TILE;
@@ -802,60 +806,65 @@ where
     let out_plane = ntheta * ninner;
 
     if par && ninner == 1 {
-        data.par_chunks(nlev)
-            .zip(temperature.par_chunks(nlev))
-            .zip(pressure.par_chunks(nlev))
-            .zip(out.par_chunks_mut(ntheta))
-            .for_each_init(
-                || IsentropicScratch::with_capacity(nlev),
-                |scratch, (((d_col, t_col), p_col), out_col)| {
+        let out_ch = DisjointChunksMut::new(out, ntheta);
+        par_for_each_init(
+            out_ch.len(),
+            || IsentropicScratch::with_capacity(nlev),
+            |scratch, col_idx| {
+                let d_col = &data[col_idx * nlev..(col_idx + 1) * nlev];
+                let t_col = &temperature[col_idx * nlev..(col_idx + 1) * nlev];
+                let p_col = &pressure[col_idx * nlev..(col_idx + 1) * nlev];
+                let out_col = out_ch.take(col_idx);
+                interp_isentropic_profile_from_iter(
+                    d_col
+                        .iter()
+                        .copied()
+                        .zip(t_col.iter().copied())
+                        .zip(p_col.iter().copied())
+                        .map(|((d, t), p)| (d, t, p)),
+                    theta_levels,
+                    p0,
+                    kappa,
+                    extrapolate,
+                    missing,
+                    scratch,
+                    |k, v| out_col[k] = v,
+                );
+            },
+        );
+    } else if par && nouter >= 16 {
+        let out_ch = DisjointChunksMut::new(out, out_plane);
+        par_for_each_init(
+            out_ch.len(),
+            || IsentropicScratch::with_capacity(nlev),
+            |scratch, o_idx| {
+                let d_slice = &data[o_idx * in_plane..(o_idx + 1) * in_plane];
+                let t_slice = &temperature[o_idx * in_plane..(o_idx + 1) * in_plane];
+                let p_slice = &pressure[o_idx * in_plane..(o_idx + 1) * in_plane];
+                let out_slice = out_ch.take(o_idx);
+                for inner in 0..ninner {
                     interp_isentropic_profile_from_iter(
-                        d_col
-                            .iter()
-                            .copied()
-                            .zip(t_col.iter().copied())
-                            .zip(p_col.iter().copied())
-                            .map(|((d, t), p)| (d, t, p)),
+                        (0..nlev).map(|k| {
+                            let idx = k * ninner + inner;
+                            (d_slice[idx], t_slice[idx], p_slice[idx])
+                        }),
                         theta_levels,
                         p0,
                         kappa,
                         extrapolate,
                         missing,
                         scratch,
-                        |k, v| out_col[k] = v,
+                        |k, v| out_slice[k * ninner + inner] = v,
                     );
-                },
-            );
-    } else if par && nouter >= 16 {
-        data.par_chunks(in_plane)
-            .zip(temperature.par_chunks(in_plane))
-            .zip(pressure.par_chunks(in_plane))
-            .zip(out.par_chunks_mut(out_plane))
-            .for_each_init(
-                || IsentropicScratch::with_capacity(nlev),
-                |scratch, (((d_slice, t_slice), p_slice), out_slice)| {
-                    for inner in 0..ninner {
-                        interp_isentropic_profile_from_iter(
-                            (0..nlev).map(|k| {
-                                let idx = k * ninner + inner;
-                                (d_slice[idx], t_slice[idx], p_slice[idx])
-                            }),
-                            theta_levels,
-                            p0,
-                            kappa,
-                            extrapolate,
-                            missing,
-                            scratch,
-                            |k, v| out_slice[k * ninner + inner] = v,
-                        );
-                    }
-                },
-            );
+                }
+            },
+        );
     } else if par {
         let out_ptr = DisjointMutPtr(out.as_mut_ptr());
         const TILE: usize = 64;
         let ntiles = total_cols.div_ceil(TILE);
-        (0..ntiles).into_par_iter().for_each_init(
+        par_for_each_init(
+            ntiles,
             || IsentropicScratch::with_capacity(nlev),
             |scratch, tile_idx| {
                 let col_start = tile_idx * TILE;
@@ -1039,12 +1048,38 @@ where
     let out_plane = ntheta * ninner;
 
     if par && ninner == 1 {
-        data.par_chunks(nlev)
-            .zip(temperature.par_chunks(nlev))
-            .zip(out.par_chunks_mut(ntheta))
-            .for_each_init(
-                || IsentropicScratch::with_capacity(nlev),
-                |scratch, ((d_col, t_col), out_col)| {
+        let out_ch = DisjointChunksMut::new(out, ntheta);
+        par_for_each_init(
+            out_ch.len(),
+            || IsentropicScratch::with_capacity(nlev),
+            |scratch, col_idx| {
+                let d_col = &data[col_idx * nlev..(col_idx + 1) * nlev];
+                let t_col = &temperature[col_idx * nlev..(col_idx + 1) * nlev];
+                let out_col = out_ch.take(col_idx);
+                eval_isentropic_1d_pres_col(
+                    &exner_factors,
+                    theta_levels,
+                    theta_mono,
+                    extrapolate,
+                    missing,
+                    out_fill,
+                    scratch,
+                    |k| d_col[k],
+                    |k| t_col[k],
+                    |k, v| out_col[k] = v,
+                );
+            },
+        );
+    } else if par && nouter >= 16 {
+        let out_ch = DisjointChunksMut::new(out, out_plane);
+        par_for_each_init(
+            out_ch.len(),
+            || IsentropicScratch::with_capacity(nlev),
+            |scratch, o_idx| {
+                let d_slice = &data[o_idx * in_plane..(o_idx + 1) * in_plane];
+                let t_slice = &temperature[o_idx * in_plane..(o_idx + 1) * in_plane];
+                let out_slice = out_ch.take(o_idx);
+                for inner in 0..ninner {
                     eval_isentropic_1d_pres_col(
                         &exner_factors,
                         theta_levels,
@@ -1053,40 +1088,19 @@ where
                         missing,
                         out_fill,
                         scratch,
-                        |k| d_col[k],
-                        |k| t_col[k],
-                        |k, v| out_col[k] = v,
+                        |k| d_slice[k * ninner + inner],
+                        |k| t_slice[k * ninner + inner],
+                        |k, v| out_slice[k * ninner + inner] = v,
                     );
-                },
-            );
-    } else if par && nouter >= 16 {
-        data.par_chunks(in_plane)
-            .zip(temperature.par_chunks(in_plane))
-            .zip(out.par_chunks_mut(out_plane))
-            .for_each_init(
-                || IsentropicScratch::with_capacity(nlev),
-                |scratch, ((d_slice, t_slice), out_slice)| {
-                    for inner in 0..ninner {
-                        eval_isentropic_1d_pres_col(
-                            &exner_factors,
-                            theta_levels,
-                            theta_mono,
-                            extrapolate,
-                            missing,
-                            out_fill,
-                            scratch,
-                            |k| d_slice[k * ninner + inner],
-                            |k| t_slice[k * ninner + inner],
-                            |k, v| out_slice[k * ninner + inner] = v,
-                        );
-                    }
-                },
-            );
+                }
+            },
+        );
     } else if par {
         let out_ptr = DisjointMutPtr(out.as_mut_ptr());
         const TILE: usize = 64;
         let ntiles = total_cols.div_ceil(TILE);
-        (0..ntiles).into_par_iter().for_each_init(
+        par_for_each_init(
+            ntiles,
             || IsentropicScratch::with_capacity(nlev),
             |scratch, tile_idx| {
                 let col_start = tile_idx * TILE;

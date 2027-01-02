@@ -1,7 +1,7 @@
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use rayon::prelude::*;
+use skyborn_core::parallel::{current_num_threads, par_for_each_init, DisjointChunksMut};
 use skyborn_core::PAR_WORK_THRESHOLD;
 
 use super::pcmin::{
@@ -346,85 +346,86 @@ fn dispatch_grid_mode<L: GridColumnLayout, const HAS_MISSING: bool, const COMPUT
         return if worst >= 0 { worst } else { 1 };
     }
 
-    let n_threads = rayon::current_num_threads().max(1);
+    let n_threads = current_num_threads();
     let chunk_size = (n_points / (n_threads * 8)).clamp(16, 64);
     let worst_flag = AtomicI32::new(-1);
 
     if let Some(d) = diag {
-        min_pressure
-            .par_chunks_mut(chunk_size)
-            .zip(max_wind.par_chunks_mut(chunk_size))
-            .zip(d.outflow_temp.par_chunks_mut(chunk_size))
-            .zip(d.outflow_level.par_chunks_mut(chunk_size))
-            .zip(d.lnpi.par_chunks_mut(chunk_size))
-            .zip(d.lneff.par_chunks_mut(chunk_size))
-            .zip(d.lndiseq.par_chunks_mut(chunk_size))
-            .enumerate()
-            .for_each_init(
-                || PiScratch::new(precomp.effective_num_points_full),
-                |scratch,
-                 (chunk_idx, ((((((p_c, w_c), t0_c), otl_c), lnpi_c), lneff_c), lndiseq_c))| {
-                    let start = chunk_idx * chunk_size;
-                    let end = start + p_c.len();
-                    let mut chunk_diag = DiagOutSlices {
-                        outflow_temp: t0_c,
-                        outflow_level: otl_c,
-                        lnpi: lnpi_c,
-                        lneff: lneff_c,
-                        lndiseq: lndiseq_c,
-                    };
-                    let local_worst = process_chunk::<L, HAS_MISSING, COMPUTE_DIAG>(
-                        layout,
-                        start,
-                        &sst_in[start..end],
-                        &psl_in[start..end],
-                        precomp,
-                        temp_in,
-                        mixing_ratio_in,
-                        num_levels,
-                        outflow_source_flag,
-                        ckcd_value,
-                        p_c,
-                        w_c,
-                        Some(&mut chunk_diag),
-                        scratch,
-                    );
-                    if local_worst >= 0 {
-                        worst_flag.fetch_max(local_worst, Ordering::Relaxed);
-                    }
-                },
-            );
+        let p_ch = DisjointChunksMut::new(min_pressure, chunk_size);
+        let w_ch = DisjointChunksMut::new(max_wind, chunk_size);
+        let t0_ch = DisjointChunksMut::new(d.outflow_temp, chunk_size);
+        let otl_ch = DisjointChunksMut::new(d.outflow_level, chunk_size);
+        let lnpi_ch = DisjointChunksMut::new(d.lnpi, chunk_size);
+        let lneff_ch = DisjointChunksMut::new(d.lneff, chunk_size);
+        let lndiseq_ch = DisjointChunksMut::new(d.lndiseq, chunk_size);
+        par_for_each_init(
+            p_ch.len(),
+            || PiScratch::new(precomp.effective_num_points_full),
+            |scratch, chunk_idx| {
+                let p_c = p_ch.take(chunk_idx);
+                let w_c = w_ch.take(chunk_idx);
+                let start = chunk_idx * chunk_size;
+                let end = start + p_c.len();
+                let mut chunk_diag = DiagOutSlices {
+                    outflow_temp: t0_ch.take(chunk_idx),
+                    outflow_level: otl_ch.take(chunk_idx),
+                    lnpi: lnpi_ch.take(chunk_idx),
+                    lneff: lneff_ch.take(chunk_idx),
+                    lndiseq: lndiseq_ch.take(chunk_idx),
+                };
+                let local_worst = process_chunk::<L, HAS_MISSING, COMPUTE_DIAG>(
+                    layout,
+                    start,
+                    &sst_in[start..end],
+                    &psl_in[start..end],
+                    precomp,
+                    temp_in,
+                    mixing_ratio_in,
+                    num_levels,
+                    outflow_source_flag,
+                    ckcd_value,
+                    p_c,
+                    w_c,
+                    Some(&mut chunk_diag),
+                    scratch,
+                );
+                if local_worst >= 0 {
+                    worst_flag.fetch_max(local_worst, Ordering::Relaxed);
+                }
+            },
+        );
     } else {
-        min_pressure
-            .par_chunks_mut(chunk_size)
-            .zip(max_wind.par_chunks_mut(chunk_size))
-            .enumerate()
-            .for_each_init(
-                || PiScratch::new(precomp.effective_num_points_full),
-                |scratch, (chunk_idx, (p_c, w_c))| {
-                    let start = chunk_idx * chunk_size;
-                    let end = start + p_c.len();
-                    let local_worst = process_chunk::<L, HAS_MISSING, COMPUTE_DIAG>(
-                        layout,
-                        start,
-                        &sst_in[start..end],
-                        &psl_in[start..end],
-                        precomp,
-                        temp_in,
-                        mixing_ratio_in,
-                        num_levels,
-                        outflow_source_flag,
-                        ckcd_value,
-                        p_c,
-                        w_c,
-                        None,
-                        scratch,
-                    );
-                    if local_worst >= 0 {
-                        worst_flag.fetch_max(local_worst, Ordering::Relaxed);
-                    }
-                },
-            );
+        let p_ch = DisjointChunksMut::new(min_pressure, chunk_size);
+        let w_ch = DisjointChunksMut::new(max_wind, chunk_size);
+        par_for_each_init(
+            p_ch.len(),
+            || PiScratch::new(precomp.effective_num_points_full),
+            |scratch, chunk_idx| {
+                let p_c = p_ch.take(chunk_idx);
+                let w_c = w_ch.take(chunk_idx);
+                let start = chunk_idx * chunk_size;
+                let end = start + p_c.len();
+                let local_worst = process_chunk::<L, HAS_MISSING, COMPUTE_DIAG>(
+                    layout,
+                    start,
+                    &sst_in[start..end],
+                    &psl_in[start..end],
+                    precomp,
+                    temp_in,
+                    mixing_ratio_in,
+                    num_levels,
+                    outflow_source_flag,
+                    ckcd_value,
+                    p_c,
+                    w_c,
+                    None,
+                    scratch,
+                );
+                if local_worst >= 0 {
+                    worst_flag.fetch_max(local_worst, Ordering::Relaxed);
+                }
+            },
+        );
     }
 
     let worst = worst_flag.load(Ordering::Relaxed);

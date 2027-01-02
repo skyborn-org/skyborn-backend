@@ -26,7 +26,7 @@ use std::mem::MaybeUninit;
 
 use eig::{solve_tridiag_mode_fast, FastEigScratch};
 
-use rayon::prelude::*;
+use skyborn_core::parallel::{par_for_each_init, DisjointChunksMut};
 use skyborn_core::PAR_WORK_THRESHOLD;
 
 /// Earth's angular rotation rate in `s^-1`.
@@ -255,9 +255,12 @@ pub(in crate::growth_rate) fn solve_wavenumber_spectrum(
     if use_par {
         let rest = &mut growth[1..];
         let chunk_k = (rest.len() / 16).clamp(1, 16);
-        rest.par_chunks_mut(chunk_k).enumerate().for_each_init(
+        let chunks = DisjointChunksMut::new(rest, chunk_k);
+        par_for_each_init(
+            chunks.len(),
             || FastEigScratch::with_order(n_order),
-            |qz, (chunk_idx, chunk)| {
+            |qz, chunk_idx| {
+                let chunk = chunks.take(chunk_idx);
                 let k_start = 1 + chunk_idx * chunk_k;
                 for (local, slot) in chunk.iter_mut().enumerate() {
                     let k = k_start + local;

@@ -8,8 +8,10 @@
 
 use std::mem::MaybeUninit;
 
-use rayon::prelude::*;
 use skyborn_core::fast_math::fast_ln_f64_hp;
+use skyborn_core::parallel::{
+    current_num_threads, par_for_each_index, par_for_each_init, DisjointChunksMut,
+};
 use skyborn_core::{BackendFloat, PAR_WORK_THRESHOLD};
 
 /// Missing-value configuration shared across `int2p` and `isentropic` kernels.
@@ -430,17 +432,22 @@ fn dinterp_pressure_1d_impl<S: F64OutSlot>(
     // Fast zero-copy path when input is already descending and contains no `xmsg`.
     if !reverse_input && !ppin.contains(&xmsg) && !xxin.contains(&xmsg) {
         if npout >= PAR_WORK_THRESHOLD {
-            xxout
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(dst_idx, slot)| {
-                    let p_target = ppout[dst_idx];
+            let chunk_size = npout
+                .div_ceil(current_num_threads().saturating_mul(4))
+                .max(1);
+            let out_ch = DisjointChunksMut::new(xxout, chunk_size);
+            par_for_each_index(out_ch.len(), &|cidx| {
+                let start = cidx * chunk_size;
+                let dst = out_ch.take(cidx);
+                for (offset, slot) in dst.iter_mut().enumerate() {
+                    let p_target = ppout[start + offset];
                     slot.put(if p_target == xmsg {
                         xmsg
                     } else {
                         eval_point_desc(p_target, ppin, xxin, linlog, xmsg)
                     });
-                });
+                }
+            });
         } else {
             eval_desc_monotonic(ppout, xxout, ppin, xxin, linlog, xmsg, reverse_output);
         }
@@ -516,17 +523,22 @@ fn dinterp_pressure_1d_impl<S: F64OutSlot>(
     }
 
     if npout >= PAR_WORK_THRESHOLD {
-        xxout
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(dst_idx, slot)| {
-                let p_target = ppout[dst_idx];
+        let chunk_size = npout
+            .div_ceil(current_num_threads().saturating_mul(4))
+            .max(1);
+        let out_ch = DisjointChunksMut::new(xxout, chunk_size);
+        par_for_each_index(out_ch.len(), &|cidx| {
+            let start = cidx * chunk_size;
+            let dst = out_ch.take(cidx);
+            for (offset, slot) in dst.iter_mut().enumerate() {
+                let p_target = ppout[start + offset];
                 slot.put(if p_target == xmsg {
                     xmsg
                 } else {
                     eval_point_desc(p_target, p_valid_ref, x_valid_ref, linlog, xmsg)
                 });
-            });
+            }
+        });
     } else {
         eval_desc_monotonic(
             ppout,
@@ -887,48 +899,52 @@ pub fn interp_pressure_corder<P: BackendFloat, X: BackendFloat, O: BackendFloat>
     let out_plane = npout * ninner;
 
     if par && ninner == 1 {
-        pin.par_chunks(nlev)
-            .zip(xin.par_chunks(nlev))
-            .zip(out.par_chunks_mut(npout))
-            .for_each_init(
-                || Int2pScratch::with_capacity(nlev),
-                |scratch, ((p_col, x_col), out_col)| {
+        let out_ch = DisjointChunksMut::new(out, npout);
+        par_for_each_init(
+            out_ch.len(),
+            || Int2pScratch::with_capacity(nlev),
+            |scratch, col_idx| {
+                let p_col = &pin[col_idx * nlev..(col_idx + 1) * nlev];
+                let x_col = &xin[col_idx * nlev..(col_idx + 1) * nlev];
+                let out_col = out_ch.take(col_idx);
+                interp_profile_from_iter(
+                    p_col.iter().copied().zip(x_col.iter().copied()),
+                    pout,
+                    linlog,
+                    missing,
+                    scratch,
+                    |k, v| out_col[k] = v,
+                );
+            },
+        );
+    } else if par && nouter >= 16 {
+        let out_ch = DisjointChunksMut::new(out, out_plane);
+        par_for_each_init(
+            out_ch.len(),
+            || Int2pScratch::with_capacity(nlev),
+            |scratch, o_idx| {
+                let p_slice = &pin[o_idx * in_plane..(o_idx + 1) * in_plane];
+                let x_slice = &xin[o_idx * in_plane..(o_idx + 1) * in_plane];
+                let out_slice = out_ch.take(o_idx);
+                for inner in 0..ninner {
                     interp_profile_from_iter(
-                        p_col.iter().copied().zip(x_col.iter().copied()),
+                        (0..nlev)
+                            .map(|k| (p_slice[k * ninner + inner], x_slice[k * ninner + inner])),
                         pout,
                         linlog,
                         missing,
                         scratch,
-                        |k, v| out_col[k] = v,
+                        |k, v| out_slice[k * ninner + inner] = v,
                     );
-                },
-            );
-    } else if par && nouter >= 16 {
-        pin.par_chunks(in_plane)
-            .zip(xin.par_chunks(in_plane))
-            .zip(out.par_chunks_mut(out_plane))
-            .for_each_init(
-                || Int2pScratch::with_capacity(nlev),
-                |scratch, ((p_slice, x_slice), out_slice)| {
-                    for inner in 0..ninner {
-                        interp_profile_from_iter(
-                            (0..nlev).map(|k| {
-                                (p_slice[k * ninner + inner], x_slice[k * ninner + inner])
-                            }),
-                            pout,
-                            linlog,
-                            missing,
-                            scratch,
-                            |k, v| out_slice[k * ninner + inner] = v,
-                        );
-                    }
-                },
-            );
+                }
+            },
+        );
     } else if par {
         let out_ptr = DisjointMutPtr(out.as_mut_ptr());
         const TILE: usize = 64;
         let ntiles = total_cols.div_ceil(TILE);
-        (0..ntiles).into_par_iter().for_each_init(
+        par_for_each_init(
+            ntiles,
             || Int2pScratch::with_capacity(nlev),
             |scratch, tile_idx| {
                 let col_start = tile_idx * TILE;
@@ -1033,11 +1049,36 @@ pub fn interp_pressure_corder_1d_pin<P: BackendFloat, X: BackendFloat, O: Backen
     let out_plane = npout * ninner;
 
     if par && ninner == 1 {
-        xin.par_chunks(nlev)
-            .zip(out.par_chunks_mut(npout))
-            .for_each_init(
-                || Int2pScratch::with_capacity(nlev),
-                |scratch, (x_col, out_col)| {
+        let out_ch = DisjointChunksMut::new(out, npout);
+        par_for_each_init(
+            out_ch.len(),
+            || Int2pScratch::with_capacity(nlev),
+            |scratch, col_idx| {
+                let x_col = &xin[col_idx * nlev..(col_idx + 1) * nlev];
+                let out_col = out_ch.take(col_idx);
+                eval_with_1d_plan(
+                    &plans,
+                    &valid_indices,
+                    &p_valid_1d,
+                    pout,
+                    linlog,
+                    missing,
+                    out_fill,
+                    scratch,
+                    |k| x_col[k],
+                    |k, v| out_col[k] = v,
+                );
+            },
+        );
+    } else if par && nouter >= 16 {
+        let out_ch = DisjointChunksMut::new(out, out_plane);
+        par_for_each_init(
+            out_ch.len(),
+            || Int2pScratch::with_capacity(nlev),
+            |scratch, o_idx| {
+                let x_slice = &xin[o_idx * in_plane..(o_idx + 1) * in_plane];
+                let out_slice = out_ch.take(o_idx);
+                for inner in 0..ninner {
                     eval_with_1d_plan(
                         &plans,
                         &valid_indices,
@@ -1047,38 +1088,18 @@ pub fn interp_pressure_corder_1d_pin<P: BackendFloat, X: BackendFloat, O: Backen
                         missing,
                         out_fill,
                         scratch,
-                        |k| x_col[k],
-                        |k, v| out_col[k] = v,
+                        |k| x_slice[k * ninner + inner],
+                        |k, v| out_slice[k * ninner + inner] = v,
                     );
-                },
-            );
-    } else if par && nouter >= 16 {
-        xin.par_chunks(in_plane)
-            .zip(out.par_chunks_mut(out_plane))
-            .for_each_init(
-                || Int2pScratch::with_capacity(nlev),
-                |scratch, (x_slice, out_slice)| {
-                    for inner in 0..ninner {
-                        eval_with_1d_plan(
-                            &plans,
-                            &valid_indices,
-                            &p_valid_1d,
-                            pout,
-                            linlog,
-                            missing,
-                            out_fill,
-                            scratch,
-                            |k| x_slice[k * ninner + inner],
-                            |k, v| out_slice[k * ninner + inner] = v,
-                        );
-                    }
-                },
-            );
+                }
+            },
+        );
     } else if par {
         let out_ptr = DisjointMutPtr(out.as_mut_ptr());
         const TILE: usize = 64;
         let ntiles = total_cols.div_ceil(TILE);
-        (0..ntiles).into_par_iter().for_each_init(
+        par_for_each_init(
+            ntiles,
             || Int2pScratch::with_capacity(nlev),
             |scratch, tile_idx| {
                 let col_start = tile_idx * TILE;

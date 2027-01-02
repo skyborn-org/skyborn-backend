@@ -2,8 +2,8 @@
 
 use std::mem::MaybeUninit;
 
-use rayon::prelude::*;
 use skyborn_core::fast_math::fast_ln_f64_hp;
+use skyborn_core::parallel::{par_for_each_index, par_for_each_init, DisjointChunksMut};
 use skyborn_core::{BackendFloat, PAR_WORK_THRESHOLD};
 
 use super::{
@@ -274,14 +274,14 @@ fn delta_pressure_hybrid_nd_impl<TP: BackendFloat, TOut: BackendFloat, S: OutSlo
 
     if ninner == 1 {
         if nouter >= 2 && total_work >= PAR_WORK_THRESHOLD {
-            out.par_chunks_mut(nlevo)
-                .zip(ps.par_iter())
-                .for_each(|(col_out, &ps_val)| {
-                    let ps_f = ps_val.to_f64();
-                    for k in 0..nlevo {
-                        col_out[k].put_f64((p0_delta_a[k] + delta_b[k] * ps_f).abs());
-                    }
-                });
+            let out_ch = DisjointChunksMut::new(out, nlevo);
+            par_for_each_index(out_ch.len(), &|col| {
+                let col_out = out_ch.take(col);
+                let ps_f = ps[col].to_f64();
+                for k in 0..nlevo {
+                    col_out[k].put_f64((p0_delta_a[k] + delta_b[k] * ps_f).abs());
+                }
+            });
         } else {
             for (col_out, &ps_val) in out.chunks_mut(nlevo).zip(ps.iter()) {
                 let ps_f = ps_val.to_f64();
@@ -292,15 +292,15 @@ fn delta_pressure_hybrid_nd_impl<TP: BackendFloat, TOut: BackendFloat, S: OutSlo
         }
     } else if nouter == 1 {
         if nlevo >= 2 && total_work >= PAR_WORK_THRESHOLD {
-            out.par_chunks_mut(ninner)
-                .enumerate()
-                .for_each(|(k, row_out)| {
-                    let da = p0_delta_a[k];
-                    let db = delta_b[k];
-                    for (dst, &ps_val) in row_out.iter_mut().zip(ps.iter()) {
-                        dst.put_f64((da + db * ps_val.to_f64()).abs());
-                    }
-                });
+            let out_ch = DisjointChunksMut::new(out, ninner);
+            par_for_each_index(out_ch.len(), &|k| {
+                let row_out = out_ch.take(k);
+                let da = p0_delta_a[k];
+                let db = delta_b[k];
+                for (dst, &ps_val) in row_out.iter_mut().zip(ps.iter()) {
+                    dst.put_f64((da + db * ps_val.to_f64()).abs());
+                }
+            });
         } else {
             for (k, row_out) in out.chunks_mut(ninner).enumerate() {
                 let da = p0_delta_a[k];
@@ -323,9 +323,13 @@ fn delta_pressure_hybrid_nd_impl<TP: BackendFloat, TOut: BackendFloat, S: OutSlo
             }
         };
         if total_work >= PAR_WORK_THRESHOLD {
-            out.par_chunks_mut(out_plane)
-                .zip(ps.par_chunks(ninner))
-                .for_each(run_outer);
+            let out_ch = DisjointChunksMut::new(out, out_plane);
+            par_for_each_index(out_ch.len(), &|o_idx| {
+                run_outer((
+                    out_ch.take(o_idx),
+                    &ps[o_idx * ninner..(o_idx + 1) * ninner],
+                ));
+            });
         } else {
             for pair in out.chunks_mut(out_plane).zip(ps.chunks(ninner)) {
                 run_outer(pair);
@@ -410,27 +414,24 @@ fn geopotential_height_hybrid_nd_impl<TIn: BackendFloat, TOut: BackendFloat, S: 
 
     if ninner == 1 {
         if nouter >= 2 && total >= PAR_WORK_THRESHOLD {
-            t.par_chunks(nlev)
-                .zip(q.par_chunks(nlev))
-                .zip(out.par_chunks_mut(nlev))
-                .enumerate()
-                .for_each(|(col, ((t_col, q_col), out_col))| {
-                    let mut sink = OutSlotSliceSink::<TOut, S> {
-                        slice: out_col,
-                        _marker: std::marker::PhantomData,
-                    };
-                    geopotential_column_core(
-                        &t_col,
-                        &q_col,
-                        &mut sink,
-                        ps.get_f64(col),
-                        phis.get_f64(col),
-                        &scaled_a,
-                        hybi,
-                        return_geopotential,
-                        gravity,
-                    );
-                });
+            let out_ch = DisjointChunksMut::new(out, nlev);
+            par_for_each_index(out_ch.len(), &|col| {
+                let mut sink = OutSlotSliceSink::<TOut, S> {
+                    slice: out_ch.take(col),
+                    _marker: std::marker::PhantomData,
+                };
+                geopotential_column_core(
+                    &&t[col * nlev..(col + 1) * nlev],
+                    &&q[col * nlev..(col + 1) * nlev],
+                    &mut sink,
+                    ps.get_f64(col),
+                    phis.get_f64(col),
+                    &scaled_a,
+                    hybi,
+                    return_geopotential,
+                    gravity,
+                );
+            });
         } else {
             for col in 0..nouter {
                 let t_col = &t[col * nlev..(col + 1) * nlev];
@@ -493,16 +494,22 @@ fn geopotential_height_hybrid_nd_impl<TIn: BackendFloat, TOut: BackendFloat, S: 
             };
 
         if nouter >= 8 && total >= PAR_WORK_THRESHOLD {
-            t.par_chunks(plane)
-                .zip(q.par_chunks(plane))
-                .zip(out.par_chunks_mut(plane))
-                .enumerate()
-                .for_each(run_outer);
+            let out_ch = DisjointChunksMut::new(out, plane);
+            par_for_each_index(out_ch.len(), &|outer| {
+                let off = outer * plane;
+                run_outer((
+                    outer,
+                    (
+                        (&t[off..off + plane], &q[off..off + plane]),
+                        out_ch.take(outer),
+                    ),
+                ));
+            });
         } else if nouter * ninner >= 2 && total >= PAR_WORK_THRESHOLD {
             const INNER_TILE: usize = 64;
             let n_tiles = ninner.div_ceil(INNER_TILE);
             let out_ptr = DisjointMutPtr(out.as_mut_ptr());
-            (0..nouter * n_tiles).into_par_iter().for_each(|task_id| {
+            par_for_each_index(nouter * n_tiles, &|task_id| {
                 let outer = task_id / n_tiles;
                 let tile = task_id % n_tiles;
                 let inner_start = tile * INNER_TILE;
@@ -675,35 +682,32 @@ fn hybrid_hydrostatic_nd_impl<TIn: BackendFloat, TOut: BackendFloat, S: OutSlot<
 
     if ninner == 1 {
         if nouter >= 2 && total >= PAR_WORK_THRESHOLD {
-            t.par_chunks(nlev)
-                .zip(q.par_chunks(nlev))
-                .zip(delta_p_out.par_chunks_mut(nlev))
-                .zip(z_or_phi_out.par_chunks_mut(nlev))
-                .enumerate()
-                .for_each(|(col, (((t_col, q_col), dp_col), z_col))| {
-                    let mut dp_sink = OutSlotSliceSink::<TOut, S> {
-                        slice: dp_col,
-                        _marker: std::marker::PhantomData,
-                    };
-                    let mut z_sink = OutSlotSliceSink::<TOut, S> {
-                        slice: z_col,
-                        _marker: std::marker::PhantomData,
-                    };
-                    hydrostatic_column_core(
-                        &t_col,
-                        &q_col,
-                        &mut dp_sink,
-                        &mut z_sink,
-                        ps.get_f64(col),
-                        phis.get_f64(col),
-                        &scaled_a,
-                        hybi,
-                        &p0_delta_a,
-                        &delta_b,
-                        return_geopotential,
-                        gravity,
-                    );
-                });
+            let dp_ch = DisjointChunksMut::new(delta_p_out, nlev);
+            let z_ch = DisjointChunksMut::new(z_or_phi_out, nlev);
+            par_for_each_index(dp_ch.len(), &|col| {
+                let mut dp_sink = OutSlotSliceSink::<TOut, S> {
+                    slice: dp_ch.take(col),
+                    _marker: std::marker::PhantomData,
+                };
+                let mut z_sink = OutSlotSliceSink::<TOut, S> {
+                    slice: z_ch.take(col),
+                    _marker: std::marker::PhantomData,
+                };
+                hydrostatic_column_core(
+                    &&t[col * nlev..(col + 1) * nlev],
+                    &&q[col * nlev..(col + 1) * nlev],
+                    &mut dp_sink,
+                    &mut z_sink,
+                    ps.get_f64(col),
+                    phis.get_f64(col),
+                    &scaled_a,
+                    hybi,
+                    &p0_delta_a,
+                    &delta_b,
+                    return_geopotential,
+                    gravity,
+                );
+            });
         } else {
             for col in 0..nouter {
                 let t_col = &t[col * nlev..(col + 1) * nlev];
@@ -784,18 +788,27 @@ fn hybrid_hydrostatic_nd_impl<TIn: BackendFloat, TOut: BackendFloat, S: OutSlot<
         };
 
         if nouter >= 8 && total >= PAR_WORK_THRESHOLD {
-            t.par_chunks(plane)
-                .zip(q.par_chunks(plane))
-                .zip(delta_p_out.par_chunks_mut(plane))
-                .zip(z_or_phi_out.par_chunks_mut(plane))
-                .enumerate()
-                .for_each(run_outer);
+            let dp_ch = DisjointChunksMut::new(delta_p_out, plane);
+            let z_ch = DisjointChunksMut::new(z_or_phi_out, plane);
+            par_for_each_index(dp_ch.len(), &|outer| {
+                let off = outer * plane;
+                run_outer((
+                    outer,
+                    (
+                        (
+                            (&t[off..off + plane], &q[off..off + plane]),
+                            dp_ch.take(outer),
+                        ),
+                        z_ch.take(outer),
+                    ),
+                ));
+            });
         } else if nouter * ninner >= 2 && total >= PAR_WORK_THRESHOLD {
             const INNER_TILE: usize = 64;
             let n_tiles = ninner.div_ceil(INNER_TILE);
             let dp_ptr = DisjointMutPtr(delta_p_out.as_mut_ptr());
             let z_ptr = DisjointMutPtr(z_or_phi_out.as_mut_ptr());
-            (0..nouter * n_tiles).into_par_iter().for_each(|task_id| {
+            par_for_each_index(nouter * n_tiles, &|task_id| {
                 let outer = task_id / n_tiles;
                 let tile = task_id % n_tiles;
                 let inner_start = tile * INNER_TILE;
@@ -1702,21 +1715,24 @@ pub(super) fn interp_hybrid_to_pressure_core<
 
         if nouter >= 2 && total_work >= PAR_WORK_THRESHOLD {
             let cols_per_block = (8_192 / nlevi.max(1)).clamp(32, 256);
-            data.par_chunks(cols_per_block * nlevi)
-                .zip(out.par_chunks_mut(cols_per_block * nlevo))
-                .enumerate()
-                .for_each_init(
-                    || {
-                        if nlevi > STACK_NLEVI_CAP {
-                            ColScratch::new(nlevi, intyp, precompute_ln)
-                        } else {
-                            ColScratch::new(0, 1, false)
-                        }
-                    },
-                    |scratch, (block_idx, (block_in, block_out))| {
-                        run_block(block_idx * cols_per_block, block_in, block_out, scratch);
-                    },
-                );
+            let out_ch = DisjointChunksMut::new(out, cols_per_block * nlevo);
+            par_for_each_init(
+                out_ch.len(),
+                || {
+                    if nlevi > STACK_NLEVI_CAP {
+                        ColScratch::new(nlevi, intyp, precompute_ln)
+                    } else {
+                        ColScratch::new(0, 1, false)
+                    }
+                },
+                |scratch, block_idx| {
+                    let block_out = out_ch.take(block_idx);
+                    let col0 = block_idx * cols_per_block;
+                    let n_cols = block_out.len() / nlevo;
+                    let block_in = &data[col0 * nlevi..(col0 + n_cols) * nlevi];
+                    run_block(col0, block_in, block_out, scratch);
+                },
+            );
         } else {
             let mut scratch = if nlevi > STACK_NLEVI_CAP {
                 ColScratch::new(nlevi, intyp, precompute_ln)
@@ -1730,7 +1746,8 @@ pub(super) fn interp_hybrid_to_pressure_core<
         let total_tasks = nouter * n_tiles;
         let out_ptr = DisjointMutPtr(out.as_mut_ptr());
         if total_tasks >= 2 && total_work >= PAR_WORK_THRESHOLD {
-            (0..total_tasks).into_par_iter().for_each_init(
+            par_for_each_init(
+                total_tasks,
                 || StripScratch::new(nlevi, nlevo, intyp, precompute_ln),
                 |scratch, task_id| {
                     let outer = task_id / n_tiles;
@@ -2098,12 +2115,10 @@ fn interp_hybrid_to_pressure_reduce_nd_impl<TIn: BackendFloat, S: OutSlot<TIn>>(
     if out_lev_stride == 1 {
         let mut tmp = vec![missing_fill; out_total];
         if n_other >= 2 && total_work >= PAR_WORK_THRESHOLD {
-            tmp.par_chunks_mut(nlevo).enumerate().for_each_init(
-                make_scratch,
-                |scratch, (other_idx, out_col)| {
-                    compute_other_idx(other_idx, scratch, out_col);
-                },
-            );
+            let tmp_ch = DisjointChunksMut::new(&mut tmp, nlevo);
+            par_for_each_init(tmp_ch.len(), make_scratch, |scratch, other_idx| {
+                compute_other_idx(other_idx, scratch, tmp_ch.take(other_idx));
+            });
         } else {
             let mut scratch = make_scratch();
             for (other_idx, out_col) in tmp.chunks_mut(nlevo).enumerate() {
@@ -2116,12 +2131,10 @@ fn interp_hybrid_to_pressure_reduce_nd_impl<TIn: BackendFloat, S: OutSlot<TIn>>(
     } else {
         let mut tmp = vec![missing_fill; out_total];
         if n_other >= 2 && total_work >= PAR_WORK_THRESHOLD {
-            tmp.par_chunks_mut(nlevo).enumerate().for_each_init(
-                make_scratch,
-                |scratch, (other_idx, out_col)| {
-                    compute_other_idx(other_idx, scratch, out_col);
-                },
-            );
+            let tmp_ch = DisjointChunksMut::new(&mut tmp, nlevo);
+            par_for_each_init(tmp_ch.len(), make_scratch, |scratch, other_idx| {
+                compute_other_idx(other_idx, scratch, tmp_ch.take(other_idx));
+            });
         } else {
             let mut scratch = make_scratch();
             for (other_idx, out_col) in tmp.chunks_mut(nlevo).enumerate() {

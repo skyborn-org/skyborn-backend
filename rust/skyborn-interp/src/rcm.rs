@@ -5,7 +5,7 @@
 
 use std::mem::MaybeUninit;
 
-use rayon::prelude::*;
+use skyborn_core::parallel::{par_for_each_index, par_for_each_init, DisjointChunksMut};
 use skyborn_core::PAR_WORK_THRESHOLD;
 
 /// Minimum target point count before trig-heavy RCM kernels enable Rayon parallelism.
@@ -890,17 +890,16 @@ fn drcm2points_into_slot<S: F64OutSlot>(
         || nxyo * ngrd >= PAR_WORK_THRESHOLD;
     if ngrd == 1 {
         if use_par {
-            fo.par_chunks_mut(32).enumerate().for_each_init(
-                Vec::new,
-                |cands, (chunk_idx, chunk)| {
-                    let base = chunk_idx * 32;
-                    let mut val = 0.0_f64;
-                    for (off, dst) in chunk.iter_mut().enumerate() {
-                        solve_point(base + off, std::slice::from_mut(&mut val), cands);
-                        dst.put(val);
-                    }
-                },
-            );
+            let fo_ch = DisjointChunksMut::new(fo, 32);
+            par_for_each_init(fo_ch.len(), Vec::new, |cands, chunk_idx| {
+                let chunk = fo_ch.take(chunk_idx);
+                let base = chunk_idx * 32;
+                let mut val = 0.0_f64;
+                for (off, dst) in chunk.iter_mut().enumerate() {
+                    solve_point(base + off, std::slice::from_mut(&mut val), cands);
+                    dst.put(val);
+                }
+            });
         } else {
             let mut cands = Vec::new();
             let mut val = 0.0_f64;
@@ -926,10 +925,14 @@ fn drcm2points_into_slot<S: F64OutSlot>(
             }
         };
         if use_par {
-            (0..nxyo)
-                .into_par_iter()
-                .with_min_len(32)
-                .for_each_init(Vec::new, |cands, nxy| run_pt(nxy, cands));
+            let nchunks = nxyo.div_ceil(32);
+            par_for_each_init(nchunks, Vec::new, |cands, ci| {
+                let start = ci * 32;
+                let end = (start + 32).min(nxyo);
+                for nxy in start..end {
+                    run_pt(nxy, cands);
+                }
+            });
         } else {
             let mut cands = Vec::new();
             for nxy in 0..nxyo {
@@ -941,10 +944,15 @@ fn drcm2points_into_slot<S: F64OutSlot>(
 
     let mut tmp = vec![xmsg; nxyo * ngrd];
     if use_par {
-        tmp.par_chunks_mut(ngrd)
-            .with_min_len(16)
-            .enumerate()
-            .for_each_init(Vec::new, |cands, (nxy, s)| solve_point(nxy, s, cands));
+        let tmp_ch = DisjointChunksMut::new(&mut tmp, ngrd);
+        let nchunks = nxyo.div_ceil(16);
+        par_for_each_init(nchunks, Vec::new, |cands, ci| {
+            let start = ci * 16;
+            let end = (start + 16).min(nxyo);
+            for nxy in start..end {
+                solve_point(nxy, tmp_ch.take(nxy), cands);
+            }
+        });
     } else {
         let mut cands = Vec::new();
         for (nxy, s) in tmp.chunks_mut(ngrd).enumerate() {
@@ -1354,7 +1362,9 @@ fn drcm2rgrid_into_slot<S: F64OutSlot>(
 
     if ngrd == 1 {
         if use_par {
-            fo.par_chunks_mut(nxo).enumerate().for_each(|(ny, row)| {
+            let fo_ch = DisjointChunksMut::new(fo, nxo);
+            par_for_each_index(fo_ch.len(), &|ny| {
+                let row = fo_ch.take(ny);
                 let mut val = 0.0_f64;
                 for (nx, cell) in row.iter_mut().enumerate() {
                     solve_point(nx, ny, std::slice::from_mut(&mut val));
@@ -1386,7 +1396,14 @@ fn drcm2rgrid_into_slot<S: F64OutSlot>(
             }
         };
         if use_par {
-            (0..n_pts).into_par_iter().with_min_len(64).for_each(run_pt);
+            let nchunks = n_pts.div_ceil(64);
+            par_for_each_index(nchunks, &|ci| {
+                let start = ci * 64;
+                let end = (start + 64).min(n_pts);
+                for pt in start..end {
+                    run_pt(pt);
+                }
+            });
         } else {
             for pt in 0..n_pts {
                 run_pt(pt);
@@ -1395,14 +1412,17 @@ fn drcm2rgrid_into_slot<S: F64OutSlot>(
     } else {
         let mut tmp = vec![xmsg; n_pts * ngrd];
         if use_par {
-            tmp.par_chunks_mut(ngrd)
-                .with_min_len(16)
-                .enumerate()
-                .for_each(|(pt, out_ng)| {
+            let tmp_ch = DisjointChunksMut::new(&mut tmp, ngrd);
+            let nchunks = n_pts.div_ceil(16);
+            par_for_each_index(nchunks, &|ci| {
+                let start = ci * 16;
+                let end = (start + 16).min(n_pts);
+                for pt in start..end {
                     let ny = pt / nxo;
                     let nx = pt % nxo;
-                    solve_point(nx, ny, out_ng);
-                });
+                    solve_point(nx, ny, tmp_ch.take(pt));
+                }
+            });
         } else {
             for (pt, out_ng) in tmp.chunks_mut(ngrd).enumerate() {
                 let ny = pt / nxo;
@@ -1426,10 +1446,15 @@ fn drcm2rgrid_into_slot<S: F64OutSlot>(
 
     // Row cleanup pass (`fill_missing_rows`): each `fo[:, ny, ng]` row of length `nxo` is contiguous.
     if n_pts * ngrd >= PAR_WORK_THRESHOLD {
-        fo_init
-            .par_chunks_mut(nxo)
-            .with_min_len(16)
-            .for_each(|row| dlinmsg_interior_short_gaps(row, xmsg));
+        let fo_ch = DisjointChunksMut::new(fo_init, nxo);
+        let nchunks = fo_ch.len().div_ceil(16);
+        par_for_each_index(nchunks, &|ci| {
+            let start = ci * 16;
+            let end = (start + 16).min(fo_ch.len());
+            for row_idx in start..end {
+                dlinmsg_interior_short_gaps(fo_ch.take(row_idx), xmsg);
+            }
+        });
     } else {
         for row in fo_init.chunks_mut(nxo) {
             dlinmsg_interior_short_gaps(row, xmsg);
@@ -1772,16 +1797,16 @@ fn drgrid2rcm_into_slot<S: F64OutSlot>(
 
     if ngrd == 1 {
         if use_par {
-            fo.par_chunks_mut(64)
-                .enumerate()
-                .for_each(|(chunk_idx, chunk)| {
-                    let base = chunk_idx * 64;
-                    let mut val = 0.0_f64;
-                    for (off, dst) in chunk.iter_mut().enumerate() {
-                        solve_point(base + off, std::slice::from_mut(&mut val));
-                        dst.put(val);
-                    }
-                });
+            let fo_ch = DisjointChunksMut::new(fo, 64);
+            par_for_each_index(fo_ch.len(), &|chunk_idx| {
+                let chunk = fo_ch.take(chunk_idx);
+                let base = chunk_idx * 64;
+                let mut val = 0.0_f64;
+                for (off, dst) in chunk.iter_mut().enumerate() {
+                    solve_point(base + off, std::slice::from_mut(&mut val));
+                    dst.put(val);
+                }
+            });
         } else {
             let mut val = 0.0_f64;
             for (pt, dst) in fo.iter_mut().enumerate() {
@@ -1806,7 +1831,14 @@ fn drgrid2rcm_into_slot<S: F64OutSlot>(
             }
         };
         if use_par {
-            (0..n_pts).into_par_iter().with_min_len(64).for_each(run_pt);
+            let nchunks = n_pts.div_ceil(64);
+            par_for_each_index(nchunks, &|ci| {
+                let start = ci * 64;
+                let end = (start + 64).min(n_pts);
+                for pt in start..end {
+                    run_pt(pt);
+                }
+            });
         } else {
             for pt in 0..n_pts {
                 run_pt(pt);
@@ -1817,10 +1849,15 @@ fn drgrid2rcm_into_slot<S: F64OutSlot>(
 
     let mut tmp = vec![xmsg; n_pts * ngrd];
     if use_par {
-        tmp.par_chunks_mut(ngrd)
-            .with_min_len(16)
-            .enumerate()
-            .for_each(|(pt, out_ng)| solve_point(pt, out_ng));
+        let tmp_ch = DisjointChunksMut::new(&mut tmp, ngrd);
+        let nchunks = n_pts.div_ceil(16);
+        par_for_each_index(nchunks, &|ci| {
+            let start = ci * 16;
+            let end = (start + 16).min(n_pts);
+            for pt in start..end {
+                solve_point(pt, tmp_ch.take(pt));
+            }
+        });
     } else {
         for (pt, out_ng) in tmp.chunks_mut(ngrd).enumerate() {
             solve_point(pt, out_ng);

@@ -12,6 +12,7 @@
 //!   [`ReducedGridFillPlan`] on packed ECMWF-style reduced Gaussian grids (`pl[j]`).
 
 mod convergence;
+mod parallel;
 pub mod poisson;
 pub mod reduced;
 pub mod spherical;

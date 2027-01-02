@@ -1,7 +1,8 @@
 //! Liang–Kleeman (2005/2014) causal information flow and AR(1) surrogate filtering kernels.
 
-use rayon::prelude::*;
+use skyborn_core::parallel::{current_num_threads, par_for_each_range, DisjointChunksMut};
 use std::mem::MaybeUninit;
+use std::sync::Mutex;
 
 /// Minimum scalar work elements before spinning up `rayon` parallel dispatch.
 const CAUSALITY_PAR_WORK_THRESHOLD: usize = 65_536;
@@ -520,22 +521,32 @@ pub fn liang_batch_f_uninit(
 
     let total = nm * nsim;
     if total >= CAUSALITY_PAR_WORK_THRESHOLD && nsim >= 32 {
-        let target_tasks = rayon::current_num_threads().max(1) * 4;
+        let target_tasks = current_num_threads() * 4;
         let cols_per_task = ((nsim / target_tasks).max(16) + 3) & !3;
-        let err = y1[..total]
-            .par_chunks(cols_per_task * nm)
-            .zip(y2[..total].par_chunks(cols_per_task * nm))
-            .zip(t21_out[..nsim].par_chunks_mut(cols_per_task))
-            .zip(tau21_out[..nsim].par_chunks_mut(cols_per_task))
-            .enumerate()
-            .filter_map(|(ci, (((y1_blk, y2_blk), t_blk), tau_blk))| {
-                let col0 = ci * cols_per_task;
-                liang_f_chunk(y1_blk, y2_blk, nm, npt, t_blk, tau_blk)
-                    .err()
-                    .map(|(off, e)| (col0 + off, e))
-            })
-            .min_by_key(|&(col, _)| col);
-        if let Some((_, e)) = err {
+        let y1_src = &y1[..total];
+        let y2_src = &y2[..total];
+        let t_chunks = DisjointChunksMut::new(&mut t21_out[..nsim], cols_per_task);
+        let tau_chunks = DisjointChunksMut::new(&mut tau21_out[..nsim], cols_per_task);
+        let min_err: Mutex<Option<(usize, CausalityError)>> = Mutex::new(None);
+        par_for_each_range(nsim, cols_per_task, &|ci, col0, col1| {
+            let elem0 = col0 * nm;
+            let elem1 = col1 * nm;
+            if let Err((off, e)) = liang_f_chunk(
+                &y1_src[elem0..elem1],
+                &y2_src[elem0..elem1],
+                nm,
+                npt,
+                t_chunks.take(ci),
+                tau_chunks.take(ci),
+            ) {
+                let col = col0 + off;
+                let mut guard = min_err.lock().unwrap_or_else(|err| err.into_inner());
+                if guard.as_ref().is_none_or(|&(prev, _)| col < prev) {
+                    *guard = Some((col, e));
+                }
+            }
+        });
+        if let Some((_, e)) = min_err.into_inner().unwrap_or_else(|err| err.into_inner()) {
             return Err(e);
         }
     } else {
@@ -699,16 +710,27 @@ pub fn liang_batch_c_uninit(
     const TILE: usize = 64;
     let total = nm * nsim;
     if total >= CAUSALITY_PAR_WORK_THRESHOLD && nsim > TILE {
-        let err = t21_out[..nsim]
-            .par_chunks_mut(TILE)
-            .zip(tau21_out[..nsim].par_chunks_mut(TILE))
-            .enumerate()
-            .filter_map(|(ti, (t_blk, tau_blk))| {
-                let col0 = ti * TILE;
-                liang_c_tile::<TILE>(y1, y2, nm, nsim, npt, col0, t_blk, tau_blk).err()
-            })
-            .min_by_key(|&(col, _)| col);
-        if let Some((_, e)) = err {
+        let t_chunks = DisjointChunksMut::new(&mut t21_out[..nsim], TILE);
+        let tau_chunks = DisjointChunksMut::new(&mut tau21_out[..nsim], TILE);
+        let min_err: Mutex<Option<(usize, CausalityError)>> = Mutex::new(None);
+        par_for_each_range(nsim, TILE, &|ti, col0, _| {
+            if let Err((col, e)) = liang_c_tile::<TILE>(
+                y1,
+                y2,
+                nm,
+                nsim,
+                npt,
+                col0,
+                t_chunks.take(ti),
+                tau_chunks.take(ti),
+            ) {
+                let mut guard = min_err.lock().unwrap_or_else(|err| err.into_inner());
+                if guard.as_ref().is_none_or(|&(prev, _)| col < prev) {
+                    *guard = Some((col, e));
+                }
+            }
+        });
+        if let Some((_, e)) = min_err.into_inner().unwrap_or_else(|err| err.into_inner()) {
             return Err(e);
         }
     } else {
@@ -765,15 +787,16 @@ pub fn ar1_filter_batch_f_uninit(
     let total_out = nout * nsim;
 
     if total_in >= CAUSALITY_PAR_WORK_THRESHOLD && nsim >= 32 {
-        let cols_per_task = (nsim / rayon::current_num_threads().max(1)).max(16);
-        innovations[..total_in]
-            .par_chunks(cols_per_task * nnoise)
-            .zip(out_f[..total_out].par_chunks_mut(cols_per_task * nout))
-            .for_each(|(in_blk, out_blk)| {
-                for (in_col, out_col) in in_blk.chunks(nnoise).zip(out_blk.chunks_mut(nout)) {
-                    ar1_run_col_uninit(in_col, burnin, nout, g, out_col);
-                }
-            });
+        let cols_per_task = (nsim / current_num_threads()).max(16);
+        let src = &innovations[..total_in];
+        let out_chunks = DisjointChunksMut::new(&mut out_f[..total_out], cols_per_task * nout);
+        par_for_each_range(nsim, cols_per_task, &|ci, col0, col1| {
+            let in_blk = &src[col0 * nnoise..col1 * nnoise];
+            let out_blk = out_chunks.take(ci);
+            for (in_col, out_col) in in_blk.chunks(nnoise).zip(out_blk.chunks_mut(nout)) {
+                ar1_run_col_uninit(in_col, burnin, nout, g, out_col);
+            }
+        });
     } else {
         for (in_col, out_col) in innovations[..total_in]
             .chunks(nnoise)
@@ -824,12 +847,10 @@ pub fn ar1_filter_batch_c_to_f_uninit(
     };
 
     if total_in >= CAUSALITY_PAR_WORK_THRESHOLD && nsim > TILE {
-        out_f[..total_out]
-            .par_chunks_mut(TILE * nout)
-            .enumerate()
-            .for_each(|(ti, out_blk)| {
-                run_tile(ti * TILE, out_blk);
-            });
+        let out_chunks = DisjointChunksMut::new(&mut out_f[..total_out], TILE * nout);
+        par_for_each_range(nsim, TILE, &|ti, col0, _| {
+            run_tile(col0, out_chunks.take(ti));
+        });
     } else {
         for (ti, out_blk) in out_f[..total_out].chunks_mut(TILE * nout).enumerate() {
             run_tile(ti * TILE, out_blk);
