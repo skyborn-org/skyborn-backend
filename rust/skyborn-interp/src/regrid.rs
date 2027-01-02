@@ -873,6 +873,315 @@ fn validate_na_thres(na_thres: f64) -> Result<(), String> {
     Ok(())
 }
 
+fn slice_has_nan_par(data: &[f64]) -> bool {
+    const CHUNK: usize = 65_536;
+    if data.len() <= CHUNK {
+        return data.iter().any(|v| v.is_nan());
+    }
+    let n_chunks = data.len().div_ceil(CHUNK);
+    par_for_each_any(n_chunks, &|cidx| {
+        let s = cidx * CHUNK;
+        let e = (s + CHUNK).min(data.len());
+        data[s..e].iter().any(|v| v.is_nan())
+    })
+}
+
+/// Fill branchless `f_val` and `f_mask` buffers for a contiguous slice of source cells.
+///
+/// When `strict_propagate` is true (`!skipna || na_thres == 0.0`), `f_mask` marks invalid
+/// entries with `1.0` and valid entries with `0.0` so any positive-weight invalid contributor
+/// is detected with zero floating-point subtraction error. Otherwise `f_mask` marks valid
+/// entries with `1.0`.
+fn fill_masked_buffers(
+    field_rows: &[f64],
+    mask_rows: Option<&[bool]>,
+    strict_propagate: bool,
+    f_val: &mut Vec<f64>,
+    f_mask: &mut Vec<f64>,
+) {
+    let len = field_rows.len();
+    f_val.resize(len, 0.0);
+    f_mask.resize(len, 0.0);
+    match mask_rows {
+        Some(m) => {
+            for i in 0..len {
+                let v = field_rows[i];
+                let valid = m[i] && !v.is_nan();
+                f_val[i] = if valid { v } else { 0.0 };
+                f_mask[i] = if strict_propagate {
+                    if valid {
+                        0.0
+                    } else {
+                        1.0
+                    }
+                } else if valid {
+                    1.0
+                } else {
+                    0.0
+                };
+            }
+        }
+        None => {
+            for i in 0..len {
+                let v = field_rows[i];
+                let valid = !v.is_nan();
+                f_val[i] = if valid { v } else { 0.0 };
+                f_mask[i] = if strict_propagate {
+                    if valid {
+                        0.0
+                    } else {
+                        1.0
+                    }
+                } else if valid {
+                    1.0
+                } else {
+                    0.0
+                };
+            }
+        }
+    }
+}
+
+/// Pass 1 (masked/NaN-aware) over a contiguous chunk of `nlon` source longitude rows.
+#[allow(clippy::too_many_arguments)]
+fn pass1_masked_rows(
+    field_rows: &[f64],
+    mask_rows: Option<&[bool]>,
+    lat_weights: &[f64],
+    lat_plan: &WeightPlan,
+    nsrc_lat: usize,
+    ntgt_lat: usize,
+    nlon: usize,
+    strict_propagate: bool,
+    tmp_total_rows: &mut [f64],
+    tmp_count_rows: &mut [f64],
+    f_val: &mut Vec<f64>,
+    f_mask: &mut Vec<f64>,
+) {
+    fill_masked_buffers(field_rows, mask_rows, strict_propagate, f_val, f_mask);
+    match lat_plan {
+        WeightPlan::Sparse {
+            row_off,
+            cols,
+            vals,
+            ..
+        } => {
+            for isrc_lon in 0..nlon {
+                let vr = &f_val[isrc_lon * nsrc_lat..(isrc_lon + 1) * nsrc_lat];
+                let mr = &f_mask[isrc_lon * nsrc_lat..(isrc_lon + 1) * nsrc_lat];
+                let dst_t = &mut tmp_total_rows[isrc_lon * ntgt_lat..(isrc_lon + 1) * ntgt_lat];
+                let dst_c = &mut tmp_count_rows[isrc_lon * ntgt_lat..(isrc_lon + 1) * ntgt_lat];
+                for itgt_lat in 0..ntgt_lat {
+                    let s = row_off[itgt_lat];
+                    let e = row_off[itgt_lat + 1];
+                    let mut tot = 0.0_f64;
+                    let mut cnt = 0.0_f64;
+                    for p in s..e {
+                        let c = cols[p];
+                        let w = vals[p];
+                        tot += w * vr[c];
+                        cnt += w * mr[c];
+                    }
+                    dst_t[itgt_lat] = tot;
+                    dst_c[itgt_lat] = cnt;
+                }
+            }
+        }
+        WeightPlan::Dense { .. } => {
+            pass1_nonan(
+                f_val,
+                lat_weights,
+                lat_plan,
+                nsrc_lat,
+                ntgt_lat,
+                nlon,
+                tmp_total_rows,
+            );
+            pass1_nonan(
+                f_mask,
+                lat_weights,
+                lat_plan,
+                nsrc_lat,
+                ntgt_lat,
+                nlon,
+                tmp_count_rows,
+            );
+        }
+    }
+}
+
+#[inline]
+fn write_masked_row<S: F64OutSlot>(
+    dst: &mut [S],
+    acc: &[f64],
+    cnt: &[f64],
+    lat_sums: &[f64],
+    lon_sum: f64,
+    strict_propagate: bool,
+    na_thres: f64,
+) {
+    let ntgt_lat = dst.len();
+    if strict_propagate {
+        for j in 0..ntgt_lat {
+            let total_w = lon_sum * lat_sums[j];
+            dst[j].put(if total_w > 0.0 && cnt[j] == 0.0 {
+                acc[j] / total_w
+            } else {
+                f64::NAN
+            });
+        }
+    } else if na_thres >= 1.0 {
+        for j in 0..ntgt_lat {
+            let c = cnt[j];
+            dst[j].put(if c > 0.0 { acc[j] / c } else { f64::NAN });
+        }
+    } else {
+        for j in 0..ntgt_lat {
+            let total_w = lon_sum * lat_sums[j];
+            let c = cnt[j];
+            let missing_frac = if total_w > 0.0 {
+                (1.0 - c / total_w).max(0.0)
+            } else {
+                1.0
+            };
+            dst[j].put(if total_w > 0.0 && c > 0.0 && missing_frac <= na_thres {
+                acc[j] / c
+            } else {
+                f64::NAN
+            });
+        }
+    }
+}
+
+enum TmpCountView<'a> {
+    Flat(&'a [f64]),
+    Chunked {
+        chunks: &'a [Vec<f64>],
+        lon_block: usize,
+        row_has_invalid: &'a [bool],
+    },
+}
+
+/// Pass 2 (masked/NaN-aware) over target longitude rows `tgt_start..tgt_start + tgt_count`.
+#[allow(clippy::too_many_arguments)]
+fn pass2_masked_rows<S: F64OutSlot>(
+    tmp_total: &[f64],
+    tmp_count: TmpCountView<'_>,
+    lon_weights: &[f64],
+    lon_plan: &WeightPlan,
+    lat_sums: &[f64],
+    nsrc_lon: usize,
+    ntgt_lat: usize,
+    tgt_start: usize,
+    tgt_count: usize,
+    strict_propagate: bool,
+    na_thres: f64,
+    out_rows: &mut [S],
+    acc_buf: &mut Vec<f64>,
+    cnt_buf: &mut Vec<f64>,
+) {
+    acc_buf.resize(ntgt_lat, 0.0);
+    cnt_buf.resize(ntgt_lat, 0.0);
+    let acc = &mut acc_buf[..ntgt_lat];
+    let cnt = &mut cnt_buf[..ntgt_lat];
+    let accum_src_row = |acc: &mut [f64], cnt: &mut [f64], c: usize, w: f64| {
+        let st = &tmp_total[c * ntgt_lat..(c + 1) * ntgt_lat];
+        match tmp_count {
+            TmpCountView::Chunked {
+                chunks,
+                lon_block,
+                row_has_invalid,
+            } => {
+                if !row_has_invalid[c] {
+                    if strict_propagate {
+                        for j in 0..ntgt_lat {
+                            acc[j] += w * st[j];
+                        }
+                    } else {
+                        for j in 0..ntgt_lat {
+                            acc[j] += w * st[j];
+                            cnt[j] += w * lat_sums[j];
+                        }
+                    }
+                } else {
+                    let b = c / lon_block;
+                    let r = c % lon_block;
+                    let sc = &chunks[b][r * ntgt_lat..(r + 1) * ntgt_lat];
+                    for j in 0..ntgt_lat {
+                        acc[j] += w * st[j];
+                        cnt[j] += w * sc[j];
+                    }
+                }
+            }
+            TmpCountView::Flat(flat) => {
+                let sc = &flat[c * ntgt_lat..(c + 1) * ntgt_lat];
+                for j in 0..ntgt_lat {
+                    acc[j] += w * st[j];
+                    cnt[j] += w * sc[j];
+                }
+            }
+        }
+    };
+    match lon_plan {
+        WeightPlan::Sparse {
+            row_off,
+            cols,
+            vals,
+            row_sums,
+        } => {
+            for local_i in 0..tgt_count {
+                let itgt_lon = tgt_start + local_i;
+                let s = row_off[itgt_lon];
+                let e = row_off[itgt_lon + 1];
+                let dst = &mut out_rows[local_i * ntgt_lat..(local_i + 1) * ntgt_lat];
+                if s == e {
+                    for slot in dst.iter_mut() {
+                        slot.put(f64::NAN);
+                    }
+                    continue;
+                }
+                acc.fill(0.0);
+                cnt.fill(0.0);
+                for p in s..e {
+                    accum_src_row(acc, cnt, cols[p], vals[p]);
+                }
+                write_masked_row(
+                    dst,
+                    acc,
+                    cnt,
+                    lat_sums,
+                    row_sums[itgt_lon],
+                    strict_propagate,
+                    na_thres,
+                );
+            }
+        }
+        WeightPlan::Dense {
+            row_sums, lb, le, ..
+        } => {
+            for local_i in 0..tgt_count {
+                let itgt_lon = tgt_start + local_i;
+                let lw = &lon_weights[itgt_lon * nsrc_lon..(itgt_lon + 1) * nsrc_lon];
+                let dst = &mut out_rows[local_i * ntgt_lat..(local_i + 1) * ntgt_lat];
+                acc.fill(0.0);
+                cnt.fill(0.0);
+                for isrc_lon in lb[itgt_lon]..le[itgt_lon] {
+                    accum_src_row(acc, cnt, isrc_lon, lw[isrc_lon]);
+                }
+                write_masked_row(
+                    dst,
+                    acc,
+                    cnt,
+                    lat_sums,
+                    row_sums[itgt_lon],
+                    strict_propagate,
+                    na_thres,
+                );
+            }
+        }
+    }
+}
+
 /// Pass 1 & Pass 2 when a frame contains NaNs or a 2D source mask:
 /// uses branchless `f_val` + `f_mask` buffers and enforces `skipna` and `na_thres`.
 #[allow(clippy::too_many_arguments)]
@@ -898,198 +1207,216 @@ fn run_frame_with_nans<S: F64OutSlot>(
     acc_buf: &mut Vec<f64>,
     cnt_buf: &mut Vec<f64>,
 ) {
-    let src_plane = nsrc_lon * nsrc_lat;
     let tmp_plane = nsrc_lon * ntgt_lat;
-    f_val.resize(src_plane, 0.0);
-    f_mask.resize(src_plane, 0.0);
     tmp_total.resize(tmp_plane, 0.0);
     tmp_count.resize(tmp_plane, 0.0);
-
-    // When `strict_propagate` is true (`!skipna || na_thres == 0.0`), track invalid weight sum
-    // directly (`1.0` for invalid, `0.0` for valid) so any positive-weight invalid contributor
-    // is detected with zero floating-point subtraction error.
     let strict_propagate = !skipna || na_thres == 0.0;
-    match mask {
-        Some(m) => {
-            for i in 0..src_plane {
-                let v = field_slice[i];
-                let valid = m[i] && !v.is_nan();
-                f_val[i] = if valid { v } else { 0.0 };
-                f_mask[i] = if strict_propagate {
-                    if valid {
-                        0.0
-                    } else {
-                        1.0
-                    }
-                } else if valid {
-                    1.0
-                } else {
-                    0.0
-                };
-            }
-        }
-        None => {
-            for i in 0..src_plane {
-                let v = field_slice[i];
-                let valid = !v.is_nan();
-                f_val[i] = if valid { v } else { 0.0 };
-                f_mask[i] = if strict_propagate {
-                    if valid {
-                        0.0
-                    } else {
-                        1.0
-                    }
-                } else if valid {
-                    1.0
-                } else {
-                    0.0
-                };
-            }
-        }
-    }
 
-    match lat_plan {
-        WeightPlan::Sparse {
-            row_off,
-            cols,
-            vals,
-            ..
-        } => {
-            for isrc_lon in 0..nsrc_lon {
-                let vr = &f_val[isrc_lon * nsrc_lat..(isrc_lon + 1) * nsrc_lat];
-                let mr = &f_mask[isrc_lon * nsrc_lat..(isrc_lon + 1) * nsrc_lat];
-                let dst_t = &mut tmp_total[isrc_lon * ntgt_lat..(isrc_lon + 1) * ntgt_lat];
-                let dst_c = &mut tmp_count[isrc_lon * ntgt_lat..(isrc_lon + 1) * ntgt_lat];
-                for itgt_lat in 0..ntgt_lat {
-                    let s = row_off[itgt_lat];
-                    let e = row_off[itgt_lat + 1];
-                    let mut tot = 0.0_f64;
-                    let mut cnt = 0.0_f64;
-                    for p in s..e {
-                        let c = cols[p];
-                        let w = vals[p];
-                        tot += w * vr[c];
-                        cnt += w * mr[c];
-                    }
-                    dst_t[itgt_lat] = tot;
-                    dst_c[itgt_lat] = cnt;
-                }
-            }
-        }
-        WeightPlan::Dense { lb, le, .. } => {
-            pass1_nonan(
-                f_val,
-                lat_weights,
-                lat_plan,
-                nsrc_lat,
-                ntgt_lat,
-                nsrc_lon,
-                tmp_total,
-            );
-            // Compute tmp_count using the same dense bounds
-            for isrc_lon in 0..nsrc_lon {
-                let mr = &f_mask[isrc_lon * nsrc_lat..(isrc_lon + 1) * nsrc_lat];
-                let dst_c = &mut tmp_count[isrc_lon * ntgt_lat..(isrc_lon + 1) * ntgt_lat];
-                for itgt_lat in 0..ntgt_lat {
-                    let lw = &lat_weights[itgt_lat * nsrc_lat..(itgt_lat + 1) * nsrc_lat];
-                    let mut cnt = 0.0_f64;
-                    for k in lb[itgt_lat]..le[itgt_lat] {
-                        cnt += lw[k] * mr[k];
-                    }
-                    dst_c[itgt_lat] = cnt;
-                }
-            }
-        }
-    }
+    pass1_masked_rows(
+        field_slice,
+        mask,
+        lat_weights,
+        lat_plan,
+        nsrc_lat,
+        ntgt_lat,
+        nsrc_lon,
+        strict_propagate,
+        tmp_total,
+        tmp_count,
+        f_val,
+        f_mask,
+    );
+    pass2_masked_rows(
+        tmp_total,
+        TmpCountView::Flat(tmp_count),
+        lon_weights,
+        lon_plan,
+        lat_sums,
+        nsrc_lon,
+        ntgt_lat,
+        0,
+        ntgt_lon,
+        strict_propagate,
+        na_thres,
+        out_slice,
+        acc_buf,
+        cnt_buf,
+    );
+}
 
-    let write_row = |dst: &mut [S], acc: &[f64], cnt: &[f64], lon_sum: f64| {
-        if strict_propagate {
-            for j in 0..ntgt_lat {
-                let total_w = lon_sum * lat_sums[j];
-                dst[j].put(if total_w > 0.0 && cnt[j] == 0.0 {
-                    acc[j] / total_w
-                } else {
-                    f64::NAN
-                });
-            }
-        } else if na_thres >= 1.0 {
-            for j in 0..ntgt_lat {
-                let c = cnt[j];
-                dst[j].put(if c > 0.0 { acc[j] / c } else { f64::NAN });
-            }
-        } else {
-            for j in 0..ntgt_lat {
-                let total_w = lon_sum * lat_sums[j];
-                let c = cnt[j];
-                let missing_frac = if total_w > 0.0 {
-                    (1.0 - c / total_w).max(0.0)
-                } else {
-                    1.0
-                };
-                dst[j].put(if total_w > 0.0 && c > 0.0 && missing_frac <= na_thres {
-                    acc[j] / c
-                } else {
-                    f64::NAN
-                });
-            }
-        }
-    };
+/// 2D-parallel Pass 1 & Pass 2 for a single masked/NaN-bearing frame (`outer_size == 1`),
+/// reusing `pass1_nonan` / `pass2_nonan` on clean source and target blocks.
+#[allow(clippy::too_many_arguments)]
+fn run_frame_with_nans_par2d<S: F64OutSlot>(
+    field_slice: &[f64],
+    lon_weights: &[f64],
+    lat_weights: &[f64],
+    lon_plan: &WeightPlan,
+    lat_plan: &WeightPlan,
+    lat_sums: &[f64],
+    nsrc_lon: usize,
+    nsrc_lat: usize,
+    ntgt_lon: usize,
+    ntgt_lat: usize,
+    skipna: bool,
+    na_thres: f64,
+    mask: Option<&[bool]>,
+    out_slice: &mut [S],
+) {
+    let tmp_plane = nsrc_lon * ntgt_lat;
+    let strict_propagate = !skipna || na_thres == 0.0;
 
-    acc_buf.resize(ntgt_lat, 0.0);
-    cnt_buf.resize(ntgt_lat, 0.0);
-    match lon_plan {
-        WeightPlan::Sparse {
-            row_off,
-            cols,
-            vals,
-            row_sums,
-        } => {
-            for itgt_lon in 0..ntgt_lon {
-                let s = row_off[itgt_lon];
-                let e = row_off[itgt_lon + 1];
-                let dst = &mut out_slice[itgt_lon * ntgt_lat..(itgt_lon + 1) * ntgt_lat];
-                if s == e {
-                    for slot in dst.iter_mut() {
-                        slot.put(f64::NAN);
+    let mut tmp_total = vec![0.0_f64; tmp_plane];
+    let mut row_has_invalid = vec![false; nsrc_lon];
+
+    // Pass 1: partition source longitude rows into disjoint blocks.
+    let lon_block = (nsrc_lon / 4).clamp(16, 64);
+    let tmp_t_ch = DisjointChunksMut::new(&mut tmp_total, lon_block * ntgt_lat);
+    let n_chunks = tmp_t_ch.len();
+    let mut tmp_count_chunks: Vec<Vec<f64>> = vec![Vec::new(); n_chunks];
+    let tmp_c_ch = DisjointChunksMut::new(&mut tmp_count_chunks, 1);
+    let inv_ch = DisjointChunksMut::new(&mut row_has_invalid, lon_block);
+    debug_assert_eq!(n_chunks, inv_ch.len());
+
+    par_for_each_init(
+        n_chunks,
+        || (Vec::<f64>::new(), Vec::<f64>::new()),
+        |(f_val, f_mask), b_idx| {
+            let src_start = b_idx * lon_block;
+            let dst_t = tmp_t_ch.take(b_idx);
+            let dst_c_vec = tmp_c_ch.take_one(b_idx);
+            let inv = inv_ch.take(b_idx);
+            let nlon = inv.len();
+
+            let f_start = src_start * nsrc_lat;
+            let f_end = (src_start + nlon) * nsrc_lat;
+            let field_chunk = &field_slice[f_start..f_end];
+            let mask_chunk = mask.map(|m| &m[f_start..f_end]);
+
+            let mut chunk_has_invalid = false;
+            match mask_chunk {
+                Some(m) => {
+                    for r in 0..nlon {
+                        let rs = r * nsrc_lat;
+                        let re = rs + nsrc_lat;
+                        let dirty = field_chunk[rs..re]
+                            .iter()
+                            .zip(m[rs..re].iter())
+                            .any(|(&v, &ok)| !ok || v.is_nan());
+                        inv[r] = dirty;
+                        chunk_has_invalid |= dirty;
                     }
-                    continue;
                 }
-                acc_buf.fill(0.0);
-                cnt_buf.fill(0.0);
-                for p in s..e {
-                    let c = cols[p];
-                    let w = vals[p];
-                    let st = &tmp_total[c * ntgt_lat..(c + 1) * ntgt_lat];
-                    let sc = &tmp_count[c * ntgt_lat..(c + 1) * ntgt_lat];
-                    for j in 0..ntgt_lat {
-                        acc_buf[j] += w * st[j];
-                        cnt_buf[j] += w * sc[j];
+                None => {
+                    for r in 0..nlon {
+                        let rs = r * nsrc_lat;
+                        let re = rs + nsrc_lat;
+                        let dirty = field_chunk[rs..re].iter().any(|v| v.is_nan());
+                        inv[r] = dirty;
+                        chunk_has_invalid |= dirty;
                     }
                 }
-                write_row(dst, acc_buf, cnt_buf, row_sums[itgt_lon]);
             }
-        }
-        WeightPlan::Dense {
-            row_sums, lb, le, ..
-        } => {
-            for itgt_lon in 0..ntgt_lon {
-                let lw = &lon_weights[itgt_lon * nsrc_lon..(itgt_lon + 1) * nsrc_lon];
-                let dst = &mut out_slice[itgt_lon * ntgt_lat..(itgt_lon + 1) * ntgt_lat];
-                acc_buf.fill(0.0);
-                cnt_buf.fill(0.0);
-                for isrc_lon in lb[itgt_lon]..le[itgt_lon] {
-                    let w = lw[isrc_lon];
-                    let st = &tmp_total[isrc_lon * ntgt_lat..(isrc_lon + 1) * ntgt_lat];
-                    let sc = &tmp_count[isrc_lon * ntgt_lat..(isrc_lon + 1) * ntgt_lat];
-                    for j in 0..ntgt_lat {
-                        acc_buf[j] += w * st[j];
-                        cnt_buf[j] += w * sc[j];
-                    }
-                }
-                write_row(dst, acc_buf, cnt_buf, row_sums[itgt_lon]);
+
+            if !chunk_has_invalid {
+                pass1_nonan(
+                    field_chunk,
+                    lat_weights,
+                    lat_plan,
+                    nsrc_lat,
+                    ntgt_lat,
+                    nlon,
+                    dst_t,
+                );
+            } else {
+                dst_c_vec.resize(nlon * ntgt_lat, 0.0);
+                pass1_masked_rows(
+                    field_chunk,
+                    mask_chunk,
+                    lat_weights,
+                    lat_plan,
+                    nsrc_lat,
+                    ntgt_lat,
+                    nlon,
+                    strict_propagate,
+                    dst_t,
+                    dst_c_vec,
+                    f_val,
+                    f_mask,
+                );
             }
-        }
-    }
+        },
+    );
+
+    // Pass 2: partition target longitude rows into disjoint blocks.
+    let tgt_block = (ntgt_lon / 4).clamp(16, 64);
+    let out_ch = DisjointChunksMut::new(out_slice, tgt_block * ntgt_lat);
+    par_for_each_init(
+        out_ch.len(),
+        || (Vec::<f64>::new(), Vec::<f64>::new()),
+        |(acc_buf, cnt_buf), b_idx| {
+            let out_chunk = out_ch.take(b_idx);
+            let tgt_start = b_idx * tgt_block;
+            let tgt_count = out_chunk.len() / ntgt_lat;
+
+            let block_clean = match lon_plan {
+                WeightPlan::Sparse { row_off, cols, .. } => {
+                    let s = row_off[tgt_start];
+                    let e = row_off[tgt_start + tgt_count];
+                    !cols[s..e].iter().any(|&c| row_has_invalid[c])
+                }
+                WeightPlan::Dense { lb, le, .. } => {
+                    let mut clean = true;
+                    for itgt_lon in tgt_start..tgt_start + tgt_count {
+                        if row_has_invalid[lb[itgt_lon]..le[itgt_lon]]
+                            .iter()
+                            .any(|&v| v)
+                        {
+                            clean = false;
+                            break;
+                        }
+                    }
+                    clean
+                }
+            };
+
+            if block_clean {
+                pass2_nonan(
+                    &tmp_total,
+                    lon_weights,
+                    lon_plan,
+                    lat_sums,
+                    nsrc_lon,
+                    ntgt_lat,
+                    tgt_start,
+                    tgt_count,
+                    out_chunk,
+                    acc_buf,
+                );
+            } else {
+                pass2_masked_rows(
+                    &tmp_total,
+                    TmpCountView::Chunked {
+                        chunks: &tmp_count_chunks,
+                        lon_block,
+                        row_has_invalid: &row_has_invalid,
+                    },
+                    lon_weights,
+                    lon_plan,
+                    lat_sums,
+                    nsrc_lon,
+                    ntgt_lat,
+                    tgt_start,
+                    tgt_count,
+                    strict_propagate,
+                    na_thres,
+                    out_chunk,
+                    acc_buf,
+                    cnt_buf,
+                );
+            }
+        },
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1135,10 +1462,14 @@ fn conservative_regrid_impl<S: F64OutSlot>(
     let all_no_nan = active_mask.is_none()
         && work_est >= PAR_WORK_THRESHOLD
         && outer_size <= 24
-        && !par_for_each_any(outer_size, &|f| {
-            let start = f * src_plane;
-            field[start..start + src_plane].iter().any(|v| v.is_nan())
-        });
+        && if outer_size == 1 {
+            !slice_has_nan_par(&field[..src_plane])
+        } else {
+            !par_for_each_any(outer_size, &|f| {
+                let start = f * src_plane;
+                field[start..start + src_plane].iter().any(|v| v.is_nan())
+            })
+        };
 
     if all_no_nan && work_est >= PAR_WORK_THRESHOLD {
         let mut tmp_all = vec![0.0_f64; outer_size * tmp_plane];
@@ -1269,6 +1600,23 @@ fn conservative_regrid_impl<S: F64OutSlot>(
             let f_s = &src[idx * src_plane..(idx + 1) * src_plane];
             run_frame(st, (f_s, out_ch.take(idx)));
         });
+    } else if outer_size == 1 && tgt_plane >= PAR_WORK_THRESHOLD {
+        run_frame_with_nans_par2d(
+            &field[..src_plane],
+            lon_weights,
+            lat_weights,
+            &lon_plan,
+            &lat_plan,
+            lat_sums,
+            nsrc_lon,
+            nsrc_lat,
+            ntgt_lon,
+            ntgt_lat,
+            skipna,
+            na_thres,
+            active_mask,
+            &mut out[..tgt_plane],
+        );
     } else {
         let mut st = FrameScratch::default();
         for pair in field[..outer_size * src_plane]
@@ -1602,11 +1950,15 @@ fn bilinear_regrid_nd_impl<S: F64OutSlot>(
     let active_mask = mask.filter(|m| m.iter().any(|&v| !v));
     let any_unmapped_lat = lat_b.iter().any(|b| b.unmapped);
 
-    let run_slice = |(field_slice, out_slice): (&[f64], &mut [S])| {
-        let has_nan_or_mask = active_mask.is_some() || field_slice.iter().any(|v| v.is_nan());
+    let run_rows = |field_slice: &[f64],
+                    out_rows: &mut [S],
+                    lon_start: usize,
+                    lon_count: usize,
+                    has_nan_or_mask: bool| {
         if !has_nan_or_mask {
-            for (ilon, lb) in lon_b.iter().enumerate() {
-                let out_row = &mut out_slice[ilon * ntgt_lat..(ilon + 1) * ntgt_lat];
+            for local_i in 0..lon_count {
+                let lb = lon_b[lon_start + local_i];
+                let out_row = &mut out_rows[local_i * ntgt_lat..(local_i + 1) * ntgt_lat];
                 if lb.unmapped {
                     for slot in out_row.iter_mut() {
                         slot.put(f64::NAN);
@@ -1646,8 +1998,9 @@ fn bilinear_regrid_nd_impl<S: F64OutSlot>(
         }
 
         let strict_propagate = !skipna || na_thres == 0.0;
-        for (ilon, lb) in lon_b.iter().enumerate() {
-            let out_row = &mut out_slice[ilon * ntgt_lat..(ilon + 1) * ntgt_lat];
+        for local_i in 0..lon_count {
+            let lb = lon_b[lon_start + local_i];
+            let out_row = &mut out_rows[local_i * ntgt_lat..(local_i + 1) * ntgt_lat];
             if lb.unmapped {
                 for slot in out_row.iter_mut() {
                     slot.put(f64::NAN);
@@ -1705,6 +2058,11 @@ fn bilinear_regrid_nd_impl<S: F64OutSlot>(
         }
     };
 
+    let run_slice = |(field_slice, out_slice): (&[f64], &mut [S])| {
+        let has_nan_or_mask = active_mask.is_some() || field_slice.iter().any(|v| v.is_nan());
+        run_rows(field_slice, out_slice, 0, ntgt_lon, has_nan_or_mask);
+    };
+
     if outer_size >= 2 && outer_size * tgt_plane >= PAR_WORK_THRESHOLD {
         let src = &field[..outer_size * src_plane];
         let out_ch = DisjointChunksMut::new(&mut out[..outer_size * tgt_plane], tgt_plane);
@@ -1713,6 +2071,23 @@ fn bilinear_regrid_nd_impl<S: F64OutSlot>(
                 &src[idx * src_plane..(idx + 1) * src_plane],
                 out_ch.take(idx),
             ));
+        });
+    } else if outer_size == 1 && tgt_plane >= PAR_WORK_THRESHOLD {
+        let field_slice = &field[..src_plane];
+        let has_nan_or_mask = active_mask.is_some() || slice_has_nan_par(field_slice);
+        let tgt_block = (ntgt_lon / 4).clamp(16, 64);
+        let out_ch = DisjointChunksMut::new(&mut out[..tgt_plane], tgt_block * ntgt_lat);
+        par_for_each_index(out_ch.len(), &|b_idx| {
+            let out_chunk = out_ch.take(b_idx);
+            let lon_start = b_idx * tgt_block;
+            let lon_count = out_chunk.len() / ntgt_lat;
+            run_rows(
+                field_slice,
+                out_chunk,
+                lon_start,
+                lon_count,
+                has_nan_or_mask,
+            );
         });
     } else {
         for pair in field[..outer_size * src_plane]
@@ -2938,5 +3313,520 @@ mod tests {
         )
         .unwrap();
         assert!((out[0] - 4.0).abs() < 1e-12);
+    }
+
+    fn assert_f64_slices_close(expected: &[f64], got: &[f64], tol: f64, label: &str) {
+        assert_eq!(expected.len(), got.len(), "{label}: length mismatch");
+        for (idx, (&a, &b)) in expected.iter().zip(got.iter()).enumerate() {
+            if a.is_nan() {
+                assert!(b.is_nan(), "{label} idx={idx}: expected NaN, got {b}");
+            } else {
+                assert!(
+                    (a - b).abs() <= tol,
+                    "{label} idx={idx}: expected {a}, got {b} (diff={})",
+                    (a - b).abs()
+                );
+            }
+        }
+    }
+
+    fn conservative_serial_ref(
+        field: &[f64],
+        lon_weights: &[f64],
+        lat_weights: &[f64],
+        nsrc_lon: usize,
+        nsrc_lat: usize,
+        ntgt_lon: usize,
+        ntgt_lat: usize,
+        skipna: bool,
+        na_thres: f64,
+        mask: Option<&[bool]>,
+    ) -> Vec<f64> {
+        let lon_plan = WeightPlan::build(lon_weights, ntgt_lon, nsrc_lon);
+        let lat_plan = WeightPlan::build(lat_weights, ntgt_lat, nsrc_lat);
+        let lat_sums = match &lat_plan {
+            WeightPlan::Sparse { row_sums, .. } | WeightPlan::Dense { row_sums, .. } => {
+                row_sums.as_slice()
+            }
+        };
+        let mut out = vec![0.0_f64; ntgt_lon * ntgt_lat];
+        let mut f_val = Vec::new();
+        let mut f_mask = Vec::new();
+        let mut tmp_total = Vec::new();
+        let mut tmp_count = Vec::new();
+        let mut acc_buf = Vec::new();
+        let mut cnt_buf = Vec::new();
+        run_frame_with_nans(
+            field,
+            lon_weights,
+            lat_weights,
+            &lon_plan,
+            &lat_plan,
+            lat_sums,
+            nsrc_lon,
+            nsrc_lat,
+            ntgt_lon,
+            ntgt_lat,
+            skipna,
+            na_thres,
+            mask,
+            &mut out,
+            &mut f_val,
+            &mut f_mask,
+            &mut tmp_total,
+            &mut tmp_count,
+            &mut acc_buf,
+            &mut cnt_buf,
+        );
+        out
+    }
+
+    #[test]
+    fn conservative_2d_parallel_masked_parity_and_edge_cases() {
+        // Choose dimensions with tgt_plane = 180 * 96 = 17_280 >= PAR_WORK_THRESHOLD (16_384).
+        let nsrc_lon = 200usize;
+        let nsrc_lat = 104usize;
+        let ntgt_lon = 180usize;
+        let ntgt_lat = 96usize;
+        assert!(ntgt_lon * ntgt_lat >= PAR_WORK_THRESHOLD);
+
+        let slon: Vec<f64> = (0..nsrc_lon)
+            .map(|i| (i as f64) * (2.0 * PI / nsrc_lon as f64))
+            .collect();
+        let slat: Vec<f64> = (0..nsrc_lat)
+            .map(|i| -1.5 + (i as f64) * (3.0 / (nsrc_lat - 1) as f64))
+            .collect();
+        let tlon: Vec<f64> = (0..ntgt_lon)
+            .map(|i| (i as f64) * (2.0 * PI / ntgt_lon as f64))
+            .collect();
+        let tlat: Vec<f64> = (0..ntgt_lat)
+            .map(|i| -1.45 + (i as f64) * (2.9 / (ntgt_lat - 1) as f64))
+            .collect();
+
+        // 1. Sparse weights (including unmapped zero rows via regional bounds)
+        let wx_sparse = conservative_longitude_weights(&slon, &tlon).unwrap();
+        let wl_sparse = conservative_latitude_weights(&slat, &tlat).unwrap();
+
+        let mut wx_sparse_unmapped = wx_sparse.clone();
+        // Zero out two target longitude rows to exercise `s == e` in Sparse Pass 2.
+        wx_sparse_unmapped[0..nsrc_lon].fill(0.0);
+        wx_sparse_unmapped[75 * nsrc_lon..76 * nsrc_lon].fill(0.0);
+
+        // 2. Dense non-negative weights (> 30% non-zero)
+        let mut wx_dense = vec![0.0_f64; ntgt_lon * nsrc_lon];
+        for itx in 0..ntgt_lon {
+            for isx in 0..nsrc_lon {
+                if (itx + isx) % 2 == 0 {
+                    wx_dense[itx * nsrc_lon + isx] = 1.0 + (isx % 7) as f64 * 0.1;
+                }
+            }
+            let s: f64 = wx_dense[itx * nsrc_lon..(itx + 1) * nsrc_lon].iter().sum();
+            for v in &mut wx_dense[itx * nsrc_lon..(itx + 1) * nsrc_lon] {
+                *v /= s;
+            }
+        }
+        let mut wl_dense = vec![0.0_f64; ntgt_lat * nsrc_lat];
+        for ity in 0..ntgt_lat {
+            for isy in 0..nsrc_lat {
+                if (ity + isy) % 2 == 0 {
+                    wl_dense[ity * nsrc_lat + isy] = 1.0 + (isy % 5) as f64 * 0.2;
+                }
+            }
+            let s: f64 = wl_dense[ity * nsrc_lat..(ity + 1) * nsrc_lat].iter().sum();
+            for v in &mut wl_dense[ity * nsrc_lat..(ity + 1) * nsrc_lat] {
+                *v /= s;
+            }
+        }
+
+        // 3. Dense weights with negative entries (degree-valued coordinates)
+        let slon_deg: Vec<f64> = (0..nsrc_lon).map(|i| i as f64 * 1.8).collect();
+        let slat_deg: Vec<f64> = (0..nsrc_lat).map(|i| -88.0 + i as f64 * 1.7).collect();
+        let tlon_deg: Vec<f64> = (0..ntgt_lon).map(|i| 0.5 + i as f64 * 2.0).collect();
+        let tlat_deg: Vec<f64> = (0..ntgt_lat).map(|i| -85.0 + i as f64 * 1.75).collect();
+        let wx_neg = conservative_longitude_weights(&slon_deg, &tlon_deg).unwrap();
+        let wl_neg = conservative_latitude_weights(&slat_deg, &tlat_deg).unwrap();
+        assert!(wl_neg.iter().any(|&w| w < 0.0));
+
+        // Build base 0%-NaN, 1-NaN, 30%-NaN, and all-NaN fields
+        let base: Vec<f64> = (0..nsrc_lon * nsrc_lat)
+            .map(|idx| ((idx * 29 + 11) % 131) as f64 * 0.15 - 8.0)
+            .collect();
+        let mut single_nan = base.clone();
+        single_nan[13 * nsrc_lat + 42] = f64::NAN;
+        let mut thirty_pct_nan = base.clone();
+        for (idx, v) in thirty_pct_nan.iter_mut().enumerate() {
+            if idx % 10 < 3 {
+                *v = f64::NAN;
+            }
+        }
+        let all_nan = vec![f64::NAN; nsrc_lon * nsrc_lat];
+
+        let partial_mask: Vec<bool> = (0..nsrc_lon * nsrc_lat).map(|i| i % 7 != 0).collect();
+
+        for (w_name, wx, wl) in [
+            ("sparse_unmapped", &wx_sparse_unmapped, &wl_sparse),
+            ("dense", &wx_dense, &wl_dense),
+            ("dense_neg", &wx_neg, &wl_neg),
+        ] {
+            for (f_name, field) in [
+                ("0pct_nan", &base),
+                ("1_nan", &single_nan),
+                ("30pct_nan", &thirty_pct_nan),
+                ("all_nan", &all_nan),
+            ] {
+                let expected = conservative_serial_ref(
+                    field, wx, wl, nsrc_lon, nsrc_lat, ntgt_lon, ntgt_lat, true, 1.0, None,
+                );
+                let mut got = vec![0.0_f64; ntgt_lon * ntgt_lat];
+                conservative_regrid(
+                    field, wx, wl, 1, nsrc_lon, nsrc_lat, ntgt_lon, ntgt_lat, &mut got,
+                );
+                assert_f64_slices_close(&expected, &got, 1e-12, &format!("{w_name}/{f_name}"));
+            }
+        }
+
+        // Verify skipna=false, na_thres=0.25, and 2D mask via uninit API
+        for &(skipna, na_thres, use_mask) in &[
+            (false, 1.0, false),
+            (true, 0.0, false),
+            (true, 0.25, false),
+            (true, 0.5, true),
+            (false, 1.0, true),
+        ] {
+            let mask_opt = if use_mask {
+                Some(partial_mask.as_slice())
+            } else {
+                None
+            };
+            let field_in = if use_mask { &base } else { &thirty_pct_nan };
+            let expected = conservative_serial_ref(
+                field_in, &wx_sparse, &wl_sparse, nsrc_lon, nsrc_lat, ntgt_lon, ntgt_lat, skipna,
+                na_thres, mask_opt,
+            );
+            let mut out_uninit: Vec<MaybeUninit<f64>> =
+                vec![MaybeUninit::uninit(); ntgt_lon * ntgt_lat];
+            conservative_regrid_uninit_with_options(
+                field_in,
+                &wx_sparse,
+                &wl_sparse,
+                1,
+                nsrc_lon,
+                nsrc_lat,
+                ntgt_lon,
+                ntgt_lat,
+                skipna,
+                na_thres,
+                mask_opt,
+                &mut out_uninit,
+            )
+            .unwrap();
+            let got: Vec<f64> = out_uninit
+                .into_iter()
+                .map(|slot| {
+                    // SAFETY: conservative_regrid_uninit_with_options initializes every output slot.
+                    unsafe { slot.assume_init() }
+                })
+                .collect();
+            assert_f64_slices_close(
+                &expected,
+                &got,
+                1e-12,
+                &format!("opts skipna={skipna} na_thres={na_thres} mask={use_mask}"),
+            );
+        }
+    }
+
+    #[test]
+    fn conservative_and_bilinear_2d_parallel_degenerate_grids() {
+        // Case 1: ntgt_lon == 1 with ntgt_lat >= PAR_WORK_THRESHOLD
+        let nsrc_lon = 4usize;
+        let nsrc_lat = 100usize;
+        let ntgt_lon = 1usize;
+        let ntgt_lat = 16_500usize;
+        let slon: Vec<f64> = (0..nsrc_lon).map(|i| i as f64 * 0.5).collect();
+        let slat: Vec<f64> = (0..nsrc_lat)
+            .map(|i| -1.4 + (i as f64) * (2.8 / (nsrc_lat - 1) as f64))
+            .collect();
+        let tlon = vec![0.75_f64];
+        let tlat: Vec<f64> = (0..ntgt_lat)
+            .map(|i| -1.35 + (i as f64) * (2.7 / (ntgt_lat - 1) as f64))
+            .collect();
+
+        let wx = conservative_longitude_weights(&slon, &tlon).unwrap();
+        let wl = conservative_latitude_weights(&slat, &tlat).unwrap();
+        let mut field: Vec<f64> = (0..nsrc_lon * nsrc_lat)
+            .map(|i| (i % 53) as f64 * 0.2 - 3.0)
+            .collect();
+        field[7] = f64::NAN;
+
+        let expected_c = conservative_serial_ref(
+            &field, &wx, &wl, nsrc_lon, nsrc_lat, ntgt_lon, ntgt_lat, true, 1.0, None,
+        );
+        let mut got_c = vec![0.0_f64; ntgt_lon * ntgt_lat];
+        conservative_regrid(
+            &field, &wx, &wl, 1, nsrc_lon, nsrc_lat, ntgt_lon, ntgt_lat, &mut got_c,
+        );
+        assert_f64_slices_close(&expected_c, &got_c, 1e-12, "degenerate ntgt_lon=1 cons");
+
+        let mut got_b = vec![0.0_f64; ntgt_lon * ntgt_lat];
+        bilinear_regrid_nd_with_options(
+            &field, &slon, &slat, &tlon, &tlat, 1, false, true, true, 1.0, None, &mut got_b,
+        )
+        .unwrap();
+        assert_eq!(got_b.len(), ntgt_lat);
+        assert!(got_b.iter().any(|v| v.is_finite()));
+
+        // Case 2: nsrc_lon == 1 with ntgt_lon * ntgt_lat >= PAR_WORK_THRESHOLD
+        let nsrc_lon2 = 1usize;
+        let nsrc_lat2 = 100usize;
+        let ntgt_lon2 = 100usize;
+        let ntgt_lat2 = 170usize;
+        let slon2 = vec![1.0_f64];
+        let tlon2: Vec<f64> = (0..ntgt_lon2)
+            .map(|i| (i as f64) * (2.0 * PI / ntgt_lon2 as f64))
+            .collect();
+        let tlat2: Vec<f64> = (0..ntgt_lat2)
+            .map(|i| -1.35 + (i as f64) * (2.7 / (ntgt_lat2 - 1) as f64))
+            .collect();
+        let wx2 = conservative_longitude_weights(&slon2, &tlon2).unwrap();
+        let wl2 = conservative_latitude_weights(&slat, &tlat2).unwrap();
+        let mut field2: Vec<f64> = (0..nsrc_lon2 * nsrc_lat2)
+            .map(|i| (i as f64) * 0.5 + 1.0)
+            .collect();
+        field2[50] = f64::NAN;
+
+        let expected_c2 = conservative_serial_ref(
+            &field2, &wx2, &wl2, nsrc_lon2, nsrc_lat2, ntgt_lon2, ntgt_lat2, true, 1.0, None,
+        );
+        let mut got_c2 = vec![0.0_f64; ntgt_lon2 * ntgt_lat2];
+        conservative_regrid(
+            &field2,
+            &wx2,
+            &wl2,
+            1,
+            nsrc_lon2,
+            nsrc_lat2,
+            ntgt_lon2,
+            ntgt_lat2,
+            &mut got_c2,
+        );
+        assert_f64_slices_close(&expected_c2, &got_c2, 1e-12, "degenerate nsrc_lon=1 cons");
+    }
+
+    #[test]
+    fn bilinear_2d_parallel_exact_parity() {
+        let nsrc_lon = 128usize;
+        let nsrc_lat = 65usize;
+        let ntgt_lon = 192usize;
+        let ntgt_lat = 96usize;
+        assert!(ntgt_lon * ntgt_lat >= PAR_WORK_THRESHOLD);
+
+        let slon: Vec<f64> = (0..nsrc_lon)
+            .map(|i| (i as f64) * (2.0 * PI / nsrc_lon as f64))
+            .collect();
+        let slat: Vec<f64> = (0..nsrc_lat)
+            .map(|i| -1.4 + (i as f64) * (2.8 / (nsrc_lat - 1) as f64))
+            .collect();
+        let tlon: Vec<f64> = (0..ntgt_lon)
+            .map(|i| -0.1 + (i as f64) * (2.0 * PI / ntgt_lon as f64))
+            .collect();
+        let tlat: Vec<f64> = (0..ntgt_lat)
+            .map(|i| -1.5 + (i as f64) * (3.0 / (ntgt_lat - 1) as f64))
+            .collect();
+
+        let base: Vec<f64> = (0..nsrc_lon * nsrc_lat)
+            .map(|i| ((i * 19 + 5) % 97) as f64 * 0.25 - 12.0)
+            .collect();
+        let mut with_nans = base.clone();
+        for (i, v) in with_nans.iter_mut().enumerate() {
+            if i % 10 < 3 {
+                *v = f64::NAN;
+            }
+        }
+        let mask: Vec<bool> = (0..nsrc_lon * nsrc_lat).map(|i| i % 9 != 0).collect();
+
+        // Compare 2D outer_size=1 (parallel row chunks) against outer_size=2 (frame-parallel)
+        // which executes the exact same `run_rows` logic on each duplicated frame.
+        for &(periodic, unmapped_to_nan, skipna, na_thres, use_nans, use_mask) in &[
+            (false, false, false, 1.0, false, false),
+            (true, true, false, 1.0, false, false),
+            (false, true, false, 1.0, true, false),
+            (false, true, true, 1.0, true, false),
+            (true, true, true, 0.3, true, true),
+        ] {
+            let f1 = if use_nans { &with_nans } else { &base };
+            let mut f2 = Vec::with_capacity(2 * f1.len());
+            f2.extend_from_slice(f1);
+            f2.extend_from_slice(f1);
+            let mask_opt = if use_mask {
+                Some(mask.as_slice())
+            } else {
+                None
+            };
+
+            let mut expected2 = vec![0.0_f64; 2 * ntgt_lon * ntgt_lat];
+            bilinear_regrid_nd_with_options(
+                &f2,
+                &slon,
+                &slat,
+                &tlon,
+                &tlat,
+                2,
+                periodic,
+                unmapped_to_nan,
+                skipna,
+                na_thres,
+                mask_opt,
+                &mut expected2,
+            )
+            .unwrap();
+
+            let mut out_uninit: Vec<MaybeUninit<f64>> =
+                vec![MaybeUninit::uninit(); ntgt_lon * ntgt_lat];
+            bilinear_regrid_nd_uninit_with_options(
+                f1,
+                &slon,
+                &slat,
+                &tlon,
+                &tlat,
+                1,
+                periodic,
+                unmapped_to_nan,
+                skipna,
+                na_thres,
+                mask_opt,
+                &mut out_uninit,
+            )
+            .unwrap();
+            let got1: Vec<f64> = out_uninit
+                .into_iter()
+                .map(|slot| {
+                    // SAFETY: bilinear_regrid_nd_uninit_with_options initializes every output slot.
+                    unsafe { slot.assume_init() }
+                })
+                .collect();
+
+            assert_f64_slices_close(
+                &expected2[..ntgt_lon * ntgt_lat],
+                &got1,
+                0.0,
+                &format!(
+                    "bilinear periodic={periodic} unmapped={unmapped_to_nan} skipna={skipna} na_thres={na_thres} nans={use_nans} mask={use_mask}"
+                ),
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_2d_regrid_parallel_speedup() {
+        use skyborn_core::run_with_workers;
+        use std::time::Instant;
+
+        let nsrc_lon = 3600usize;
+        let nsrc_lat = 1800usize;
+        let slon: Vec<f64> = (0..nsrc_lon)
+            .map(|i| (i as f64) * (2.0 * PI / nsrc_lon as f64))
+            .collect();
+        let slat: Vec<f64> = (0..nsrc_lat)
+            .map(|i| -FRAC_PI_2 + (i as f64 + 0.5) * (PI / nsrc_lat as f64))
+            .collect();
+
+        // Conservative: 3600x1800 -> 1800x900
+        let c_tlon_n = 1800usize;
+        let c_tlat_n = 900usize;
+        let c_tlon: Vec<f64> = (0..c_tlon_n)
+            .map(|i| (i as f64) * (2.0 * PI / c_tlon_n as f64))
+            .collect();
+        let c_tlat: Vec<f64> = (0..c_tlat_n)
+            .map(|i| -FRAC_PI_2 + (i as f64 + 0.5) * (PI / c_tlat_n as f64))
+            .collect();
+        let wx = conservative_longitude_weights(&slon, &c_tlon).unwrap();
+        let wl = conservative_latitude_weights(&slat, &c_tlat).unwrap();
+
+        let base: Vec<f64> = (0..nsrc_lon * nsrc_lat)
+            .map(|i| ((i * 17 + 3) % 101) as f64 * 0.25 - 10.0)
+            .collect();
+        let mut one_nan = base.clone();
+        one_nan[nsrc_lat * 100 + 50] = f64::NAN;
+        let mut pct30_nan = base.clone();
+        for (i, v) in pct30_nan.iter_mut().enumerate() {
+            if i % 10 < 3 {
+                *v = f64::NAN;
+            }
+        }
+
+        let mut c_out = vec![0.0_f64; c_tlon_n * c_tlat_n];
+        for (label, field) in [
+            ("cons_0pct_nan", &base),
+            ("cons_1_nan", &one_nan),
+            ("cons_30pct_nan", &pct30_nan),
+        ] {
+            // Warmup
+            conservative_regrid(
+                field, &wx, &wl, 1, nsrc_lon, nsrc_lat, c_tlon_n, c_tlat_n, &mut c_out,
+            );
+            let t1 = run_with_workers(Some(1), || {
+                let s = Instant::now();
+                for _ in 0..3 {
+                    conservative_regrid(
+                        field, &wx, &wl, 1, nsrc_lon, nsrc_lat, c_tlon_n, c_tlat_n, &mut c_out,
+                    );
+                }
+                s.elapsed().as_secs_f64() * 1000.0 / 3.0
+            })
+            .unwrap();
+            let t4 = run_with_workers(Some(4), || {
+                let s = Instant::now();
+                for _ in 0..3 {
+                    conservative_regrid(
+                        field, &wx, &wl, 1, nsrc_lon, nsrc_lat, c_tlon_n, c_tlat_n, &mut c_out,
+                    );
+                }
+                s.elapsed().as_secs_f64() * 1000.0 / 3.0
+            })
+            .unwrap();
+            eprintln!(
+                "{label}: 1t={t1:.2} ms, 4t={t4:.2} ms, speedup={:.2}x",
+                t1 / t4
+            );
+        }
+
+        // Bilinear: 3600x1800 -> 7200x3600
+        let b_tlon_n = 7200usize;
+        let b_tlat_n = 3600usize;
+        let b_tlon: Vec<f64> = (0..b_tlon_n)
+            .map(|i| (i as f64) * (2.0 * PI / b_tlon_n as f64))
+            .collect();
+        let b_tlat: Vec<f64> = (0..b_tlat_n)
+            .map(|i| -FRAC_PI_2 + (i as f64 + 0.5) * (PI / b_tlat_n as f64))
+            .collect();
+        let mut b_out = vec![0.0_f64; b_tlon_n * b_tlat_n];
+
+        for (label, field) in [("bilin_0pct_nan", &base), ("bilin_30pct_nan", &pct30_nan)] {
+            bilinear_regrid_nd(field, &slon, &slat, &b_tlon, &b_tlat, 1, &mut b_out).unwrap();
+            let t1 = run_with_workers(Some(1), || {
+                let s = Instant::now();
+                for _ in 0..3 {
+                    bilinear_regrid_nd(field, &slon, &slat, &b_tlon, &b_tlat, 1, &mut b_out)
+                        .unwrap();
+                }
+                s.elapsed().as_secs_f64() * 1000.0 / 3.0
+            })
+            .unwrap();
+            let t4 = run_with_workers(Some(4), || {
+                let s = Instant::now();
+                for _ in 0..3 {
+                    bilinear_regrid_nd(field, &slon, &slat, &b_tlon, &b_tlat, 1, &mut b_out)
+                        .unwrap();
+                }
+                s.elapsed().as_secs_f64() * 1000.0 / 3.0
+            })
+            .unwrap();
+            eprintln!(
+                "{label}: 1t={t1:.2} ms, 4t={t4:.2} ms, speedup={:.2}x",
+                t1 / t4
+            );
+        }
     }
 }
