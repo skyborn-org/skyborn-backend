@@ -10,4 +10,6 @@ except ImportError:  # pragma: no cover
     except PackageNotFoundError:
         __version__ = "0.0.0+unknown"
 
-__all__ = ["__version__"]
+from ._workers import get_workers, set_workers
+
+__all__ = ["__version__", "get_workers", "set_workers"]
