@@ -79,6 +79,7 @@ rust/target/
 # Development notes and reports (not to be committed)
 /*.md
 !README.md
+!AGENTS.md
 
 # Temporary scripts and tools
 /analyze_coverage.py
