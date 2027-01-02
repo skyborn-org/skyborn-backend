@@ -729,6 +729,79 @@ fn trip2grd2_core_into<S: F64OutSlot>(
     0
 }
 
+#[derive(Clone, Copy)]
+struct ObsEuclid {
+    x: f64,
+    y: f64,
+    z: f64,
+    orig_idx: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ObsGeo {
+    x: f64,
+    y: f64,
+    z: f64,
+    y_sin: f64,
+    y_cos: f64,
+    ux: f64,
+    uy: f64,
+    uz: f64,
+    orig_idx: usize,
+}
+
+#[inline(always)]
+fn scan_y_band<T>(
+    obs: &[T],
+    mid: usize,
+    gy_n: f64,
+    get_y: impl Fn(&T) -> f64,
+    mut current_max_dy: f64,
+    mut visit: impl FnMut(&T, &mut f64),
+) {
+    let mut l = mid;
+    let mut r = mid;
+    loop {
+        let p = match (l > 0, r < obs.len()) {
+            (true, true) => {
+                let dy_l = gy_n - get_y(&obs[l - 1]);
+                let dy_r = get_y(&obs[r]) - gy_n;
+                if dy_r <= dy_l {
+                    if dy_r > current_max_dy {
+                        break;
+                    }
+                    let cand = &obs[r];
+                    r += 1;
+                    cand
+                } else {
+                    if dy_l > current_max_dy {
+                        break;
+                    }
+                    l -= 1;
+                    &obs[l]
+                }
+            }
+            (false, true) => {
+                if get_y(&obs[r]) - gy_n > current_max_dy {
+                    break;
+                }
+                let cand = &obs[r];
+                r += 1;
+                cand
+            }
+            (true, false) => {
+                if gy_n - get_y(&obs[l - 1]) > current_max_dy {
+                    break;
+                }
+                l -= 1;
+                &obs[l]
+            }
+            (false, false) => break,
+        };
+        visit(p, &mut current_max_dy);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn trip2grd3_core_into<S: F64OutSlot>(
     x: &[f64],
@@ -803,56 +876,264 @@ fn trip2grd3_core_into<S: F64OutSlot>(
         write_slice_copy(gout, &gvals);
         return -11;
     }
+    if !(ddcrit > 0.0) {
+        write_slice_copy(gout, &gvals);
+        return 0;
+    }
 
-    let re = 6371.2200_f64;
-    let rad = 4.0_f64 * 1.0_f64.atan() / 180.0_f64;
-    let (y_sin, y_cos): (Vec<f64>, Vec<f64>) = if method != 0 {
-        y.iter().map(|&v| (v * rad).sin_cos()).unzip()
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let use_par = (method != 0 && mx * ny * kpts >= TRIPLE_TRIG_PAR_THRESHOLD)
+        || mx * ny * kpts >= PAR_WORK_THRESHOLD;
 
-    let solve_row = |(n, (gout_row, dout_row)): (usize, (&mut [f64], &mut [f64]))| {
-        let gy_n = gyout[n];
-        let (sin_r, cos_r) = (gy_n * rad).sin_cos();
-        for m in 0..mx {
-            if dout_row[m] != 0.0 {
-                let gx_m = gxout[m];
-                let mut best_d = dout_row[m];
-                let mut best_z = gout_row[m];
-                for k in 0..kpts {
-                    let dd = if method == 0 {
-                        let dxk = x[k] - gx_m;
-                        let dyk = y[k] - gy_n;
-                        (dxk * dxk + dyk * dyk).sqrt()
-                    } else {
-                        let atmp = (sin_r * y_sin[k]
-                            + cos_r * y_cos[k] * ((x[k] - gx_m) * rad).cos())
-                        .clamp(-1.0, 1.0);
-                        atmp.acos() * re
-                    };
-                    if z[k] != zmsg && dd < best_d && dd < ddcrit {
-                        best_d = dd;
-                        best_z = z[k];
-                    }
+    if method == 0 {
+        let mut obs = Vec::with_capacity(kpts);
+        let mut all_y_finite = gyout.iter().all(|v| v.is_finite());
+        for k in 0..kpts {
+            if z[k] != zmsg {
+                let yk = y[k];
+                if !yk.is_finite() {
+                    all_y_finite = false;
                 }
-                dout_row[m] = best_d;
-                gout_row[m] = best_z;
+                obs.push(ObsEuclid {
+                    x: x[k],
+                    y: yk,
+                    z: z[k],
+                    orig_idx: k,
+                });
             }
         }
-    };
+        if obs.is_empty() {
+            write_slice_copy(gout, &gvals);
+            return 0;
+        }
+        if all_y_finite {
+            obs.sort_by(|a, b| a.y.total_cmp(&b.y));
+        }
+        let obs_slice = obs.as_slice();
 
-    if (method != 0 && mx * ny * kpts >= TRIPLE_TRIG_PAR_THRESHOLD)
-        || mx * ny * kpts >= PAR_WORK_THRESHOLD
-    {
-        let gv_ch = DisjointChunksMut::new(&mut gvals, mx);
-        let dd_ch = DisjointChunksMut::new(&mut dout, mx);
-        par_for_each_index(gv_ch.len(), &|row| {
-            solve_row((row, (gv_ch.take(row), dd_ch.take(row))));
-        });
+        let solve_row = |(n, (gout_row, dout_row)): (usize, (&mut [f64], &mut [f64]))| {
+            let gy_n = gyout[n];
+            if all_y_finite {
+                let mid = obs_slice.partition_point(|p| p.y < gy_n);
+                for m in 0..mx {
+                    if dout_row[m] == 0.0 {
+                        continue;
+                    }
+                    let gx_m = gxout[m];
+                    let mut best_d = dout_row[m];
+                    let mut best_z = gout_row[m];
+                    let mut best_k = usize::MAX;
+                    let best_limit = best_d.min(ddcrit);
+                    let mut prune_d2 = best_limit * best_limit * (1.0 + 1e-12);
+
+                    scan_y_band(
+                        obs_slice,
+                        mid,
+                        gy_n,
+                        |p| p.y,
+                        best_limit,
+                        |p, current_max_dy| {
+                            let dxk = p.x - gx_m;
+                            let dyk = p.y - gy_n;
+                            let d2 = dxk * dxk + dyk * dyk;
+                            if d2 > prune_d2 {
+                                return;
+                            }
+                            let dd = d2.sqrt();
+                            if dd < ddcrit {
+                                if dd < best_d {
+                                    best_d = dd;
+                                    best_z = p.z;
+                                    best_k = p.orig_idx;
+                                    let lim = best_d.min(ddcrit);
+                                    *current_max_dy = lim;
+                                    prune_d2 = lim * lim * (1.0 + 1e-12);
+                                } else if best_k != usize::MAX
+                                    && dd == best_d
+                                    && p.orig_idx < best_k
+                                {
+                                    best_z = p.z;
+                                    best_k = p.orig_idx;
+                                }
+                            }
+                        },
+                    );
+                    dout_row[m] = best_d;
+                    gout_row[m] = best_z;
+                }
+            } else {
+                for m in 0..mx {
+                    if dout_row[m] != 0.0 {
+                        let gx_m = gxout[m];
+                        let mut best_d = dout_row[m];
+                        let mut best_z = gout_row[m];
+                        for p in obs_slice {
+                            let dxk = p.x - gx_m;
+                            let dyk = p.y - gy_n;
+                            let dd = (dxk * dxk + dyk * dyk).sqrt();
+                            if dd < best_d && dd < ddcrit {
+                                best_d = dd;
+                                best_z = p.z;
+                            }
+                        }
+                        dout_row[m] = best_d;
+                        gout_row[m] = best_z;
+                    }
+                }
+            }
+        };
+
+        if use_par {
+            let gv_ch = DisjointChunksMut::new(&mut gvals, mx);
+            let dd_ch = DisjointChunksMut::new(&mut dout, mx);
+            par_for_each_index(gv_ch.len(), &|row| {
+                solve_row((row, (gv_ch.take(row), dd_ch.take(row))));
+            });
+        } else {
+            for pair in gvals.chunks_mut(mx).zip(dout.chunks_mut(mx)).enumerate() {
+                solve_row(pair);
+            }
+        }
     } else {
-        for pair in gvals.chunks_mut(mx).zip(dout.chunks_mut(mx)).enumerate() {
-            solve_row(pair);
+        let re = 6371.2200_f64;
+        let rad = 4.0_f64 * 1.0_f64.atan() / 180.0_f64;
+        let max_arc_d = std::f64::consts::PI * re;
+        let re_rad = re * rad;
+
+        let mut obs = Vec::with_capacity(kpts);
+        let mut use_y_bands = gyout.iter().all(|v| (-90.0..=90.0).contains(v));
+        for k in 0..kpts {
+            if z[k] != zmsg {
+                let xk = x[k];
+                let yk = y[k];
+                if !(-90.0..=90.0).contains(&yk) {
+                    use_y_bands = false;
+                }
+                let (y_sin, y_cos) = (yk * rad).sin_cos();
+                let (x_sin, x_cos) = (xk * rad).sin_cos();
+                obs.push(ObsGeo {
+                    x: xk,
+                    y: yk,
+                    z: z[k],
+                    y_sin,
+                    y_cos,
+                    ux: y_cos * x_cos,
+                    uy: y_cos * x_sin,
+                    uz: y_sin,
+                    orig_idx: k,
+                });
+            }
+        }
+        if obs.is_empty() {
+            write_slice_copy(gout, &gvals);
+            return 0;
+        }
+        if use_y_bands {
+            obs.sort_by(|a, b| a.y.total_cmp(&b.y));
+        }
+        let obs_slice = obs.as_slice();
+        let (gx_sin, gx_cos): (Vec<f64>, Vec<f64>) = if use_y_bands {
+            gxout.iter().map(|&v| (v * rad).sin_cos()).unzip()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let solve_row = |(n, (gout_row, dout_row)): (usize, (&mut [f64], &mut [f64]))| {
+            let gy_n = gyout[n];
+            let (sin_r, cos_r) = (gy_n * rad).sin_cos();
+            if use_y_bands {
+                let gz_u = sin_r;
+                let mid = obs_slice.partition_point(|p| p.y < gy_n);
+                for m in 0..mx {
+                    if dout_row[m] == 0.0 {
+                        continue;
+                    }
+                    let gx_m = gxout[m];
+                    let gx_u = cos_r * gx_cos[m];
+                    let gy_u = cos_r * gx_sin[m];
+                    let mut best_d = dout_row[m];
+                    let mut best_z = gout_row[m];
+                    let mut best_k = usize::MAX;
+                    let best_limit = best_d.min(ddcrit);
+                    let init_max_dy = best_limit / re_rad + 1e-9;
+                    let mut prune_cos = if best_limit < max_arc_d {
+                        (best_limit / re).cos() - 1e-12
+                    } else {
+                        -2.0
+                    };
+
+                    scan_y_band(
+                        obs_slice,
+                        mid,
+                        gy_n,
+                        |p| p.y,
+                        init_max_dy,
+                        |p, current_max_dy| {
+                            let dot = gz_u * p.uz + gx_u * p.ux + gy_u * p.uy;
+                            if dot < prune_cos {
+                                return;
+                            }
+                            let atmp = (sin_r * p.y_sin
+                                + cos_r * p.y_cos * ((p.x - gx_m) * rad).cos())
+                            .clamp(-1.0, 1.0);
+                            let dd = atmp.acos() * re;
+                            if dd < ddcrit {
+                                if dd < best_d {
+                                    best_d = dd;
+                                    best_z = p.z;
+                                    best_k = p.orig_idx;
+                                    let lim = best_d.min(ddcrit);
+                                    *current_max_dy = lim / re_rad + 1e-9;
+                                    prune_cos = if lim < max_arc_d {
+                                        (lim / re).cos() - 1e-12
+                                    } else {
+                                        -2.0
+                                    };
+                                } else if best_k != usize::MAX
+                                    && dd == best_d
+                                    && p.orig_idx < best_k
+                                {
+                                    best_z = p.z;
+                                    best_k = p.orig_idx;
+                                }
+                            }
+                        },
+                    );
+                    dout_row[m] = best_d;
+                    gout_row[m] = best_z;
+                }
+            } else {
+                for m in 0..mx {
+                    if dout_row[m] != 0.0 {
+                        let gx_m = gxout[m];
+                        let mut best_d = dout_row[m];
+                        let mut best_z = gout_row[m];
+                        for p in obs_slice {
+                            let atmp = (sin_r * p.y_sin
+                                + cos_r * p.y_cos * ((p.x - gx_m) * rad).cos())
+                            .clamp(-1.0, 1.0);
+                            let dd = atmp.acos() * re;
+                            if dd < best_d && dd < ddcrit {
+                                best_d = dd;
+                                best_z = p.z;
+                            }
+                        }
+                        dout_row[m] = best_d;
+                        gout_row[m] = best_z;
+                    }
+                }
+            }
+        };
+
+        if use_par {
+            let gv_ch = DisjointChunksMut::new(&mut gvals, mx);
+            let dd_ch = DisjointChunksMut::new(&mut dout, mx);
+            par_for_each_index(gv_ch.len(), &|row| {
+                solve_row((row, (gv_ch.take(row), dd_ch.take(row))));
+            });
+        } else {
+            for pair in gvals.chunks_mut(mx).zip(dout.chunks_mut(mx)).enumerate() {
+                solve_row(pair);
+            }
         }
     }
 
@@ -1738,5 +2019,369 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trip2grd3_brute_force_oracle(
+        x: &[f64],
+        y: &[f64],
+        z: &[f64],
+        zmsg: f64,
+        gxout: &[f64],
+        gyout: &[f64],
+        mflag: bool,
+        nflag: bool,
+        method: i32,
+        ddcrit: f64,
+    ) -> (Vec<f64>, i32) {
+        let kpts = x.len();
+        let mx = gxout.len();
+        let ny = gyout.len();
+
+        let dx = if mx >= 3 {
+            (gxout[2] - gxout[1]).abs()
+        } else if mx == 2 {
+            (gxout[1] - gxout[0]).abs()
+        } else {
+            0.0
+        };
+        let dy = if ny >= 3 {
+            (gyout[2] - gyout[1]).abs()
+        } else if ny == 2 {
+            (gyout[1] - gyout[0]).abs()
+        } else {
+            0.0
+        };
+
+        let mut dout = vec![1.0e20_f64; mx * ny];
+        let mut gvals = vec![zmsg; mx * ny];
+
+        let mut ksum = 0usize;
+        for k in 0..kpts {
+            let xk = x[k];
+            let yk = y[k];
+            if mflag && nflag {
+                if dx > 0.0 && dy > 0.0 {
+                    if let (Some(mm), Some(nn)) = (
+                        round_f64_to_isize((xk - gxout[0]) / dx, mx),
+                        round_f64_to_isize((yk - gyout[0]) / dy, ny),
+                    ) {
+                        if xk == gxout[mm] && yk == gyout[nn] {
+                            let cell = mm + nn * mx;
+                            gvals[cell] = z[k];
+                            dout[cell] = 0.0;
+                            ksum += 1;
+                        }
+                    }
+                }
+            } else {
+                'outer: for (n, &gyn) in gyout.iter().enumerate() {
+                    if yk == gyn {
+                        for (m, &gxm) in gxout.iter().enumerate() {
+                            if xk == gxm {
+                                let cell = m + n * mx;
+                                gvals[cell] = z[k];
+                                dout[cell] = 0.0;
+                                ksum += 1;
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ksum == kpts {
+            return (gvals, -11);
+        }
+
+        let re = 6371.2200_f64;
+        let rad = 4.0_f64 * 1.0_f64.atan() / 180.0_f64;
+        let (y_sin, y_cos): (Vec<f64>, Vec<f64>) = if method != 0 {
+            y.iter().map(|&v| (v * rad).sin_cos()).unzip()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        for n in 0..ny {
+            let gy_n = gyout[n];
+            let (sin_r, cos_r) = (gy_n * rad).sin_cos();
+            for m in 0..mx {
+                let cell = n * mx + m;
+                if dout[cell] != 0.0 {
+                    let gx_m = gxout[m];
+                    let mut best_d = dout[cell];
+                    let mut best_z = gvals[cell];
+                    for k in 0..kpts {
+                        let dd = if method == 0 {
+                            let dxk = x[k] - gx_m;
+                            let dyk = y[k] - gy_n;
+                            (dxk * dxk + dyk * dyk).sqrt()
+                        } else {
+                            let atmp = (sin_r * y_sin[k]
+                                + cos_r * y_cos[k] * ((x[k] - gx_m) * rad).cos())
+                            .clamp(-1.0, 1.0);
+                            atmp.acos() * re
+                        };
+                        if z[k] != zmsg && dd < best_d && dd < ddcrit {
+                            best_d = dd;
+                            best_z = z[k];
+                        }
+                    }
+                    dout[cell] = best_d;
+                    gvals[cell] = best_z;
+                }
+            }
+        }
+        (gvals, 0)
+    }
+
+    fn assert_f64_slice_bit_eq(got: &[f64], want: &[f64], ctx: &str) {
+        assert_eq!(got.len(), want.len(), "{ctx}: length mismatch");
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            if g.is_nan() && w.is_nan() {
+                continue;
+            }
+            assert_eq!(
+                g.to_bits(),
+                w.to_bits(),
+                "{ctx}: mismatch at index {i}: got={g} want={w}"
+            );
+        }
+    }
+
+    #[test]
+    fn trip2grd3_matches_oracle_for_random_and_parallel_grids() {
+        // Deterministic LCG for reproducible scattered observations
+        let mut seed = 0x1234_5678_9abc_def0_u64;
+        let mut next_f64 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+
+        let gx: Vec<f64> = (0..36).map(|i| -180.0 + (i as f64) * 10.0).collect();
+        let gy: Vec<f64> = (0..19).map(|j| -90.0 + (j as f64) * 10.0).collect();
+        let kpts = 250;
+        let mut x = Vec::with_capacity(kpts);
+        let mut y = Vec::with_capacity(kpts);
+        let mut z = Vec::with_capacity(kpts);
+        let zmsg = -999.0;
+        for k in 0..kpts {
+            x.push(-180.0 + next_f64() * 360.0);
+            y.push(-90.0 + next_f64() * 180.0);
+            z.push(if k % 11 == 0 {
+                zmsg
+            } else {
+                (k as f64) * 1.25 - 50.0
+            });
+        }
+
+        for method in [0, 1] {
+            for &ddcrit in &[0.0, -5.0, 5.0, 500.0, 2500.0, 1.0e20] {
+                let mut got = vec![0.0_f64; gx.len() * gy.len()];
+                let ier_got = trip2grd3_core_into(
+                    &x, &y, &z, zmsg, &gx, &gy, true, true, method, ddcrit, &mut got,
+                );
+                let (want, ier_want) = trip2grd3_brute_force_oracle(
+                    &x, &y, &z, zmsg, &gx, &gy, true, true, method, ddcrit,
+                );
+                assert_eq!(ier_got, ier_want, "method={method} ddcrit={ddcrit}");
+                assert_f64_slice_bit_eq(
+                    &got,
+                    &want,
+                    &format!("random method={method} ddcrit={ddcrit}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trip2grd3_matches_oracle_for_ties_ddcrit_boundary_wrap_and_nan() {
+        let gx = [0.0, 10.0, 20.0, 350.0, 360.0];
+        let gy = [-10.0, 0.0, 10.0];
+
+        // 1. Exact distance ties with unordered y: lowest original k index must win.
+        // Around (gx=10.0, gy=0.0): (10.0, 5.0), (10.0, -5.0), (15.0, 0.0), (5.0, 0.0) are equidistant.
+        let x_tie = [10.0, 10.0, 15.0, 5.0, 0.5, 359.5];
+        let y_tie = [5.0, -5.0, 0.0, 0.0, 0.0, 0.0];
+        let z_tie = [101.0, 202.0, 303.0, 404.0, 505.0, 606.0];
+        for method in [0, 1] {
+            for &distmx in &[-1.0, 0.0, 5.0, 600.0, 1.0e20] {
+                let (got, ier_got) = triple2grid1(
+                    &x_tie, &y_tie, &z_tie, -99.0, &gx, &gy, 1.0, 1, method, distmx,
+                )
+                .unwrap();
+                let ddcrit = if distmx <= 0.0 { 1.0e20 } else { distmx };
+                let (want, ier_want) = trip2grd3_brute_force_oracle(
+                    &x_tie, &y_tie, &z_tie, -99.0, &gx, &gy, false, true, method, ddcrit,
+                );
+                assert_eq!(ier_got, ier_want);
+                assert_f64_slice_bit_eq(
+                    &got,
+                    &want,
+                    &format!("ties/wrap method={method} distmx={distmx}"),
+                );
+            }
+        }
+
+        // 2. Exact dd == ddcrit boundary (strictly < ddcrit must reject).
+        let gx_b = [0.0, 1.0];
+        let gy_b = [0.0, 1.0];
+        let x_b = [0.0];
+        let y_b = [1.0];
+        let z_b = [7.0];
+        let re = 6371.2200_f64;
+        let rad = 4.0_f64 * 1.0_f64.atan() / 180.0_f64;
+        let geo_1deg = (rad.cos().clamp(-1.0, 1.0)).acos() * re;
+        for (method, exact_d) in [(0, 1.0_f64), (1, geo_1deg)] {
+            for &ddcrit in &[exact_d, exact_d.next_up(), exact_d.next_down()] {
+                let mut got = vec![0.0_f64; 4];
+                let ier_got = trip2grd3_core_into(
+                    &x_b, &y_b, &z_b, -99.0, &gx_b, &gy_b, true, true, method, ddcrit, &mut got,
+                );
+                let (want, ier_want) = trip2grd3_brute_force_oracle(
+                    &x_b, &y_b, &z_b, -99.0, &gx_b, &gy_b, true, true, method, ddcrit,
+                );
+                assert_eq!(ier_got, ier_want);
+                assert_f64_slice_bit_eq(
+                    &got,
+                    &want,
+                    &format!("boundary method={method} ddcrit={ddcrit}"),
+                );
+            }
+        }
+
+        // 3. zmsg == NaN and z containing NaN.
+        let x_nan = [0.5, 1.5, 2.5];
+        let y_nan = [0.5, 0.5, 0.5];
+        let z_nan = [1.0, f64::NAN, 3.0];
+        let gx_n = [0.0, 1.0, 2.0, 3.0];
+        let gy_n = [0.0, 1.0];
+        for method in [0, 1] {
+            for &zmsg in &[-99.0, f64::NAN] {
+                let mut got = vec![0.0_f64; gx_n.len() * gy_n.len()];
+                let ier_got = trip2grd3_core_into(
+                    &x_nan, &y_nan, &z_nan, zmsg, &gx_n, &gy_n, true, true, method, 1000.0,
+                    &mut got,
+                );
+                let (want, ier_want) = trip2grd3_brute_force_oracle(
+                    &x_nan, &y_nan, &z_nan, zmsg, &gx_n, &gy_n, true, true, method, 1000.0,
+                );
+                assert_eq!(ier_got, ier_want);
+                assert_f64_slice_bit_eq(&got, &want, &format!("zmsg={zmsg} method={method}"));
+            }
+        }
+
+        // 4. Longitude wrap-around across 0 / 360 and negative longitudes.
+        let gx_w = [0.0, 1.0, 179.0, 180.0, 359.0, 360.0];
+        let gy_w = [-45.0, 0.0, 45.0];
+        let x_w = [359.8, 0.2, -0.3, 180.4, -179.7];
+        let y_w = [0.1, -0.1, 44.9, -44.8, 0.2];
+        let z_w = [10.0, 20.0, 30.0, 40.0, 50.0];
+        for method in [0, 1] {
+            let mut got = vec![0.0_f64; gx_w.len() * gy_w.len()];
+            let ier_got = trip2grd3_core_into(
+                &x_w, &y_w, &z_w, -99.0, &gx_w, &gy_w, false, true, method, 500.0, &mut got,
+            );
+            let (want, ier_want) = trip2grd3_brute_force_oracle(
+                &x_w, &y_w, &z_w, -99.0, &gx_w, &gy_w, false, true, method, 500.0,
+            );
+            assert_eq!(ier_got, ier_want);
+            assert_f64_slice_bit_eq(&got, &want, &format!("wrap method={method}"));
+        }
+
+        // 5. Non-finite coordinates and out-of-range great-circle latitudes (|y| > 90).
+        let gx_edge = [0.0, 10.0, 20.0];
+        let gy_edge = [-95.0, 0.0, 95.0];
+        let x_edge = [5.0, f64::NAN, 15.0, f64::INFINITY, 10.0];
+        let y_edge = [92.0, 0.0, -93.0, 0.0, f64::NAN];
+        let z_edge = [1.0, 2.0, 3.0, 4.0, 5.0];
+        for method in [0, 1] {
+            let mut got = vec![0.0_f64; gx_edge.len() * gy_edge.len()];
+            let ier_got = trip2grd3_core_into(
+                &x_edge, &y_edge, &z_edge, -99.0, &gx_edge, &gy_edge, true, true, method, 1.0e20,
+                &mut got,
+            );
+            let (want, ier_want) = trip2grd3_brute_force_oracle(
+                &x_edge, &y_edge, &z_edge, -99.0, &gx_edge, &gy_edge, true, true, method, 1.0e20,
+            );
+            assert_eq!(ier_got, ier_want);
+            assert_f64_slice_bit_eq(&got, &want, &format!("nonfinite/oor method={method}"));
+        }
+
+        // 6. All-exact-match returns -11 and all-missing returns 0 with zmsg.
+        let mut got_exact = vec![0.0_f64; 4];
+        let ier_exact = trip2grd3_core_into(
+            &[0.0, 1.0],
+            &[0.0, 1.0],
+            &[11.0, 22.0],
+            -99.0,
+            &gx_b,
+            &gy_b,
+            true,
+            true,
+            1,
+            100.0,
+            &mut got_exact,
+        );
+        assert_eq!(ier_exact, -11);
+        assert_eq!(got_exact, vec![11.0, -99.0, -99.0, 22.0]);
+
+        let mut got_all_msg = vec![0.0_f64; 4];
+        let ier_msg = trip2grd3_core_into(
+            &[0.2, 0.8],
+            &[0.2, 0.8],
+            &[-99.0, -99.0],
+            -99.0,
+            &gx_b,
+            &gy_b,
+            true,
+            true,
+            1,
+            100.0,
+            &mut got_all_msg,
+        );
+        assert_eq!(ier_msg, 0);
+        assert_eq!(got_all_msg, vec![-99.0; 4]);
+    }
+
+    #[test]
+    fn triple2grid1_loop_mode_1_benchmark() {
+        let mut seed = 0xfeed_face_cafe_beef_u64;
+        let mut next_f64 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+
+        let gx: Vec<f64> = (0..360).map(|i| -179.5 + i as f64).collect();
+        let gy: Vec<f64> = (0..180).map(|j| -89.5 + j as f64).collect();
+        let npts = 5_000;
+        let mut xi = Vec::with_capacity(npts);
+        let mut yi = Vec::with_capacity(npts);
+        let mut zi = Vec::with_capacity(npts);
+        for k in 0..npts {
+            xi.push(-179.5 + next_f64() * 359.0);
+            yi.push(-89.5 + next_f64() * 179.0);
+            zi.push((k as f64) * 0.1);
+        }
+
+        let t0 = std::time::Instant::now();
+        let (grid_geo, ier_geo) =
+            triple2grid1(&xi, &yi, &zi, -999.0, &gx, &gy, 1.0, 1, 1, 200.0).unwrap();
+        let dt_geo = t0.elapsed();
+        assert_eq!(ier_geo, 0);
+        assert_eq!(grid_geo.len(), 360 * 180);
+
+        let t1 = std::time::Instant::now();
+        let (grid_euc, ier_euc) =
+            triple2grid1(&xi, &yi, &zi, -999.0, &gx, &gy, 1.0, 1, 0, 2.0).unwrap();
+        let dt_euc = t1.elapsed();
+        assert_eq!(ier_euc, 0);
+        assert_eq!(grid_euc.len(), 360 * 180);
+
+        eprintln!(
+            "triple2grid1(loop_mode=1, 360x180, 5000 pts): method=1 (distmx=200)={:.2} ms, method=0 (distmx=2)={:.2} ms",
+            dt_geo.as_secs_f64() * 1e3,
+            dt_euc.as_secs_f64() * 1e3
+        );
     }
 }
