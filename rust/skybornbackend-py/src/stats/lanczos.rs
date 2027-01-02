@@ -51,6 +51,9 @@ fn apply_filter_1d<'py>(
     data: PyReadonlyArray1<'py, f64>,
     weights: PyReadonlyArray1<'py, f64>,
 ) -> PyResult<Py<PyArray1<f64>>> {
+    if weights.as_array().is_empty() {
+        return Err(PyValueError::new_err("weights must be non-empty"));
+    }
     let d_owned;
     let d = if let Ok(sl) = data.as_slice() {
         sl
@@ -82,6 +85,9 @@ fn apply_filter_1d_periodic<'py>(
     data: PyReadonlyArray1<'py, f64>,
     weights: PyReadonlyArray1<'py, f64>,
 ) -> PyResult<Py<PyArray1<f64>>> {
+    if weights.as_array().is_empty() {
+        return Err(PyValueError::new_err("weights must be non-empty"));
+    }
     let d_owned;
     let d = if let Ok(sl) = data.as_slice() {
         sl
@@ -118,6 +124,9 @@ fn apply_filter_1d_batch<'py>(
     weights: PyReadonlyArray1<'py, f64>,
     periodic: bool,
 ) -> PyResult<Py<PyArray2<f64>>> {
+    if weights.as_array().is_empty() {
+        return Err(PyValueError::new_err("weights must be non-empty"));
+    }
     let view = data.as_array();
     let (nseries, n) = (view.shape()[0], view.shape()[1]);
     let w_owned;
@@ -159,6 +168,11 @@ fn apply_filter_2d<'py>(
     weights_y: PyReadonlyArray1<'py, f64>,
     weights_x: PyReadonlyArray1<'py, f64>,
 ) -> PyResult<Py<PyArray2<f64>>> {
+    if weights_y.as_array().is_empty() || weights_x.as_array().is_empty() {
+        return Err(PyValueError::new_err(
+            "weights_y and weights_x must be non-empty",
+        ));
+    }
     let v = data.as_array();
     let (ny, nx) = (v.shape()[0], v.shape()[1]);
     let wy = weights_y.as_slice()?;
@@ -216,6 +230,14 @@ fn apply_filter_3d<'py>(
     weights_y: PyReadonlyArray1<'py, f64>,
     weights_x: PyReadonlyArray1<'py, f64>,
 ) -> PyResult<Py<PyArray3<f64>>> {
+    if weights_z.as_array().is_empty()
+        || weights_y.as_array().is_empty()
+        || weights_x.as_array().is_empty()
+    {
+        return Err(PyValueError::new_err(
+            "weights_z, weights_y, and weights_x must be non-empty",
+        ));
+    }
     let v = data.as_array();
     let (nz, ny, nx) = (v.shape()[0], v.shape()[1], v.shape()[2]);
     let wz = weights_z.as_slice()?;
