@@ -1,8 +1,6 @@
 //! Spherical-metric conservative solver and reusable [`ReducedGridFillPlan`]
 //! on packed ECMWF-style reduced Gaussian grids (`pl[j]`, e.g. `O80`–`O1280`, `N320`).
 
-use std::collections::HashMap;
-
 use crate::parallel::{par_try_for_each_index, par_try_for_each_init, DisjointChunksMut};
 
 use crate::convergence::{
@@ -300,9 +298,10 @@ impl ReducedGridFillPlan {
             k_scale.push(metrics.diag_harm[j] * dlam);
         }
 
-        let mut missing_cells = Vec::new();
+        let n_missing = norm_mask.iter().filter(|&&m| m != 0).count();
+        let mut missing_cells = Vec::with_capacity(n_missing);
         let mut cell_to_missing = vec![usize::MAX; npoints];
-        let mut nodes = Vec::new();
+        let mut nodes = Vec::with_capacity(n_missing);
         for j in 0..nlat {
             let row_nlon = pl[j];
             let off = offsets[j];
@@ -317,56 +316,51 @@ impl ReducedGridFillPlan {
                 nodes.push(build_reduced_node(j, i, pl, &offsets, &metrics));
             }
         }
-        let n_missing = missing_cells.len();
 
         // Build undirected adjacency among masked nodes for greedy graph coloring,
-        // and build symmetric M-matrix `K_sym` weights for all masked nodes.
-        let mut sor_adj: Vec<Vec<usize>> = vec![Vec::new(); n_missing];
-        let mut sym_edges: Vec<HashMap<usize, f64>> = vec![HashMap::new(); n_missing];
+        // and build symmetric M-matrix `K_sym` weights for all masked nodes using flat buffers.
+        let mut sor_edges: Vec<(usize, usize)> = Vec::with_capacity(n_missing.saturating_mul(6));
+        let mut sym_raw: Vec<(usize, usize, f64)> =
+            Vec::with_capacity(n_missing.saturating_mul(12));
         let mut ring_of = vec![0usize; npoints];
         for j in 0..nlat {
             ring_of[offsets[j]..offsets[j + 1]].fill(j);
         }
 
-        let add_half_edge = |u_m: usize,
-                             v_idx: usize,
-                             w_uv: f64,
-                             sym_edges: &mut [HashMap<usize, f64>],
-                             sor_adj: &mut [Vec<usize>]| {
+        let mut add_half_edge = |u_m: usize, v_idx: usize, w_uv: f64| {
             if w_uv <= 0.0 || v_idx == missing_cells[u_m] {
                 return;
             }
-            *sym_edges[u_m].entry(v_idx).or_insert(0.0) += 0.5 * w_uv;
+            sym_raw.push((u_m, v_idx, 0.5 * w_uv));
             let v_m = cell_to_missing[v_idx];
             if v_m < n_missing {
-                sor_adj[u_m].push(v_m);
-                sor_adj[v_m].push(u_m);
-                *sym_edges[v_m].entry(missing_cells[u_m]).or_insert(0.0) += 0.5 * w_uv;
+                sor_edges.push((u_m, v_m));
+                sym_raw.push((v_m, missing_cells[u_m], 0.5 * w_uv));
             }
         };
 
         for (u_m, node) in nodes.iter().enumerate() {
             let ks = k_scale[node.row];
             if node.wew > 0.0 {
-                add_half_edge(u_m, node.w_idx, ks * node.wew, &mut sym_edges, &mut sor_adj);
-                add_half_edge(u_m, node.e_idx, ks * node.wew, &mut sym_edges, &mut sor_adj);
+                add_half_edge(u_m, node.w_idx, ks * node.wew);
+                add_half_edge(u_m, node.e_idx, ks * node.wew);
             }
             if node.wn0 > 0.0 {
-                add_half_edge(u_m, node.n0, ks * node.wn0, &mut sym_edges, &mut sor_adj);
+                add_half_edge(u_m, node.n0, ks * node.wn0);
             }
             if node.wn1 > 0.0 {
-                add_half_edge(u_m, node.n1, ks * node.wn1, &mut sym_edges, &mut sor_adj);
+                add_half_edge(u_m, node.n1, ks * node.wn1);
             }
             if node.ws0 > 0.0 {
-                add_half_edge(u_m, node.s0, ks * node.ws0, &mut sym_edges, &mut sor_adj);
+                add_half_edge(u_m, node.s0, ks * node.ws0);
             }
             if node.ws1 > 0.0 {
-                add_half_edge(u_m, node.s1, ks * node.ws1, &mut sym_edges, &mut sor_adj);
+                add_half_edge(u_m, node.s1, ks * node.ws1);
             }
         }
 
-        // Add reverse contributions from valid boundary cells `q in B_1` into `sym_edges` so
-        // `K_sym` has identical symmetric weights `0.5 * (K_{pq} + K_{qp})` at `M-V` boundaries too!
+        // Add reverse contributions from valid boundary cells `q in B_1` into `sym_raw` so
+        // `K_sym` has identical symmetric weights `0.5 * (K_{pq} + K_{qp})` at `M-V` boundaries too.
         let mut is_active = vec![false; npoints];
         for &idx in &missing_cells {
             is_active[idx] = true;
@@ -376,17 +370,18 @@ impl ReducedGridFillPlan {
                 is_active[nbr] = true;
             }
         }
-        // Any valid cell `q` whose forward stencil touches any `p in M` is also in `B_1` (`active`).
-        for j in 0..nlat {
-            let row_nlon = pl[j];
-            let off = offsets[j];
-            for i in 0..row_nlon {
-                let q_idx = off + i;
-                if norm_mask[q_idx] != 0 {
-                    continue;
+        // Scan only the boundary halo around `missing_cells` for valid cells `q` whose forward
+        // stencil touches any `p in M`, invoking `build_reduced_node` at most once per candidate.
+        if n_missing > 0 {
+            let mut visited_halo = vec![false; npoints];
+            let mut visit_valid_candidate = |j_q: usize, i_q: usize| {
+                let q_idx = offsets[j_q] + i_q;
+                if norm_mask[q_idx] != 0 || visited_halo[q_idx] {
+                    return;
                 }
-                let q_node = build_reduced_node(j, i, pl, &offsets, &metrics);
-                let ks_q = k_scale[j];
+                visited_halo[q_idx] = true;
+                let q_node = build_reduced_node(j_q, i_q, pl, &offsets, &metrics);
+                let ks_q = k_scale[j_q];
                 let pairs = [
                     (q_node.w_idx, ks_q * q_node.wew),
                     (q_node.e_idx, ks_q * q_node.wew),
@@ -400,20 +395,76 @@ impl ReducedGridFillPlan {
                         let p_m = cell_to_missing[p_idx];
                         if p_m < n_missing {
                             is_active[q_idx] = true;
-                            *sym_edges[p_m].entry(q_idx).or_insert(0.0) += 0.5 * w_qp;
+                            sym_raw.push((p_m, q_idx, 0.5 * w_qp));
+                        }
+                    }
+                }
+            };
+
+            for node in &nodes {
+                let j = node.row;
+                let n_cur = pl[j];
+                let i = node.idx - offsets[j];
+                if !metrics.is_pole[j] {
+                    let w_i = if i == 0 { n_cur - 1 } else { i - 1 };
+                    let e_i = if i + 1 == n_cur { 0 } else { i + 1 };
+                    visit_valid_candidate(j, w_i);
+                    visit_valid_candidate(j, e_i);
+                }
+                for j_adj in [j.checked_sub(1), (j + 1 < nlat).then_some(j + 1)]
+                    .into_iter()
+                    .flatten()
+                {
+                    let n_adj = pl[j_adj];
+                    let delta = (n_adj.div_ceil(n_cur) + 1) as isize;
+                    if (2 * delta + 1) as usize >= n_adj {
+                        for k in 0..n_adj {
+                            visit_valid_candidate(j_adj, k);
+                        }
+                    } else {
+                        let k_center = ((i * n_adj) / n_cur) as isize;
+                        for d in -delta..=delta {
+                            let k = (k_center + d).rem_euclid(n_adj as isize) as usize;
+                            visit_valid_candidate(j_adj, k);
                         }
                     }
                 }
             }
         }
 
-        // Greedy graph coloring over `sor_adj`.
+        // Two-pass counting sort to build flat CSR `(sor_row_ptr, sor_col)` for graph coloring.
+        let mut sor_deg = vec![0usize; n_missing];
+        for &(u, v) in &sor_edges {
+            sor_deg[u] += 1;
+            sor_deg[v] += 1;
+        }
+        let mut sor_row_ptr = Vec::with_capacity(n_missing + 1);
+        sor_row_ptr.push(0usize);
+        let mut sor_total = 0usize;
+        for &d in &sor_deg {
+            sor_total += d;
+            sor_row_ptr.push(sor_total);
+        }
+        sor_deg.copy_from_slice(&sor_row_ptr[..n_missing]);
+        let mut sor_col = vec![0usize; sor_total];
+        for &(u, v) in &sor_edges {
+            let pu = sor_deg[u];
+            sor_col[pu] = v;
+            sor_deg[u] = pu + 1;
+            let pv = sor_deg[v];
+            sor_col[pv] = u;
+            sor_deg[v] = pv + 1;
+        }
+        drop(sor_edges);
+        drop(sor_deg);
+
+        // Greedy graph coloring over flat `(sor_row_ptr, sor_col)`.
         let mut colors = vec![usize::MAX; n_missing];
         let mut max_color = 0usize;
-        let mut used = Vec::new();
+        let mut used = Vec::with_capacity(16);
         for u in 0..n_missing {
             used.clear();
-            for &v in &sor_adj[u] {
+            for &v in &sor_col[sor_row_ptr[u]..sor_row_ptr[u + 1]] {
                 if colors[v] != usize::MAX {
                     used.push(colors[v]);
                 }
@@ -427,34 +478,73 @@ impl ReducedGridFillPlan {
                 max_color = c;
             }
         }
+        drop(sor_row_ptr);
+        drop(sor_col);
         let n_colors = if n_missing == 0 { 0 } else { max_color + 1 };
-        let mut color_buckets = vec![Vec::new(); n_colors];
+        let mut color_counts = vec![0usize; n_colors];
+        for &c in &colors {
+            color_counts[c] += 1;
+        }
+        let mut color_buckets: Vec<Vec<ReducedNode>> = color_counts
+            .iter()
+            .map(|&cnt| Vec::with_capacity(cnt))
+            .collect();
         for (u, &c) in colors.iter().enumerate() {
             color_buckets[c].push(nodes[u]);
         }
 
-        // Flatten `K_sym` into CSR.
+        // Two-pass counting sort to group `sym_raw` by row, then sort each row in place and
+        // merge duplicate neighbor indices directly into `K_sym` CSR arrays.
+        let mut sym_deg = vec![0usize; n_missing];
+        for &(m_id, _, _) in &sym_raw {
+            sym_deg[m_id] += 1;
+        }
+        let mut sym_row_ptr = Vec::with_capacity(n_missing + 1);
+        sym_row_ptr.push(0usize);
+        let mut sym_total = 0usize;
+        for &d in &sym_deg {
+            sym_total += d;
+            sym_row_ptr.push(sym_total);
+        }
+        sym_deg.copy_from_slice(&sym_row_ptr[..n_missing]);
+        let mut sym_flat = vec![(0usize, 0.0_f64); sym_total];
+        for &(m_id, nbr_idx, w) in &sym_raw {
+            let pos = sym_deg[m_id];
+            sym_flat[pos] = (nbr_idx, w);
+            sym_deg[m_id] = pos + 1;
+        }
+        drop(sym_raw);
+        drop(sym_deg);
+
         let mut ksym_diag = vec![0.0_f64; n_missing];
         let mut ksym_row_ptr = Vec::with_capacity(n_missing + 1);
-        let mut ksym_nbr_idx = Vec::new();
-        let mut ksym_nbr_w = Vec::new();
+        let mut ksym_nbr_idx = Vec::with_capacity(sym_total);
+        let mut ksym_nbr_w = Vec::with_capacity(sym_total);
         ksym_row_ptr.push(0usize);
         for m_id in 0..n_missing {
-            let mut entries: Vec<(usize, f64)> =
-                sym_edges[m_id].iter().map(|(&idx, &w)| (idx, w)).collect();
-            entries.sort_unstable_by_key(|&(idx, _)| idx);
+            let row = &mut sym_flat[sym_row_ptr[m_id]..sym_row_ptr[m_id + 1]];
+            row.sort_unstable_by_key(|&(idx, _)| idx);
             let mut diag = 0.0_f64;
-            for (nbr_idx, w) in entries {
-                diag += w;
+            let mut k = 0usize;
+            while k < row.len() {
+                let nbr_idx = row[k].0;
+                let mut w_sum = row[k].1;
+                k += 1;
+                while k < row.len() && row[k].0 == nbr_idx {
+                    w_sum += row[k].1;
+                    k += 1;
+                }
+                diag += w_sum;
                 ksym_nbr_idx.push(nbr_idx);
-                ksym_nbr_w.push(w);
+                ksym_nbr_w.push(w_sum);
             }
             ksym_diag[m_id] = diag.max(1e-30);
             ksym_row_ptr.push(ksym_nbr_idx.len());
         }
 
         // Build `active_stencils` for `L_red^T A L_red` and compute exact `diag_bih`.
-        let mut active_stencils = Vec::new();
+        let n_active = is_active.iter().filter(|&&f| f).count();
+        let mut active_stencils = Vec::with_capacity(n_active);
         let mut diag_bih = vec![0.0_f64; n_missing];
         for (q_idx, &flag) in is_active.iter().enumerate() {
             if !flag {
@@ -1509,16 +1599,347 @@ pub fn reduced_gaussian_fill_uv_batch<T: GridFillFloat>(
         return plan.fill_uv_batch(u, v, lon_rad, nt, opts);
     }
 
-    let mut infos = Vec::with_capacity(nt);
-    for (k, (u_k, v_k)) in u[..nt * npoints]
-        .chunks_mut(npoints)
-        .zip(v[..nt * npoints].chunks_mut(npoints))
-        .enumerate()
-    {
-        let m_k = union_slice_mask(u_k, v_k, k);
-        let plan = ReducedGridFillPlan::new(pl, colat_rad, &m_k)?;
-        let res = plan.fill_uv_batch(u_k, v_k, lon_rad, 1, opts)?;
-        infos.push(res[0]);
+    let mut infos = vec![GridFillInfo::empty(); nt];
+    if nt >= 2 && nt * npoints >= PAR_WORK_THRESHOLD {
+        let u_c = DisjointChunksMut::new(&mut u[..nt * npoints], npoints);
+        let v_c = DisjointChunksMut::new(&mut v[..nt * npoints], npoints);
+        let i_c = DisjointChunksMut::new(&mut infos, 1);
+        par_try_for_each_index(nt, |k| {
+            let u_k = u_c.take(k);
+            let v_k = v_c.take(k);
+            let m_k = union_slice_mask(u_k, v_k, k);
+            let plan = ReducedGridFillPlan::new(pl, colat_rad, &m_k)?;
+            let res = plan.fill_uv_batch(u_k, v_k, lon_rad, 1, opts)?;
+            *i_c.take_one(k) = res[0];
+            Ok::<(), String>(())
+        })?;
+    } else {
+        for (k, ((u_k, v_k), dst)) in u[..nt * npoints]
+            .chunks_mut(npoints)
+            .zip(v[..nt * npoints].chunks_mut(npoints))
+            .zip(infos.iter_mut())
+            .enumerate()
+        {
+            let m_k = union_slice_mask(u_k, v_k, k);
+            let plan = ReducedGridFillPlan::new(pl, colat_rad, &m_k)?;
+            let res = plan.fill_uv_batch(u_k, v_k, lon_rad, 1, opts)?;
+            *dst = res[0];
+        }
     }
     Ok(infos)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::f64::consts::PI;
+
+    /// Brute-force full-globe reference construction for `K_sym`, `diag_bih`, `active_stencils`,
+    /// and `color_buckets` to verify exact equivalence with the flat-CSR + boundary-halo plan.
+    fn reference_plan_structures(
+        pl: &[usize],
+        colat_rad: &[f64],
+        mask: &[i32],
+    ) -> (
+        Vec<f64>,
+        Vec<usize>,
+        Vec<usize>,
+        Vec<f64>,
+        Vec<f64>,
+        Vec<usize>,
+        Vec<Vec<usize>>,
+    ) {
+        let nlat = pl.len();
+        let metrics = compute_spherical_ring_metrics(colat_rad, pl).unwrap();
+        let mut offsets = Vec::with_capacity(nlat + 1);
+        offsets.push(0);
+        let mut npoints = 0usize;
+        for &p in pl {
+            npoints += p;
+            offsets.push(npoints);
+        }
+        let norm_mask: Vec<i32> = mask[..npoints].iter().map(|&m| i32::from(m != 0)).collect();
+        let mut area_full = Vec::with_capacity(nlat);
+        let mut k_scale = Vec::with_capacity(nlat);
+        for j in 0..nlat {
+            let dlam = 2.0 * PI / (pl[j] as f64);
+            area_full.push((metrics.area[j] * dlam).max(1e-18));
+            k_scale.push(metrics.diag_harm[j] * dlam);
+        }
+
+        let mut missing_cells = Vec::new();
+        let mut cell_to_missing = vec![usize::MAX; npoints];
+        let mut nodes = Vec::new();
+        for j in 0..nlat {
+            for i in 0..pl[j] {
+                let idx = offsets[j] + i;
+                if norm_mask[idx] != 0 {
+                    cell_to_missing[idx] = missing_cells.len();
+                    missing_cells.push(idx);
+                    nodes.push(build_reduced_node(j, i, pl, &offsets, &metrics));
+                }
+            }
+        }
+        let n_missing = missing_cells.len();
+        let mut sor_adj: Vec<Vec<usize>> = vec![Vec::new(); n_missing];
+        let mut sym_edges: Vec<HashMap<usize, f64>> = vec![HashMap::new(); n_missing];
+
+        let mut add_half = |u_m: usize, v_idx: usize, w_uv: f64| {
+            if w_uv <= 0.0 || v_idx == missing_cells[u_m] {
+                return;
+            }
+            *sym_edges[u_m].entry(v_idx).or_insert(0.0) += 0.5 * w_uv;
+            let v_m = cell_to_missing[v_idx];
+            if v_m < n_missing {
+                sor_adj[u_m].push(v_m);
+                sor_adj[v_m].push(u_m);
+                *sym_edges[v_m].entry(missing_cells[u_m]).or_insert(0.0) += 0.5 * w_uv;
+            }
+        };
+        for (u_m, node) in nodes.iter().enumerate() {
+            let ks = k_scale[node.row];
+            if node.wew > 0.0 {
+                add_half(u_m, node.w_idx, ks * node.wew);
+                add_half(u_m, node.e_idx, ks * node.wew);
+            }
+            if node.wn0 > 0.0 {
+                add_half(u_m, node.n0, ks * node.wn0);
+            }
+            if node.wn1 > 0.0 {
+                add_half(u_m, node.n1, ks * node.wn1);
+            }
+            if node.ws0 > 0.0 {
+                add_half(u_m, node.s0, ks * node.ws0);
+            }
+            if node.ws1 > 0.0 {
+                add_half(u_m, node.s1, ks * node.ws1);
+            }
+        }
+
+        let mut is_active = vec![false; npoints];
+        for &idx in &missing_cells {
+            is_active[idx] = true;
+        }
+        for node in &nodes {
+            for &nbr in &[node.w_idx, node.e_idx, node.n0, node.n1, node.s0, node.s1] {
+                is_active[nbr] = true;
+            }
+        }
+        for j in 0..nlat {
+            for i in 0..pl[j] {
+                let q_idx = offsets[j] + i;
+                if norm_mask[q_idx] != 0 {
+                    continue;
+                }
+                let q_node = build_reduced_node(j, i, pl, &offsets, &metrics);
+                let ks_q = k_scale[j];
+                let pairs = [
+                    (q_node.w_idx, ks_q * q_node.wew),
+                    (q_node.e_idx, ks_q * q_node.wew),
+                    (q_node.n0, ks_q * q_node.wn0),
+                    (q_node.n1, ks_q * q_node.wn1),
+                    (q_node.s0, ks_q * q_node.ws0),
+                    (q_node.s1, ks_q * q_node.ws1),
+                ];
+                for &(p_idx, w_qp) in &pairs {
+                    if w_qp > 0.0 && p_idx != q_idx {
+                        let p_m = cell_to_missing[p_idx];
+                        if p_m < n_missing {
+                            is_active[q_idx] = true;
+                            *sym_edges[p_m].entry(q_idx).or_insert(0.0) += 0.5 * w_qp;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut colors = vec![usize::MAX; n_missing];
+        let mut max_color = 0usize;
+        let mut used = Vec::new();
+        for u in 0..n_missing {
+            used.clear();
+            for &v in &sor_adj[u] {
+                if colors[v] != usize::MAX {
+                    used.push(colors[v]);
+                }
+            }
+            let mut c = 0usize;
+            while used.contains(&c) {
+                c += 1;
+            }
+            colors[u] = c;
+            max_color = max_color.max(c);
+        }
+        let n_colors = if n_missing == 0 { 0 } else { max_color + 1 };
+        let mut buckets = vec![Vec::new(); n_colors];
+        for (u, &c) in colors.iter().enumerate() {
+            buckets[c].push(nodes[u].idx);
+        }
+
+        let mut ksym_diag = vec![0.0_f64; n_missing];
+        let mut ksym_row_ptr = Vec::with_capacity(n_missing + 1);
+        let mut ksym_nbr_idx = Vec::new();
+        let mut ksym_nbr_w = Vec::new();
+        ksym_row_ptr.push(0);
+        for m_id in 0..n_missing {
+            let mut entries: Vec<(usize, f64)> =
+                sym_edges[m_id].iter().map(|(&idx, &w)| (idx, w)).collect();
+            entries.sort_unstable_by_key(|&(idx, _)| idx);
+            let mut diag = 0.0;
+            for (nbr_idx, w) in entries {
+                diag += w;
+                ksym_nbr_idx.push(nbr_idx);
+                ksym_nbr_w.push(w);
+            }
+            ksym_diag[m_id] = diag.max(1e-30);
+            ksym_row_ptr.push(ksym_nbr_idx.len());
+        }
+
+        let mut ring_of = vec![0usize; npoints];
+        for j in 0..nlat {
+            ring_of[offsets[j]..offsets[j + 1]].fill(j);
+        }
+        let mut active_indices = Vec::new();
+        let mut diag_bih = vec![0.0_f64; n_missing];
+        for (q_idx, &flag) in is_active.iter().enumerate() {
+            if !flag {
+                continue;
+            }
+            active_indices.push(q_idx);
+            let j = ring_of[q_idx];
+            let i = q_idx - offsets[j];
+            let q_node = build_reduced_node(j, i, pl, &offsets, &metrics);
+            let d_phys = metrics.diag_harm[j] / metrics.area[j];
+            let area_q = area_full[j];
+            let mut nbr_idx = [0usize; 6];
+            let mut nbr_c = [0.0_f64; 6];
+            let mut n_nbr = 0usize;
+            let raw = [
+                (q_node.w_idx, d_phys * q_node.wew),
+                (q_node.e_idx, d_phys * q_node.wew),
+                (q_node.n0, d_phys * q_node.wn0),
+                (q_node.n1, d_phys * q_node.wn1),
+                (q_node.s0, d_phys * q_node.ws0),
+                (q_node.s1, d_phys * q_node.ws1),
+            ];
+            for &(r_idx, c_qr) in &raw {
+                if c_qr > 0.0 && r_idx != q_idx {
+                    let mut merged = false;
+                    for k in 0..n_nbr {
+                        if nbr_idx[k] == r_idx {
+                            nbr_c[k] += c_qr;
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if !merged {
+                        nbr_idx[n_nbr] = r_idx;
+                        nbr_c[n_nbr] = c_qr;
+                        n_nbr += 1;
+                    }
+                }
+            }
+            if cell_to_missing[q_idx] < n_missing {
+                diag_bih[cell_to_missing[q_idx]] += area_q * d_phys * d_phys;
+            }
+            for k in 0..n_nbr {
+                let r_m = cell_to_missing[nbr_idx[k]];
+                if r_m < n_missing {
+                    diag_bih[r_m] += area_q * nbr_c[k] * nbr_c[k];
+                }
+            }
+        }
+        for d in &mut diag_bih {
+            *d = (*d).max(1e-30);
+        }
+
+        (
+            ksym_diag,
+            ksym_row_ptr,
+            ksym_nbr_idx,
+            ksym_nbr_w,
+            diag_bih,
+            active_indices,
+            buckets,
+        )
+    }
+
+    fn assert_plan_matches_reference(pl: &[usize], colat: &[f64], mask: &[i32]) {
+        let plan = ReducedGridFillPlan::new(pl, colat, mask).unwrap();
+        let (ref_diag, ref_ptr, ref_idx, ref_w, ref_bih, ref_active, ref_buckets) =
+            reference_plan_structures(pl, colat, mask);
+
+        assert_eq!(plan.ksym_row_ptr, ref_ptr);
+        assert_eq!(plan.ksym_nbr_idx, ref_idx);
+        assert_eq!(plan.ksym_diag.len(), ref_diag.len());
+        for (a, b) in plan.ksym_diag.iter().zip(ref_diag.iter()) {
+            let tol = 1e-13 * b.abs().max(1.0);
+            assert!((a - b).abs() <= tol, "ksym_diag mismatch: {a} vs {b}");
+        }
+        assert_eq!(plan.ksym_nbr_w.len(), ref_w.len());
+        for (a, b) in plan.ksym_nbr_w.iter().zip(ref_w.iter()) {
+            let tol = 1e-13 * b.abs().max(1.0);
+            assert!((a - b).abs() <= tol, "ksym_nbr_w mismatch: {a} vs {b}");
+        }
+        assert_eq!(plan.diag_bih.len(), ref_bih.len());
+        for (a, b) in plan.diag_bih.iter().zip(ref_bih.iter()) {
+            let tol = 1e-13 * b.abs().max(1.0);
+            assert!((a - b).abs() <= tol, "diag_bih mismatch: {a} vs {b}");
+        }
+        let plan_active: Vec<usize> = plan.active_stencils.iter().map(|s| s.idx).collect();
+        assert_eq!(plan_active, ref_active);
+        let plan_buckets: Vec<Vec<usize>> = plan
+            .color_buckets
+            .iter()
+            .map(|b| b.iter().map(|n| n.idx).collect())
+            .collect();
+        assert_eq!(plan_buckets, ref_buckets);
+    }
+
+    #[test]
+    fn csr_and_halo_match_brute_force_reference_across_edge_cases() {
+        // 1. Grid with explicit pole rings (colat = 0 and PI) and sharp coarse-to-fine jumps.
+        let pl_pole = vec![4, 16, 48, 64, 48, 16, 4];
+        let nlat_pole = pl_pole.len();
+        let colat_pole: Vec<f64> = (0..nlat_pole)
+            .map(|j| PI * (j as f64) / ((nlat_pole - 1) as f64))
+            .collect();
+        let npts_pole: usize = pl_pole.iter().sum();
+
+        // Mask touching poles, ring 1, coarse-to-fine transitions, and wrap-around longitude 0.
+        let mut mask_pole = vec![0_i32; npts_pole];
+        for (idx, m) in mask_pole.iter_mut().enumerate() {
+            if idx % 5 == 0 || idx < 8 || idx >= npts_pole - 8 {
+                *m = 1;
+            }
+        }
+        assert_plan_matches_reference(&pl_pole, &colat_pole, &mask_pole);
+
+        // Zero missing cells.
+        let mask_empty = vec![0_i32; npts_pole];
+        assert_plan_matches_reference(&pl_pole, &colat_pole, &mask_empty);
+
+        // Fully masked grid.
+        let mask_full = vec![1_i32; npts_pole];
+        assert_plan_matches_reference(&pl_pole, &colat_pole, &mask_full);
+
+        // 2. Non-pole reduced Gaussian grid with scattered and contiguous masks.
+        let nlat = 24usize;
+        let colat: Vec<f64> = (0..nlat)
+            .map(|j| PI * (j as f64 + 0.5) / (nlat as f64))
+            .collect();
+        let pl: Vec<usize> = colat
+            .iter()
+            .map(|&th| ((72.0 * th.sin()).round() as usize).clamp(8, 72))
+            .collect();
+        let npts: usize = pl.iter().sum();
+        let mut mask_mixed = vec![0_i32; npts];
+        for (idx, m) in mask_mixed.iter_mut().enumerate() {
+            if (idx >= npts / 4 && idx < npts / 2) || idx % 17 == 0 {
+                *m = 1;
+            }
+        }
+        assert_plan_matches_reference(&pl, &colat, &mask_mixed);
+    }
 }
