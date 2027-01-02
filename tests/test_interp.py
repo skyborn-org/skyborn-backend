@@ -1159,4 +1159,3 @@ def test_rcm_legacy_rejects_ndim_gt_3_with_corder_guidance():
     assert out_rgrid.shape == (2, 2, 2, 2)
     out_rcm = drgrid2rcm_corder(lat1d, lon1d, fi_4d_c, lat2d_c, lon2d_c)
     assert out_rcm.shape == (2, 2, 3, 3)
-

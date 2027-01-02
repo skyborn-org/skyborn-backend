@@ -12,11 +12,11 @@ Matches ``scipy.fft.get_workers`` / ``scipy.fft.set_workers`` semantics:
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextvars import ContextVar, Token
 import operator
 import os
 import threading
+from collections.abc import Callable
+from contextvars import ContextVar, Token
 from types import TracebackType
 
 _WORKERS_VAR: ContextVar[int | None] = ContextVar("skyborn_workers", default=None)
@@ -78,9 +78,7 @@ def canonicalize_workers(workers: int) -> int:
     try:
         val = operator.index(workers)
     except TypeError as exc:
-        raise TypeError(
-            f"workers must be an integer, got {type(workers).__name__}"
-        ) from exc
+        raise TypeError(f"workers must be an integer, got {type(workers).__name__}") from exc
 
     if val == 0:
         raise ValueError("workers must not be zero")
@@ -88,9 +86,7 @@ def canonicalize_workers(workers: int) -> int:
         cpus = _cpu_count()
         resolved = val + cpus + 1
         if resolved <= 0:
-            raise ValueError(
-                f"workers value out of range; got {val}, must not be less than {-cpus}"
-            )
+            raise ValueError(f"workers value out of range; got {val}, must not be less than {-cpus}")
         return resolved
     return val
 

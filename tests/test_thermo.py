@@ -11,19 +11,7 @@ from _oracle_helpers import (
     sample_sounding_1d,
     sample_sounding_3d,
 )
-from skybornbackend.calc.GPI.tropical_cyclone_potential_intensity import (
-    calculate_pi_4d_data,
-    calculate_pi_4d_diagnostics,
-    calculate_pi_4d_diagnostics_with_missing,
-    calculate_pi_4d_with_missing,
-    calculate_pi_gridded_data,
-    calculate_pi_gridded_diagnostics,
-    calculate_pi_gridded_diagnostics_with_missing,
-    calculate_pi_gridded_with_missing,
-    calculate_pi_profile_diagnostics,
-    calculate_pi_single_profile,
-    cape as gpi_cape,
-)
+
 from skybornbackend.calc.cape.cape_core import (
     cape_grid,
     cape_profile,
@@ -36,14 +24,18 @@ from skybornbackend.calc.cape.cape_core import (
 )
 from skybornbackend.calc.dcape.dcape_core import dcape_grid, dcape_profile
 from skybornbackend.calc.GPI.tropical_cyclone_potential_intensity import (
+    calculate_pi_4d_data,
+    calculate_pi_4d_diagnostics,
     calculate_pi_4d_diagnostics_with_missing,
+    calculate_pi_4d_with_missing,
     calculate_pi_gridded_data,
+    calculate_pi_gridded_diagnostics,
+    calculate_pi_gridded_diagnostics_with_missing,
+    calculate_pi_gridded_with_missing,
     calculate_pi_profile_diagnostics,
     calculate_pi_single_profile,
 )
-from skybornbackend.calc.GPI.tropical_cyclone_potential_intensity import (
-    cape as gpi_cape,
-)
+from skybornbackend.calc.GPI.tropical_cyclone_potential_intensity import cape as gpi_cape
 from skybornbackend.calc.srh.srh_core import srh_grid, srh_profile
 
 
@@ -398,7 +390,9 @@ def test_gpi_downcast_warnings_and_float32_silence():
         with warnings.catch_warnings(record=True) as w64:
             warnings.simplefilter("always")
             res64 = fn(*args_f64)
-        assert len(w64) == 1, f"{fn.__name__} expected 1 consolidated warning for float64 inputs, got {len(w64)}"
+        assert len(w64) == 1, (
+            f"{fn.__name__} expected 1 consolidated warning for float64 inputs, got {len(w64)}"
+        )
         assert issubclass(w64[0].category, UserWarning)
         msg = str(w64[0].message)
         assert "float64" in msg and "float32" in msg and "np.float32" in msg
@@ -424,4 +418,3 @@ def test_gpi_downcast_warnings_and_float32_silence():
         )
     assert len(w_i64) == 1
     assert "pressure_levels (int64)" in str(w_i64[0].message)
-

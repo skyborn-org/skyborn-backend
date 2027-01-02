@@ -213,4 +213,3 @@ def test_lanczos_weights_oversized_window_raises_value_or_memory_error():
 
     with pytest.raises((ValueError, MemoryError, OverflowError)):
         backend_rs.lanczos.compute_lanczos_weights(0.25, (1 << 40) + 1, 1)
-

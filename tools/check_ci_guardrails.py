@@ -68,14 +68,10 @@ ROADMAP_STAGE_FILENAME_RE = re.compile(
 DEPENDABOT_CONFIG_REL_PATH = ".github/dependabot.yml"
 REQUIRED_DEPENDABOT_ECOSYSTEMS: tuple[str, ...] = ("cargo", "pip", "github-actions")
 DEPENDABOT_VERSION_RE = re.compile(r"^version\s*:\s*2\s*$")
-DEPENDABOT_ECOSYSTEM_RE = re.compile(
-    r"^\s*-?\s*package-ecosystem\s*:\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*$"
-)
+DEPENDABOT_ECOSYSTEM_RE = re.compile(r"^\s*-?\s*package-ecosystem\s*:\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*$")
 
 MAX_WORKFLOW_JOB_TIMEOUT_MINUTES = 60
-_YAML_KEY_RE = re.compile(
-    r"""^(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9_.-]+))\s*:(?:\s*(.*))?$"""
-)
+_YAML_KEY_RE = re.compile(r"""^(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9_.-]+))\s*:(?:\s*(.*))?$""")
 _YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>](?:[+-]?\d+|\d+[+-]?|[+-])?$")
 _INT_LITERAL_RE = re.compile(r"^[+-]?\d+$")
 
@@ -895,9 +891,7 @@ def check_workflow_job_timeouts_source(source: str, label: str) -> list[str]:
             if stripped in ("---", "..."):
                 continue
             match = _YAML_KEY_RE.match(stripped)
-            key = (
-                (match.group(1) or match.group(2) or match.group(3)) if match else None
-            )
+            key = (match.group(1) or match.group(2) or match.group(3)) if match else None
             if in_jobs:
                 _flush_job()
                 cur_job_id = None

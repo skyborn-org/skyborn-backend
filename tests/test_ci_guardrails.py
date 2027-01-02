@@ -239,10 +239,7 @@ def test_workflow_job_timeouts_guard_rejects_missing_and_invalid(tmp_path: pathl
         encoding="utf-8",
     )
     (wf_dir / "extra.yaml").write_text(
-        "name: Extra\n"
-        "jobs:\n"
-        "  missing_yaml:\n"
-        "    runs-on: ubuntu-latest\n",
+        "name: Extra\njobs:\n  missing_yaml:\n    runs-on: ubuntu-latest\n",
         encoding="utf-8",
     )
     errs = guardrails.scan_workflow_job_timeouts(tmp_path)
@@ -252,4 +249,3 @@ def test_workflow_job_timeouts_guard_rejects_missing_and_invalid(tmp_path: pathl
     assert any(".github/workflows/broken.yml:14:" in e and "excessive_timeout" in e for e in errs)
     assert any(".github/workflows/broken.yml:17:" in e and "quoted_timeout" in e for e in errs)
     assert any(".github/workflows/extra.yaml:3:" in e and "missing_yaml" in e for e in errs)
-
