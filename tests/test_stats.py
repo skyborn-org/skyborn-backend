@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-
 from _oracle_helpers import load_oracle
+
 from skybornbackend.calc.causality._causality_core import (
     ar1_filter_batch,
     liang_batch,
@@ -213,4 +213,3 @@ def test_lanczos_weights_oversized_window_raises_value_or_memory_error():
 
     with pytest.raises((ValueError, MemoryError, OverflowError)):
         backend_rs.lanczos.compute_lanczos_weights(0.25, (1 << 40) + 1, 1)
-

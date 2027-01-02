@@ -52,9 +52,7 @@ def test_privacy_scan_and_ramdisk_exemption(tmp_path: pathlib.Path) -> None:
     (tmp_path / "tools").mkdir(parents=True)
 
     leaked = "/" + "Users/alice/work"
-    (tmp_path / "src" / "skybornbackend" / "leak.py").write_text(
-        f'PATH = "{leaked}"\n', encoding="utf-8"
-    )
+    (tmp_path / "src" / "skybornbackend" / "leak.py").write_text(f'PATH = "{leaked}"\n', encoding="utf-8")
     (tmp_path / "tools" / "with_ramdisk.sh").write_text(
         'VOLUME_PATH="' + "/" + 'Volumes/CargoRAM"\n', encoding="utf-8"
     )
@@ -71,9 +69,7 @@ def test_filename_and_pr_diff_guards() -> None:
     assert guardrails.check_roadmap_stage_filename("phase2_interp.py") is not None
     assert guardrails.check_roadmap_stage_filename("ci_guardrails.py") is None
 
-    assert guardrails.check_diff_added_line(
-        "rust/skyborn-core/src/lib.rs", "10", "#[allow(dead_code)]"
-    )
+    assert guardrails.check_diff_added_line("rust/skyborn-core/src/lib.rs", "10", "#[allow(dead_code)]")
     assert guardrails.check_diff_added_line(
         "rust/skyborn-core/src/lib.rs", "10", "#[allow(clippy::unwrap_used)]"
     )
@@ -89,9 +85,7 @@ def test_filename_and_pr_diff_guards() -> None:
         "rust/skybornbackend-py/src/gridfill.rs", "20", "py.detach(|| work())"
     )
     assert (
-        guardrails.check_diff_added_line(
-            "rust/skybornbackend-py/src/lib.rs", "20", "py.detach(|| work())"
-        )
+        guardrails.check_diff_added_line("rust/skybornbackend-py/src/lib.rs", "20", "py.detach(|| work())")
         is None
     )
 
@@ -245,10 +239,7 @@ def test_workflow_job_timeouts_guard_rejects_missing_and_invalid(tmp_path: pathl
         encoding="utf-8",
     )
     (wf_dir / "extra.yaml").write_text(
-        "name: Extra\n"
-        "jobs:\n"
-        "  missing_yaml:\n"
-        "    runs-on: ubuntu-latest\n",
+        "name: Extra\njobs:\n  missing_yaml:\n    runs-on: ubuntu-latest\n",
         encoding="utf-8",
     )
     errs = guardrails.scan_workflow_job_timeouts(tmp_path)
@@ -258,4 +249,3 @@ def test_workflow_job_timeouts_guard_rejects_missing_and_invalid(tmp_path: pathl
     assert any(".github/workflows/broken.yml:14:" in e and "excessive_timeout" in e for e in errs)
     assert any(".github/workflows/broken.yml:17:" in e and "quoted_timeout" in e for e in errs)
     assert any(".github/workflows/extra.yaml:3:" in e and "missing_yaml" in e for e in errs)
-

@@ -134,9 +134,7 @@ def sample_sounding_3d(nlat: int = 3, nlon: int = 4, order: str = "F"):
     nlev = len(p1)
     rng = np.random.default_rng(101)
     p3 = np.broadcast_to(p1[:, None, None], (nlev, nlat, nlon)).copy(order=order)
-    t3 = (
-        t1[:, None, None] + rng.normal(0.0, 0.8, size=(nlev, nlat, nlon))
-    ).astype(np.float64, order=order)
+    t3 = (t1[:, None, None] + rng.normal(0.0, 0.8, size=(nlev, nlat, nlon))).astype(np.float64, order=order)
     td3 = np.minimum(
         t3 - 0.5,
         td1[:, None, None] + rng.normal(0.0, 0.8, size=(nlev, nlat, nlon)),

@@ -7,8 +7,8 @@ import threading
 
 import numpy as np
 import pytest
-
 from _oracle_helpers import load_oracle, sample_curvilinear_grid, sample_hybrid_profile
+
 from skybornbackend.interp.fortran.grid2triple import grid2triple
 from skybornbackend.interp.fortran.int2p_kernels import (
     dinterp_pressure_1d,
@@ -1060,8 +1060,12 @@ def test_regression_fortran_order_zero_lev_and_rcm_empty_trailing():
     geopotential_height_hybrid_nd(t_f, q_f, ps_f, phis_f, hyai, hybi, p0=p0, lev_axis=1, out=z_out_f)
     assert np.allclose(z_out_f, z_ref, rtol=1e-14, atol=1e-14)
 
-    v_ref = interp_hybrid_to_pressure_nd(t_c, ps_c, hyam, hybm, plevo, p0=p0, lev_axis=1, intyp=1, kxtrp=False)
-    v_from_f = interp_hybrid_to_pressure_nd(t_f, ps_f, hyam, hybm, plevo, p0=p0, lev_axis=1, intyp=1, kxtrp=False)
+    v_ref = interp_hybrid_to_pressure_nd(
+        t_c, ps_c, hyam, hybm, plevo, p0=p0, lev_axis=1, intyp=1, kxtrp=False
+    )
+    v_from_f = interp_hybrid_to_pressure_nd(
+        t_f, ps_f, hyam, hybm, plevo, p0=p0, lev_axis=1, intyp=1, kxtrp=False
+    )
     assert np.allclose(v_from_f, v_ref, rtol=1e-14, atol=1e-14, equal_nan=True)
     v_out_f = np.empty(v_ref.shape, dtype=np.float64, order="F")
     interp_hybrid_to_pressure_nd(
@@ -1079,7 +1083,13 @@ def test_regression_fortran_order_zero_lev_and_rcm_empty_trailing():
 
     # 2) nlevi == 0 must not panic in legacy or ND vinth2p kernels
     out0_nd = interp_hybrid_to_pressure_nd(
-        np.zeros((2, 0, 3)), np.full((2, 3), 1e5), np.array([]), np.array([]), np.array([5e4]), p0=1.0, lev_axis=1
+        np.zeros((2, 0, 3)),
+        np.full((2, 3), 1e5),
+        np.array([]),
+        np.array([]),
+        np.array([5e4]),
+        p0=1.0,
+        lev_axis=1,
     )
     assert out0_nd.shape == (2, 1, 3) and np.all(np.isnan(out0_nd))
 
@@ -1149,4 +1159,3 @@ def test_rcm_legacy_rejects_ndim_gt_3_with_corder_guidance():
     assert out_rgrid.shape == (2, 2, 2, 2)
     out_rcm = drgrid2rcm_corder(lat1d, lon1d, fi_4d_c, lat2d_c, lon2d_c)
     assert out_rcm.shape == (2, 2, 3, 3)
-

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-
 from _oracle_helpers import load_oracle, sample_gridfill_case
+
 from skybornbackend.gridfill._gridfill import (
     poisson_fill_corder,
     poisson_fill_grids,
@@ -49,9 +49,7 @@ def test_gridfill_poisson_edge_cases_and_corder():
     assert np.all(ni_32 > 0) and np.all(np.isfinite(c32))
 
     # Without all-masked rows, NaN-driven masks=None matches explicit mask identically
-    g_no_full, m_no_full = sample_gridfill_case(
-        102, nlat=18, nlon=36, ngrid=2, include_full_masked_row=False
-    )
+    g_no_full, m_no_full = sample_gridfill_case(102, nlat=18, nlon=36, ngrid=2, include_full_masked_row=False)
     c_expl = np.transpose(g_no_full, (2, 0, 1)).copy()
     m_expl = np.transpose(m_no_full, (2, 0, 1)).copy()
     c_nan2 = c_expl.copy()
@@ -150,18 +148,14 @@ def test_gridfill_reduced_gaussian_o24_o80_style():
     c_arr = np.full((2, npoints), -7.25, dtype=np.float64)
     c_arr[0, mask != 0] = np.nan
     c_arr[1, mask != 0] = np.nan
-    ni_c, rm_c = reduced_gaussian_poisson_fill(
-        c_arr, pl, colat, masks=None, tolerance=1e-8, itermax=1000
-    )
+    ni_c, rm_c = reduced_gaussian_poisson_fill(c_arr, pl, colat, masks=None, tolerance=1e-8, itermax=1000)
     assert np.all(ni_c > 0) and np.all(rm_c <= 1e-8)
     assert np.allclose(c_arr, -7.25, atol=1e-6)
 
     # Physical field + maximum principle + f32 batch
     f_work = field.copy()
     f_work[mask != 0] = 0.0
-    ni, rm = reduced_gaussian_poisson_fill(
-        f_work, pl, colat, masks=mask, tolerance=1e-7, itermax=1200
-    )
+    ni, rm = reduced_gaussian_poisson_fill(f_work, pl, colat, masks=mask, tolerance=1e-7, itermax=1200)
     assert int(ni[0]) > 0 and float(rm[0]) <= 1e-7
     assert float(np.min(f_work)) >= valid_min - 1e-6
     assert float(np.max(f_work)) <= valid_max + 1e-6

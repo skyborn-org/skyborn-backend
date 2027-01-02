@@ -266,9 +266,15 @@ def test_spherical_methods_accuracy_max_principle_and_s2n(pole_free, dtype):
     # Biharmonic / blend should reduce interior Laplacian ringing vs harmonic (exclude exact pole 0/pi rows)
     if dtype == np.float64:
         sl = slice(1, -1)
-        lap_harm = float(np.sqrt(np.mean((_lap_fd_sphere(results["harmonic"], colat)[sl] - lap_truth[sl]) ** 2)))
-        lap_biharm = float(np.sqrt(np.mean((_lap_fd_sphere(results["biharmonic"], colat)[sl] - lap_truth[sl]) ** 2)))
-        lap_blend = float(np.sqrt(np.mean((_lap_fd_sphere(results["blend"], colat)[sl] - lap_truth[sl]) ** 2)))
+        lap_harm = float(
+            np.sqrt(np.mean((_lap_fd_sphere(results["harmonic"], colat)[sl] - lap_truth[sl]) ** 2))
+        )
+        lap_biharm = float(
+            np.sqrt(np.mean((_lap_fd_sphere(results["biharmonic"], colat)[sl] - lap_truth[sl]) ** 2))
+        )
+        lap_blend = float(
+            np.sqrt(np.mean((_lap_fd_sphere(results["blend"], colat)[sl] - lap_truth[sl]) ** 2))
+        )
         assert lap_biharm < lap_harm
         assert lap_blend < lap_harm
 
@@ -306,18 +312,14 @@ def test_spherical_vector_uv_3d_cartesian_cross_polar():
     v_comp = v_in.copy()
     gf.spherical_poisson_fill(u_comp, colat, method="harmonic")
     gf.spherical_poisson_fill(v_comp, colat, method="harmonic")
-    polar_err_comp = float(
-        np.sqrt(np.mean((u_comp[:5] - u_true[:5]) ** 2 + (v_comp[:5] - v_true[:5]) ** 2))
-    )
+    polar_err_comp = float(np.sqrt(np.mean((u_comp[:5] - u_true[:5]) ** 2 + (v_comp[:5] - v_true[:5]) ** 2)))
 
     # 3D Cartesian UV fill preserves cross-polar vector direction & magnitude
     u_vec = u_in.copy()
     v_vec = v_in.copy()
     gf.spherical_poisson_fill_uv(u_vec, v_vec, colat, lon, method="harmonic", return_info=True)
     assert np.all(np.isfinite(u_vec)) and np.all(np.isfinite(v_vec))
-    polar_err_vec = float(
-        np.sqrt(np.mean((u_vec[:5] - u_true[:5]) ** 2 + (v_vec[:5] - v_true[:5]) ** 2))
-    )
+    polar_err_vec = float(np.sqrt(np.mean((u_vec[:5] - u_true[:5]) ** 2 + (v_vec[:5] - v_true[:5]) ** 2)))
     assert polar_err_vec < 0.25 * polar_err_comp
 
 
@@ -355,12 +357,22 @@ def test_reduced_gaussian_v2_methods_and_vector_uv():
     gf.reduced_gaussian_poisson_fill(u_comp, pl, colat, method="harmonic")
     gf.reduced_gaussian_poisson_fill(v_comp, pl, colat, method="harmonic")
     polar_comp = float(
-        np.sqrt(np.mean((u_comp[: int(pl[0])] - u_true[: int(pl[0])]) ** 2 + (v_comp[: int(pl[0])] - v_true[: int(pl[0])]) ** 2))
+        np.sqrt(
+            np.mean(
+                (u_comp[: int(pl[0])] - u_true[: int(pl[0])]) ** 2
+                + (v_comp[: int(pl[0])] - v_true[: int(pl[0])]) ** 2
+            )
+        )
     )
 
     gf.reduced_gaussian_poisson_fill_uv(u_vec, v_vec, pl, colat, method="harmonic", return_info=True)
     polar_vec = float(
-        np.sqrt(np.mean((u_vec[: int(pl[0])] - u_true[: int(pl[0])]) ** 2 + (v_vec[: int(pl[0])] - v_true[: int(pl[0])]) ** 2))
+        np.sqrt(
+            np.mean(
+                (u_vec[: int(pl[0])] - u_true[: int(pl[0])]) ** 2
+                + (v_vec[: int(pl[0])] - v_true[: int(pl[0])]) ** 2
+            )
+        )
     )
     assert np.all(np.isfinite(u_vec)) and np.all(np.isfinite(v_vec))
     assert polar_vec < 0.25 * polar_comp
@@ -379,7 +391,9 @@ def test_reusable_spherical_and_reduced_plans():
     b_plan = batch.copy()
     b_direct = batch.copy()
     plan.fill(b_plan, method="harmonic")
-    gf.spherical_poisson_fill(b_direct, colat, masks=np.broadcast_to(mask, batch.shape).copy(), method="harmonic")
+    gf.spherical_poisson_fill(
+        b_direct, colat, masks=np.broadcast_to(mask, batch.shape).copy(), method="harmonic"
+    )
     assert np.allclose(b_plan, b_direct, atol=1e-10)
 
     u_b = np.broadcast_to(-15.0 * np.sin(lon)[None, :], (nt, nlat, nlon)).copy()

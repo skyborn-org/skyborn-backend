@@ -9,6 +9,7 @@ import numpy as np
 
 def test_version_present():
     from importlib import metadata
+
     import skybornbackend
     from skybornbackend import _backend_rs
 
@@ -83,7 +84,9 @@ def test_phase1_smoke_kernels():
     assert np.allclose(grids[:, :, 0], 3.5, atol=1e-6)
 
     src = np.arange(12, dtype=np.float64).reshape(4, 3)
-    out = bilinear_regrid(src, np.linspace(0.0, 3.0, 4), np.linspace(0.0, 2.0, 3), np.array([1.5]), np.array([1.0]))
+    out = bilinear_regrid(
+        src, np.linspace(0.0, 3.0, 4), np.linspace(0.0, 2.0, 3), np.array([1.5]), np.array([1.0])
+    )
     assert out.shape == (1, 1)
 
     t = np.linspace(0.0, 10.0, 40)
@@ -110,7 +113,9 @@ def test_phase2_smoke_kernels():
     p = dpressure_at_hybrid_levels_pa(ps, hya, hyb, 1.0)
     assert p.shape == (3, 2)
 
-    xxout, ier = dinterp_pressure_1d(np.array([1000.0, 500.0]), np.array([300.0, 250.0]), np.array([750.0]), 1, -999.0)
+    xxout, ier = dinterp_pressure_1d(
+        np.array([1000.0, 500.0]), np.array([300.0, 250.0]), np.array([750.0]), 1, -999.0
+    )
     assert ier == 0 and np.isclose(xxout[0], 275.0)
 
     theta_out = interp_to_isentropic_nd(
@@ -140,12 +145,12 @@ def test_phase2_smoke_kernels():
 
 
 def test_phase3_and_phase4_smoke_kernels():
-    from skybornbackend.calc.GPI.tropical_cyclone_potential_intensity import (
-        calculate_pi_single_profile,
-    )
     from skybornbackend.calc.cape.cape_core import cape_profile
     from skybornbackend.calc.dcape.dcape_core import dcape_profile
     from skybornbackend.calc.geostrophic.geostrophicwind import z2geouv
+    from skybornbackend.calc.GPI.tropical_cyclone_potential_intensity import (
+        calculate_pi_single_profile,
+    )
     from skybornbackend.calc.growth_rate.growth_rate_kernels import dbarot_growth_rate_1d
     from skybornbackend.calc.mann_kendall.mann_kendall_core import mk_score_var_sen_batch
     from skybornbackend.calc.srh.srh_core import srh_profile
@@ -171,7 +176,9 @@ def test_phase3_and_phase4_smoke_kernels():
 
     glat = np.linspace(-60.0, 60.0, 5)
     glon = np.linspace(0.0, 270.0, 4)
-    z2 = np.asfortranarray(5500.0 + 100.0 * np.sin(np.deg2rad(glat))[:, None] * np.cos(np.deg2rad(glon))[None, :])
+    z2 = np.asfortranarray(
+        5500.0 + 100.0 * np.sin(np.deg2rad(glat))[:, None] * np.cos(np.deg2rad(glon))[None, :]
+    )
     ug, vg = z2geouv(z2, -999.0, glon, glat, 1)
     assert ug.shape == (5, 4) and vg.shape == (5, 4)
 
@@ -180,7 +187,7 @@ def test_phase3_and_phase4_smoke_kernels():
     assert s.shape == (2,) and np.allclose(slope, 2.0)
 
     lat_g = np.linspace(20.0, 70.0, 12)
-    u_g = 25.0 * np.exp(-((lat_g - 45.0) / 10.0) ** 2)
+    u_g = 25.0 * np.exp(-(((lat_g - 45.0) / 10.0) ** 2))
     g_max, ier = dbarot_growth_rate_1d(lat_g, u_g)
     assert ier == 0 and g_max > 0.0
 
