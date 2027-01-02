@@ -1,6 +1,9 @@
 //! Fast standard-eigenvalue solver (`B(k)^-1 A(k)` -> balance -> Hessenberg -> Francis QR)
 //! for well-conditioned tridiagonal generalized eigenproblems, with automatic QZ fallback.
 
+use skyborn_core::alloc::try_vec_filled;
+
+use super::alloc_error_msg;
 use super::qz::generalized_eig_max_imag;
 
 #[inline(always)]
@@ -37,6 +40,25 @@ impl FastEigScratch {
             ipiv: vec![0; n],
             qz_work: Vec::new(),
         }
+    }
+
+    pub(super) fn try_with_order(n: usize) -> Result<Self, String> {
+        let nn = n
+            .checked_mul(n)
+            .ok_or_else(|| alloc_error_msg("FastEigScratch::work", usize::MAX))?;
+        let nine_n = n
+            .checked_mul(9)
+            .ok_or_else(|| alloc_error_msg("FastEigScratch::work", usize::MAX))?;
+        let len = nn
+            .checked_add(nine_n)
+            .ok_or_else(|| alloc_error_msg("FastEigScratch::work", usize::MAX))?;
+        Ok(Self {
+            n,
+            work: try_vec_filled(0.0, len)
+                .map_err(|_| alloc_error_msg("FastEigScratch::work", len))?,
+            ipiv: try_vec_filled(0, n).map_err(|_| alloc_error_msg("FastEigScratch::ipiv", n))?,
+            qz_work: Vec::new(),
+        })
     }
 
     #[inline]

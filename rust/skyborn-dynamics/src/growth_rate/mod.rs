@@ -26,6 +26,7 @@ use std::mem::MaybeUninit;
 
 use eig::{solve_tridiag_mode_fast, FastEigScratch};
 
+use skyborn_core::alloc::try_vec_with_capacity;
 use skyborn_core::parallel::{par_for_each_init, DisjointChunksMut};
 use skyborn_core::PAR_WORK_THRESHOLD;
 
@@ -45,8 +46,60 @@ pub const REFERENCE_PRESSURE_PA: f64 = 1.0e5;
 pub const WAVENUMBER_STEP: f64 = 1.0e-7;
 /// Number of wavenumbers sampled by [`dbarot_growth_rate_1d`].
 pub const NWAVENUMBERS: usize = 200;
+/// Upper bound on `wavenumber_count` accepted by baroclinic growth-rate solvers.
+///
+/// Typical scientific workloads use `200` (high-resolution mode) or `round(nlon / 3)`
+/// (low-resolution mode). Bounding `wavenumber_count` prevents unbounded scratch allocations
+/// across the FFI boundary.
+pub const MAX_WAVENUMBER_COUNT: i32 = 1_000_000;
+/// Error message prefix used for fallible scratch-buffer allocation failures.
+pub const ALLOC_ERROR_PREFIX: &str = "memory allocation failed:";
 
 pub(super) const DEG_TO_RAD: f64 = PI / 180.0;
+
+/// Returns `true` when an error message originated from a fallible scratch allocation failure.
+#[inline]
+pub fn is_alloc_error(msg: &str) -> bool {
+    msg.starts_with(ALLOC_ERROR_PREFIX)
+}
+
+/// Validates that `wavenumber_count` does not exceed [`MAX_WAVENUMBER_COUNT`].
+///
+/// Values `< 2` are allowed here so the solver preserves its legacy `ier = 3` return code.
+#[inline]
+pub fn validate_wavenumber_count(wavenumber_count: i32) -> Result<(), String> {
+    if wavenumber_count > MAX_WAVENUMBER_COUNT {
+        return Err(format!(
+            "wavenumber_count ({wavenumber_count}) exceeds maximum allowed value ({MAX_WAVENUMBER_COUNT})"
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+pub(super) fn alloc_error_msg(label: &str, elems: usize) -> String {
+    format!("{ALLOC_ERROR_PREFIX} unable to reserve {elems} elements for {label}")
+}
+
+#[inline]
+pub(super) fn try_vec_cap<T>(cap: usize, label: &str) -> Result<Vec<T>, String> {
+    try_vec_with_capacity(cap).map_err(|_| alloc_error_msg(label, cap))
+}
+
+#[inline]
+pub(super) fn try_resize_vec<T: Clone>(
+    vec: &mut Vec<T>,
+    new_len: usize,
+    value: T,
+    label: &str,
+) -> Result<(), String> {
+    if new_len > vec.capacity() {
+        vec.try_reserve_exact(new_len - vec.len())
+            .map_err(|_| alloc_error_msg(label, new_len))?;
+    }
+    vec.resize(new_len, value);
+    Ok(())
+}
 
 /// Describes a borrowed 2D `(nlev, nprofile)` matrix in either Fortran or C memory order.
 #[derive(Clone, Copy, Debug)]
@@ -90,8 +143,8 @@ impl<'a> ProfileMatrixView<'a> {
     }
 
     #[inline]
-    pub(super) fn copy_column_into(&self, col: usize, dst: &mut Vec<f64>) {
-        dst.resize(self.nlev, 0.0);
+    pub(super) fn copy_column_into(&self, col: usize, dst: &mut Vec<f64>) -> Result<(), String> {
+        try_resize_vec(dst, self.nlev, 0.0, "profile column buffer")?;
         if self.is_f_order {
             let start = col * self.nlev;
             dst.copy_from_slice(&self.data[start..start + self.nlev]);
@@ -101,6 +154,7 @@ impl<'a> ProfileMatrixView<'a> {
                 *slot = self.data[lev * stride + col];
             }
         }
+        Ok(())
     }
 }
 
@@ -143,23 +197,26 @@ pub(in crate::growth_rate) struct Baroc1dScratch {
 }
 
 impl Baroc1dScratch {
-    pub(super) fn with_capacities(nlev_out: usize, wavenumber_count: usize) -> Self {
+    pub(super) fn with_capacities(
+        nlev_out: usize,
+        wavenumber_count: usize,
+    ) -> Result<Self, String> {
         let off = nlev_out.saturating_sub(1);
-        Self {
-            dz1: Vec::with_capacity(off),
-            dz2: Vec::with_capacity(nlev_out),
-            rho: Vec::with_capacity(nlev_out),
-            nz: Vec::with_capacity(off),
-            a_diag_linear: Vec::with_capacity(nlev_out),
-            a_lower_coeff: Vec::with_capacity(off),
-            a_upper_coeff: Vec::with_capacity(off),
-            b_diag_base: Vec::with_capacity(nlev_out),
-            b_lower_coeff: Vec::with_capacity(off),
-            b_upper_coeff: Vec::with_capacity(off),
-            growth: Vec::with_capacity(wavenumber_count),
-            growth_smoothed: Vec::with_capacity(wavenumber_count),
-            qz: FastEigScratch::with_order(nlev_out),
-        }
+        Ok(Self {
+            dz1: try_vec_cap(off, "Baroc1dScratch::dz1")?,
+            dz2: try_vec_cap(nlev_out, "Baroc1dScratch::dz2")?,
+            rho: try_vec_cap(nlev_out, "Baroc1dScratch::rho")?,
+            nz: try_vec_cap(off, "Baroc1dScratch::nz")?,
+            a_diag_linear: try_vec_cap(nlev_out, "Baroc1dScratch::a_diag_linear")?,
+            a_lower_coeff: try_vec_cap(off, "Baroc1dScratch::a_lower_coeff")?,
+            a_upper_coeff: try_vec_cap(off, "Baroc1dScratch::a_upper_coeff")?,
+            b_diag_base: try_vec_cap(nlev_out, "Baroc1dScratch::b_diag_base")?,
+            b_lower_coeff: try_vec_cap(off, "Baroc1dScratch::b_lower_coeff")?,
+            b_upper_coeff: try_vec_cap(off, "Baroc1dScratch::b_upper_coeff")?,
+            growth: try_vec_cap(wavenumber_count, "Baroc1dScratch::growth")?,
+            growth_smoothed: try_vec_cap(wavenumber_count, "Baroc1dScratch::growth_smoothed")?,
+            qz: FastEigScratch::try_with_order(nlev_out)?,
+        })
     }
 }
 
@@ -181,16 +238,23 @@ pub struct BarocProfileScratch {
 impl BarocProfileScratch {
     /// Creates a scratch workspace pre-sized for profiles with `nlev_in` source levels,
     /// `nlev_out` solver levels, and `wavenumber_count` zonal wavenumber samples.
-    pub fn with_capacities(nlev_in: usize, nlev_out: usize, wavenumber_count: usize) -> Self {
-        Self {
-            u_in_col: Vec::with_capacity(nlev_in),
-            t_in_col: Vec::with_capacity(nlev_in),
-            p_target_col: Vec::with_capacity(nlev_out),
-            u_solver: Vec::with_capacity(nlev_out),
-            temperature_solver: Vec::with_capacity(nlev_out),
-            theta_solver: Vec::with_capacity(nlev_out),
-            baroc_1d: Baroc1dScratch::with_capacities(nlev_out, wavenumber_count),
-        }
+    ///
+    /// Returns an error prefixed with [`ALLOC_ERROR_PREFIX`] if any scratch buffer
+    /// cannot be reserved.
+    pub fn with_capacities(
+        nlev_in: usize,
+        nlev_out: usize,
+        wavenumber_count: usize,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            u_in_col: try_vec_cap(nlev_in, "BarocProfileScratch::u_in_col")?,
+            t_in_col: try_vec_cap(nlev_in, "BarocProfileScratch::t_in_col")?,
+            p_target_col: try_vec_cap(nlev_out, "BarocProfileScratch::p_target_col")?,
+            u_solver: try_vec_cap(nlev_out, "BarocProfileScratch::u_solver")?,
+            temperature_solver: try_vec_cap(nlev_out, "BarocProfileScratch::temperature_solver")?,
+            theta_solver: try_vec_cap(nlev_out, "BarocProfileScratch::theta_solver")?,
+            baroc_1d: Baroc1dScratch::with_capacities(nlev_out, wavenumber_count)?,
+        })
     }
 }
 

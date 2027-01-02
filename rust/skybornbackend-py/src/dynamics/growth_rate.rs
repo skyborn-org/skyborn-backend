@@ -4,16 +4,26 @@
 use std::mem::MaybeUninit;
 
 use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray2, PyUntypedArray, PyUntypedArrayMethods};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::prelude::*;
 use skyborn_dynamics::growth_rate::{
     dbaroc_growth_rate_1d as rs_dbaroc_growth_rate_1d,
     dbaroc_growth_rate_profiles_layout_uninit as rs_dbaroc_growth_rate_profiles_layout_uninit,
-    dbarot_growth_rate_1d as rs_dbarot_growth_rate_1d, ProfileMatrixView, NWAVENUMBERS,
+    dbarot_growth_rate_1d as rs_dbarot_growth_rate_1d, is_alloc_error, validate_wavenumber_count,
+    ProfileMatrixView, NWAVENUMBERS,
 };
 
 use crate::array_utils::{extract_f64_1d_named as extract_f64_1d, pack_2d_f_order};
 use crate::maybe_detach;
+
+#[inline]
+fn map_growth_rate_err(err: String) -> PyErr {
+    if is_alloc_error(&err) {
+        PyMemoryError::new_err(err)
+    } else {
+        PyValueError::new_err(err)
+    }
+}
 
 enum F64Mat2D<'py> {
     BorrowedF {
@@ -149,6 +159,8 @@ fn dbaroc_growth_rate_1d<'py>(
     wavenumber_count: i32,
     zonal_length: f64,
 ) -> PyResult<(f64, i32)> {
+    validate_wavenumber_count(wavenumber_count).map_err(PyValueError::new_err)?;
+
     let u_v = extract_f64_1d(py, u, "u")?;
     let theta_v = extract_f64_1d(py, theta, "theta")?;
     let pressure_v = extract_f64_1d(py, pressure, "pressure")?;
@@ -182,7 +194,7 @@ fn dbaroc_growth_rate_1d<'py>(
             zonal_length,
         )
     })
-    .map_err(PyValueError::new_err)
+    .map_err(map_growth_rate_err)
 }
 
 type GrowthRateOut = (Py<PyArray1<f64>>, Py<PyArray1<i32>>);
@@ -205,6 +217,8 @@ fn dbaroc_growth_rate_profiles<'py>(
     wavenumber_count: i32,
     zonal_length: &Bound<'py, PyAny>,
 ) -> PyResult<GrowthRateOut> {
+    validate_wavenumber_count(wavenumber_count).map_err(PyValueError::new_err)?;
+
     let u_mat = extract_f64_2d(py, u_input, "u_input")?;
     let temp_mat = extract_f64_2d(py, temperature_input, "temperature_input")?;
     let source_p_v = extract_f64_1d(py, source_pressure, "source_pressure")?;
@@ -286,7 +300,7 @@ fn dbaroc_growth_rate_profiles<'py>(
                 ier_raw,
             )
         })
-        .map_err(PyValueError::new_err)?;
+        .map_err(map_growth_rate_err)?;
     }
 
     Ok((growth_arr.unbind(), ier_arr.unbind()))

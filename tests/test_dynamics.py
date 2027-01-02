@@ -214,3 +214,39 @@ def test_differential_oracle_growth_rate_all_3():
         )
         assert np.array_equal(ier_pr, ier_po)
         assert np.allclose(gp_r, gp_o, rtol=1e-11, atol=1e-14, equal_nan=True)
+
+
+@pytest.mark.parametrize("bad_count", [1_000_001, 2_147_483_647])
+def test_baroc_growth_rate_rejects_oversized_wavenumber_count(bad_count):
+    u = np.array([5.0, 10.0, 20.0], dtype=np.float64)
+    theta = np.array([290.0, 295.0, 310.0], dtype=np.float64)
+    pressure = np.array([100000.0, 85000.0, 50000.0], dtype=np.float64)
+    temperature = np.array([290.0, 280.0, 260.0], dtype=np.float64)
+
+    with pytest.raises((ValueError, MemoryError)):
+        dbaroc_growth_rate_1d(u, theta, pressure, temperature, 1e-4, 1.6e-11, 1, 1, bad_count, 1.0)
+
+    u_in = np.asfortranarray(np.column_stack([u, u, u, u]))
+    t_in = np.asfortranarray(np.column_stack([temperature] * 4))
+    src_p = np.array([50000.0, 85000.0, 100000.0], dtype=np.float64)
+    tgt_p = np.asfortranarray(np.column_stack([src_p] * 4))
+    f_arr = np.full(4, 1e-4, dtype=np.float64)
+    b_arr = np.full(4, 1.6e-11, dtype=np.float64)
+    z_arr = np.ones(4, dtype=np.float64)
+
+    with pytest.raises((ValueError, MemoryError)):
+        dbaroc_growth_rate_profiles(u_in, t_in, src_p, tgt_p, f_arr, b_arr, 1, 1, 1, bad_count, z_arr)
+
+
+@pytest.mark.parametrize("small_count", [-5, 0, 1])
+def test_baroc_growth_rate_preserves_ier_3_for_small_wavenumber_count(small_count):
+    u = np.array([5.0, 10.0, 20.0], dtype=np.float64)
+    theta = np.array([290.0, 295.0, 310.0], dtype=np.float64)
+    pressure = np.array([100000.0, 85000.0, 50000.0], dtype=np.float64)
+    temperature = np.array([290.0, 280.0, 260.0], dtype=np.float64)
+
+    growth, ier = dbaroc_growth_rate_1d(
+        u, theta, pressure, temperature, 1e-4, 1.6e-11, 1, 1, small_count, 1.0
+    )
+    assert ier == 3
+    assert np.isnan(growth)
