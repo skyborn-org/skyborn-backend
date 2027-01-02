@@ -200,3 +200,62 @@ def test_dependabot_config_guardrail(tmp_path: pathlib.Path) -> None:
     assert any("version: 2" in err for err in errs)
     assert any("pip" in err for err in errs)
 
+
+def test_workflow_job_timeouts_guard_valid_and_reusable_caller() -> None:
+    wf = (
+        "name: CI\n"
+        "on: [push]\n"
+        "jobs:\n"
+        "  lint:\n"
+        "    runs-on: ubuntu-24.04\n"
+        "    timeout-minutes: 10  # inline comment\n"
+        "    if: >-\n"
+        "      github.event_name == 'push'\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          echo 'timeout-minutes: 999'\n"
+        "  reusable:\n"
+        "    uses: skyborn-org/reusable/.github/workflows/check.yml@main\n"
+        "    secrets: inherit\n"
+    )
+    assert guardrails.check_workflow_job_timeouts_source(wf, ".github/workflows/ci.yml") == []
+
+
+def test_workflow_job_timeouts_guard_rejects_missing_and_invalid(tmp_path: pathlib.Path) -> None:
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "broken.yml").write_text(
+        "name: Broken\n"
+        "jobs:\n"
+        "  no_timeout:\n"
+        "    runs-on: ubuntu-24.04\n"
+        "    steps:\n"
+        "      - name: Step timeout alone is not enough\n"
+        "        timeout-minutes: 5\n"
+        "        run: echo hi\n"
+        "  zero_timeout:\n"
+        "    runs-on: ubuntu-24.04\n"
+        "    timeout-minutes: 0\n"
+        "  excessive_timeout:\n"
+        "    runs-on: ubuntu-24.04\n"
+        "    timeout-minutes: 61\n"
+        "  quoted_timeout:\n"
+        "    runs-on: ubuntu-24.04\n"
+        '    timeout-minutes: "15"\n',
+        encoding="utf-8",
+    )
+    (wf_dir / "extra.yaml").write_text(
+        "name: Extra\n"
+        "jobs:\n"
+        "  missing_yaml:\n"
+        "    runs-on: ubuntu-latest\n",
+        encoding="utf-8",
+    )
+    errs = guardrails.scan_workflow_job_timeouts(tmp_path)
+    assert len(errs) == 5, errs
+    assert any(".github/workflows/broken.yml:3:" in e and "no_timeout" in e for e in errs)
+    assert any(".github/workflows/broken.yml:11:" in e and "zero_timeout" in e for e in errs)
+    assert any(".github/workflows/broken.yml:14:" in e and "excessive_timeout" in e for e in errs)
+    assert any(".github/workflows/broken.yml:17:" in e and "quoted_timeout" in e for e in errs)
+    assert any(".github/workflows/extra.yaml:3:" in e and "missing_yaml" in e for e in errs)
+
