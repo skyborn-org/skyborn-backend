@@ -1473,3 +1473,82 @@ def test_rcm2points_pass3_five_degree_cap():
     out_f = drcm2points(lat2d_f, lon2d_f, fi_f, pts_lat, pts_lon, xmsg=-999.0, opt=0)
     assert np.isclose(out_f[0, 0], 10.0, rtol=0.0, atol=1e-12)
     assert out_f[1, 0] == -999.0
+
+
+def _assert_no_partial_out_observed(
+    out: np.ndarray,
+    sentinel: float,
+    invoke_fn,
+) -> None:
+    """Invoke ``invoke_fn`` while a background thread polls ``out`` for partial writes."""
+    flat = out.ravel(order="K")
+    assert np.shares_memory(flat, out)
+    sample_idx = np.array([0, flat.size // 2, flat.size - 1], dtype=np.intp)
+    stop = threading.Event()
+    started = threading.Event()
+    saw_partial = False
+
+    def observer() -> None:
+        nonlocal saw_partial
+        started.set()
+        while not stop.is_set():
+            # Single C-level gather holding the GIL so all 3 samples are read atomically
+            # with respect to GIL-holding copies into `out`.
+            vals = flat[sample_idx]
+            if bool(np.any(vals == sentinel)) and bool(np.any(vals > 0.0)):
+                saw_partial = True
+                return
+
+    thread = threading.Thread(target=observer, daemon=True)
+    thread.start()
+    started.wait()
+    try:
+        invoke_fn()
+    finally:
+        stop.set()
+        thread.join()
+
+    assert not saw_partial, "Concurrent thread observed partial mid-call write in out buffer"
+
+
+def test_detached_interp_out_buffers_no_partial_writes() -> None:
+    """Detached interpolation kernels must not expose partial writes in caller out= buffers."""
+    # 1. vinth2p.delta_pressure_hybrid_nd (work = 64 * 512 * 256 >> PAR_WORK_THRESHOLD)
+    ps = np.full((512, 256), 101325.0, dtype=np.float64)
+    hyai = np.linspace(0.0, 1.0, 65, dtype=np.float64)
+    hybi = np.linspace(0.0, 1.0, 65, dtype=np.float64)
+    out_dp = np.full((64, 512, 256), -1.0, dtype=np.float64)
+    _assert_no_partial_out_observed(
+        out_dp,
+        -1.0,
+        lambda: delta_pressure_hybrid_nd(ps, hyai, hybi, p0=100000.0, lev_axis=0, out=out_dp),
+    )
+    assert np.all(out_dp > 0.0)
+
+    # 2. int2p.interp_pressure_nd (work = 256 * 256 * (32 + 16) >> PAR_WORK_THRESHOLD)
+    pin_1d = np.linspace(1000.0, 100.0, 32, dtype=np.float64)
+    xin = np.broadcast_to(np.linspace(200.0, 300.0, 32, dtype=np.float64)[:, None, None], (32, 256, 256))
+    xin = np.ascontiguousarray(xin)
+    pout = np.linspace(950.0, 150.0, 16, dtype=np.float64)
+    out_p = np.full((16, 256, 256), -1.0, dtype=np.float64)
+    _assert_no_partial_out_observed(
+        out_p,
+        -1.0,
+        lambda: interp_pressure_nd(pin_1d, xin, pout, lev_axis=0, linlog=1, out=out_p),
+    )
+    assert np.all(out_p > 0.0)
+
+    # 3. isentropic.interp_to_isentropic_nd (work = 128 * 128 * (24 + 12) >> PAR_WORK_THRESHOLD)
+    pres_1d = np.linspace(100000.0, 10000.0, 24, dtype=np.float64)
+    temp_1d = np.linspace(290.0, 210.0, 24, dtype=np.float64)
+    temp = np.ascontiguousarray(np.broadcast_to(temp_1d[:, None, None], (24, 128, 128)))
+    data = np.ascontiguousarray(np.full((24, 128, 128), 250.0, dtype=np.float64))
+    theta_levels = np.linspace(300.0, 360.0, 12, dtype=np.float64)
+    out_iso = np.full((12, 128, 128), -1.0, dtype=np.float64)
+    _assert_no_partial_out_observed(
+        out_iso,
+        -1.0,
+        lambda: interp_to_isentropic_nd(data, temp, pres_1d, theta_levels, lev_axis=0, out=out_iso),
+    )
+    assert np.all(np.isfinite(out_iso))
+    assert np.allclose(out_iso, 250.0, atol=1e-12)

@@ -13,8 +13,8 @@ use skyborn_interp::isentropic::{
     interp_isentropic_profile_from_iter, IsentropicScratch,
 };
 
-use super::common::{decode_other_coords, extract_1d_targets, scatter_to_strided_out};
-use crate::array_utils::{extract_f64_1d, normalize_axis, FloatOut, FloatReadonly};
+use super::common::{decode_other_coords, extract_1d_targets, try_alloc_out_buf, write_float_out};
+use crate::array_utils::{extract_f64_1d, normalize_axis, FloatReadonly};
 use crate::maybe_detach;
 
 fn extract_bool_or_int(ob: &Bound<'_, PyAny>) -> PyResult<bool> {
@@ -415,11 +415,15 @@ where
     P: BackendFloat,
 {
     let total_out: usize = out_shape.iter().product();
+    let nlev = data_shape[axis];
+    let nouter: usize = data_shape[..axis].iter().product();
+    let ninner: usize = data_shape[axis + 1..].iter().product();
+    let work = nouter * ninner * (nlev + theta_levels.len());
 
     match out_arg {
         None => {
             if default_f64 {
-                let mut out_vec = vec![0.0_f64; total_out];
+                let mut out_vec = try_alloc_out_buf(0.0_f64, total_out)?;
                 dispatch_compute(
                     py,
                     data_view,
@@ -438,7 +442,7 @@ where
                 let py_out = PyArray1::from_vec(py, out_vec).reshape(IxDyn(out_shape))?;
                 Ok(py_out.into_any().unbind())
             } else {
-                let mut out_vec = vec![0.0_f32; total_out];
+                let mut out_vec = try_alloc_out_buf(0.0_f32, total_out)?;
                 dispatch_compute(
                     py,
                     data_view,
@@ -458,87 +462,45 @@ where
                 Ok(py_out.into_any().unbind())
             }
         }
-        Some(out_obj) => {
-            match FloatOut::extract(out_obj, out_shape)? {
-                FloatOut::F64(mut out64) => {
-                    if out64.is_c_contiguous() {
-                        let out_sl = out64.as_slice_mut()?;
-                        dispatch_compute(
-                            py,
-                            data_view,
-                            temp_view,
-                            pres_view,
-                            pres_is_1d,
-                            data_shape,
-                            theta_levels,
-                            axis,
-                            p0,
-                            kappa,
-                            extrapolate,
-                            missing,
-                            out_sl,
-                        )?;
-                    } else {
-                        let mut tmp = vec![0.0_f64; total_out];
-                        dispatch_compute(
-                            py,
-                            data_view,
-                            temp_view,
-                            pres_view,
-                            pres_is_1d,
-                            data_shape,
-                            theta_levels,
-                            axis,
-                            p0,
-                            kappa,
-                            extrapolate,
-                            missing,
-                            &mut tmp,
-                        )?;
-                        scatter_to_strided_out(out_shape, &tmp, out64.as_array_mut())?;
-                    }
-                }
-                FloatOut::F32(mut out32) => {
-                    if out32.is_c_contiguous() {
-                        let out_sl = out32.as_slice_mut()?;
-                        dispatch_compute(
-                            py,
-                            data_view,
-                            temp_view,
-                            pres_view,
-                            pres_is_1d,
-                            data_shape,
-                            theta_levels,
-                            axis,
-                            p0,
-                            kappa,
-                            extrapolate,
-                            missing,
-                            out_sl,
-                        )?;
-                    } else {
-                        let mut tmp = vec![0.0_f32; total_out];
-                        dispatch_compute(
-                            py,
-                            data_view,
-                            temp_view,
-                            pres_view,
-                            pres_is_1d,
-                            data_shape,
-                            theta_levels,
-                            axis,
-                            p0,
-                            kappa,
-                            extrapolate,
-                            missing,
-                            &mut tmp,
-                        )?;
-                        scatter_to_strided_out(out_shape, &tmp, out32.as_array_mut())?;
-                    }
-                }
-            }
-            Ok(out_obj.clone().unbind())
-        }
+        Some(out_obj) => write_float_out(
+            out_obj,
+            out_shape,
+            work,
+            |out_sl| {
+                dispatch_compute(
+                    py,
+                    data_view,
+                    temp_view,
+                    pres_view,
+                    pres_is_1d,
+                    data_shape,
+                    theta_levels,
+                    axis,
+                    p0,
+                    kappa,
+                    extrapolate,
+                    missing,
+                    out_sl,
+                )
+            },
+            |out_sl| {
+                dispatch_compute(
+                    py,
+                    data_view,
+                    temp_view,
+                    pres_view,
+                    pres_is_1d,
+                    data_shape,
+                    theta_levels,
+                    axis,
+                    p0,
+                    kappa,
+                    extrapolate,
+                    missing,
+                    out_sl,
+                )
+            },
+        ),
     }
 }
 
@@ -584,7 +546,12 @@ fn dinterp_to_isentropic_corder_into<'py>(
     if out_rw.ndim() != 1 {
         return Err(PyValueError::new_err(ndim_err));
     }
-    let out_sl = out_rw.as_slice_mut()?;
+    if !out_rw.is_c_contiguous() {
+        return Err(PyValueError::new_err(
+            "output_flat must be a writable C-contiguous float64 1D buffer",
+        ));
+    }
+    let out_len = out_rw.len();
 
     let d_sl = d_seq.as_slice();
     let t_sl = t_seq.as_slice();
@@ -598,19 +565,43 @@ fn dinterp_to_isentropic_corder_into<'py>(
             "input flat buffers must have length nouter*nlev*ninner",
         ));
     }
-    if out_sl.len() != out_expected {
+    if out_len != out_expected {
         return Err(PyValueError::new_err(
             "output_flat must have length nouter*ntheta*ninner",
         ));
     }
 
     let work = nouter_u * ninner_u * (nlev_u + theta_sl.len());
-    maybe_detach(py, work, || {
-        rs_dinterp_to_isentropic_corder_into(
-            d_sl, t_sl, p_sl, theta_sl, out_sl, p0, kappa, spvl, kxtrp, nouter_u, nlev_u, ninner_u,
-        )
-    })
-    .map_err(PyValueError::new_err)?;
+    if work >= PAR_WORK_THRESHOLD {
+        let mut out_owned = try_alloc_out_buf(0.0_f64, out_expected)?;
+        maybe_detach(py, work, || {
+            rs_dinterp_to_isentropic_corder_into(
+                d_sl,
+                t_sl,
+                p_sl,
+                theta_sl,
+                &mut out_owned,
+                p0,
+                kappa,
+                spvl,
+                kxtrp,
+                nouter_u,
+                nlev_u,
+                ninner_u,
+            )
+        })
+        .map_err(PyValueError::new_err)?;
+        out_rw.as_slice_mut()?.copy_from_slice(&out_owned);
+    } else {
+        let out_sl = out_rw.as_slice_mut()?;
+        maybe_detach(py, work, || {
+            rs_dinterp_to_isentropic_corder_into(
+                d_sl, t_sl, p_sl, theta_sl, out_sl, p0, kappa, spvl, kxtrp, nouter_u, nlev_u,
+                ninner_u,
+            )
+        })
+        .map_err(PyValueError::new_err)?;
+    }
 
     Ok(())
 }

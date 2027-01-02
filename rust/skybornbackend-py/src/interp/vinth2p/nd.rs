@@ -21,7 +21,8 @@ use skyborn_interp::vinth2p::{
 };
 
 use crate::array_utils::{extract_f64_1d_named as extract_f64_1d, normalize_axis};
-use crate::maybe_detach;
+use crate::interp::common::try_alloc_out_buf;
+use crate::{maybe_detach, PAR_WORK_THRESHOLD};
 
 // ============================================================================
 // Modern ND Input / Output Helpers
@@ -218,6 +219,7 @@ fn align_to_lead_shape<'py>(
 fn with_out_buffer<'py, F32, F64>(
     out_obj: &Bound<'py, PyAny>,
     expected_shape: &[usize],
+    work: usize,
     f32_fn: F32,
     f64_fn: F64,
 ) -> PyResult<()>
@@ -226,6 +228,7 @@ where
     F64: FnOnce(&mut [f64]) -> PyResult<()>,
 {
     let out_len: usize = expected_shape.iter().product();
+    let will_detach = work >= PAR_WORK_THRESHOLD;
     if let Ok(mut arr32) = out_obj.extract::<PyReadwriteArrayDyn<'py, f32>>() {
         if arr32.shape() != expected_shape {
             return Err(PyValueError::new_err(format!(
@@ -234,13 +237,19 @@ where
                 expected_shape
             )));
         }
-        if arr32.is_c_contiguous() {
+        if !will_detach && arr32.is_c_contiguous() {
             if let Ok(slice) = arr32.as_slice_mut() {
                 return f32_fn(slice);
             }
         }
-        let mut tmp = vec![0.0_f32; out_len];
+        let mut tmp = try_alloc_out_buf(0.0_f32, out_len)?;
         f32_fn(&mut tmp)?;
+        if arr32.is_c_contiguous() {
+            if let Ok(slice) = arr32.as_slice_mut() {
+                slice.copy_from_slice(&tmp);
+                return Ok(());
+            }
+        }
         let mut view = arr32.as_array_mut();
         for (dst, &src) in view.iter_mut().zip(tmp.iter()) {
             *dst = src;
@@ -255,13 +264,19 @@ where
                 expected_shape
             )));
         }
-        if arr64.is_c_contiguous() {
+        if !will_detach && arr64.is_c_contiguous() {
             if let Ok(slice) = arr64.as_slice_mut() {
                 return f64_fn(slice);
             }
         }
-        let mut tmp = vec![0.0_f64; out_len];
+        let mut tmp = try_alloc_out_buf(0.0_f64, out_len)?;
         f64_fn(&mut tmp)?;
+        if arr64.is_c_contiguous() {
+            if let Ok(slice) = arr64.as_slice_mut() {
+                slice.copy_from_slice(&tmp);
+                return Ok(());
+            }
+        }
         let mut view = arr64.as_array_mut();
         for (dst, &src) in view.iter_mut().zip(tmp.iter()) {
             *dst = src;
@@ -349,6 +364,7 @@ fn delta_pressure_hybrid_nd<'py>(
         with_out_buffer(
             out_obj,
             &out_shape,
+            out_len,
             |out_slice| {
                 match ps_fs {
                     FloatSlice::F32(s) => maybe_detach(py, out_len, || {
@@ -529,6 +545,7 @@ fn geopotential_height_hybrid_nd<'py>(
         with_out_buffer(
             out_obj,
             &t_shape,
+            total,
             |out_slice| dispatch_tq!(out_slice).map_err(PyValueError::new_err),
             |out_slice| dispatch_tq!(out_slice).map_err(PyValueError::new_err),
         )?;
@@ -839,6 +856,7 @@ fn interp_hybrid_to_pressure_nd<'py>(
         with_out_buffer(
             out_obj,
             &out_shape,
+            work,
             |out_slice| {
                 match data_fs {
                     FloatSlice::F32(ds) => maybe_detach(py, work, || {

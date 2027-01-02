@@ -3,7 +3,7 @@
 use std::mem::MaybeUninit;
 
 use numpy::ndarray::{ArrayViewD, IxDyn};
-use numpy::{PyArray1, PyArrayMethods, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use skyborn_core::parallel::par_for_each_init;
@@ -13,8 +13,8 @@ use skyborn_interp::int2p::{
     interp_pressure_corder_1d_pin, interp_profile_from_iter, Int2pScratch, MissingSpec,
 };
 
-use super::common::{decode_other_coords, extract_1d_targets, scatter_to_strided_out};
-use crate::array_utils::{extract_f64_1d, normalize_axis, FloatOut, FloatReadonly};
+use super::common::{decode_other_coords, extract_1d_targets, try_alloc_out_buf, write_float_out};
+use crate::array_utils::{extract_f64_1d, normalize_axis, FloatReadonly};
 use crate::maybe_detach;
 
 fn run_strided_nd_pin<P: BackendFloat, X: BackendFloat, O: BackendFloat>(
@@ -266,10 +266,14 @@ fn dispatch_with_output<'py, P: BackendFloat, X: BackendFloat + numpy::Element>(
     out_arg: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     let total_out: usize = out_shape.iter().product();
+    let nlev = xin_shape[axis];
+    let nouter: usize = xin_shape[..axis].iter().product();
+    let ninner: usize = xin_shape[axis + 1..].iter().product();
+    let work = nouter * ninner * (nlev + pout.len());
 
     match out_arg {
         None => {
-            let mut out_vec = vec![X::ZERO; total_out];
+            let mut out_vec = try_alloc_out_buf(X::ZERO, total_out)?;
             dispatch_compute(
                 py,
                 pin_view,
@@ -285,43 +289,23 @@ fn dispatch_with_output<'py, P: BackendFloat, X: BackendFloat + numpy::Element>(
             let py_out = PyArray1::from_vec(py, out_vec).reshape(IxDyn(out_shape))?;
             Ok(py_out.into_any().unbind())
         }
-        Some(out_obj) => {
-            match FloatOut::extract(out_obj, out_shape)? {
-                FloatOut::F64(mut out64) => {
-                    if out64.is_c_contiguous() {
-                        let out_sl = out64.as_slice_mut()?;
-                        dispatch_compute(
-                            py, pin_view, pin_is_1d, xin_view, xin_shape, pout, axis, linlog,
-                            missing, out_sl,
-                        )?;
-                    } else {
-                        let mut tmp = vec![0.0_f64; total_out];
-                        dispatch_compute(
-                            py, pin_view, pin_is_1d, xin_view, xin_shape, pout, axis, linlog,
-                            missing, &mut tmp,
-                        )?;
-                        scatter_to_strided_out(out_shape, &tmp, out64.as_array_mut())?;
-                    }
-                }
-                FloatOut::F32(mut out32) => {
-                    if out32.is_c_contiguous() {
-                        let out_sl = out32.as_slice_mut()?;
-                        dispatch_compute(
-                            py, pin_view, pin_is_1d, xin_view, xin_shape, pout, axis, linlog,
-                            missing, out_sl,
-                        )?;
-                    } else {
-                        let mut tmp = vec![0.0_f32; total_out];
-                        dispatch_compute(
-                            py, pin_view, pin_is_1d, xin_view, xin_shape, pout, axis, linlog,
-                            missing, &mut tmp,
-                        )?;
-                        scatter_to_strided_out(out_shape, &tmp, out32.as_array_mut())?;
-                    }
-                }
-            }
-            Ok(out_obj.clone().unbind())
-        }
+        Some(out_obj) => write_float_out(
+            out_obj,
+            out_shape,
+            work,
+            |out_sl| {
+                dispatch_compute(
+                    py, pin_view, pin_is_1d, xin_view, xin_shape, pout, axis, linlog, missing,
+                    out_sl,
+                )
+            },
+            |out_sl| {
+                dispatch_compute(
+                    py, pin_view, pin_is_1d, xin_view, xin_shape, pout, axis, linlog, missing,
+                    out_sl,
+                )
+            },
+        ),
     }
 }
 
