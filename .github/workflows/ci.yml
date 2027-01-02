@@ -151,15 +151,14 @@ jobs:
           cargo clippy --workspace --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
           cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
 
-  rust-clippy-cross-os:
-    name: Cross-OS Clippy Tier 2 (${{ matrix.os }})
+  rust-test:
     needs: changes
-    if: needs.changes.outputs.rust_quality == 'true'
-    timeout-minutes: 20
+    if: needs.changes.outputs.rust_test == 'true' || (needs.changes.outputs.rust_quality == 'true' && needs.changes.outputs.full_ci == 'true')
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.rust_os_matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -170,17 +169,19 @@ jobs:
         with:
           components: clippy
 
-      - uses: actions/setup-python@v7
+      - if: runner.os != 'Linux' && needs.changes.outputs.rust_quality == 'true'
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - if: github.event_name != 'schedule'
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "rust-clippy-${{ matrix.os }}"
+          shared-key: "rust-test-${{ matrix.os }}"
           cache-workspace-crates: true
 
       - name: Check Clippy Tier 2 across OS targets
+        if: runner.os != 'Linux' && needs.changes.outputs.rust_quality == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -194,33 +195,13 @@ jobs:
           )
           cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
 
-  rust-test:
-    needs: changes
-    if: needs.changes.outputs.rust_test == 'true'
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(needs.changes.outputs.rust_os_matrix) }}
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - if: github.event_name != 'schedule'
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "rust-test-${{ matrix.os }}"
-          cache-workspace-crates: true
-
-      - uses: taiki-e/install-action@v2
+      - if: needs.changes.outputs.rust_test == 'true'
+        uses: taiki-e/install-action@v2
         with:
           tool: nextest
 
       - name: Run workspace tests via cargo-nextest
+        if: needs.changes.outputs.rust_test == 'true'
         shell: bash
         env:
           RUSTFLAGS: "-D warnings"
