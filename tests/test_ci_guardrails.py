@@ -174,3 +174,29 @@ def test_fast_verify_crate_dag_and_github_output(
     assert raw["rust_quality"] == "false"
     assert raw["python_test"] == "true"
     assert json.loads(raw["rust_os_matrix"]) == ["ubuntu-24.04"]
+
+
+def test_dependabot_config_guardrail(tmp_path: pathlib.Path) -> None:
+    assert guardrails.scan_dependabot_config(REPO_ROOT) == []
+    assert guardrails.scan_dependabot_config(tmp_path) == ["missing .github/dependabot.yml"]
+
+    valid_yaml = (
+        "version: 2\n"
+        "updates:\n"
+        '  - package-ecosystem: "cargo"\n'
+        '  - package-ecosystem: "pip"\n'
+        '  - package-ecosystem: "github-actions"\n'
+    )
+    assert guardrails.check_dependabot_config_text(valid_yaml) == []
+
+    commented_yaml = (
+        "# version: 2\n"
+        "updates:\n"
+        '  - package-ecosystem: "cargo"\n'
+        '  # - package-ecosystem: "pip"\n'
+        '  - package-ecosystem: "github-actions"\n'
+    )
+    errs = guardrails.check_dependabot_config_text(commented_yaml)
+    assert any("version: 2" in err for err in errs)
+    assert any("pip" in err for err in errs)
+

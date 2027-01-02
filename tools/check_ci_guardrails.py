@@ -67,6 +67,12 @@ ROADMAP_STAGE_FILENAME_RE = re.compile(
     r"(?:^|[_-])(?:stage|phase)[_-]?\d+[a-z]?(?:[_.-]|$)",
     re.IGNORECASE,
 )
+DEPENDABOT_CONFIG_REL_PATH = ".github/dependabot.yml"
+REQUIRED_DEPENDABOT_ECOSYSTEMS: tuple[str, ...] = ("cargo", "pip", "github-actions")
+DEPENDABOT_VERSION_RE = re.compile(r"^version\s*:\s*2\s*$")
+DEPENDABOT_ECOSYSTEM_RE = re.compile(
+    r"^\s*-?\s*package-ecosystem\s*:\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*$"
+)
 
 CPD_SKIP_DIRS = {"tests", "target", "tools", "extern", "archive", "legacy"}
 PYTHON_TOKEN_RE = re.compile(
@@ -260,6 +266,41 @@ def scan_roadmap_stage_filenames(root: pathlib.Path) -> list[str]:
         if msg is not None:
             errors.append(f"{msg} ({path.relative_to(root).as_posix()})")
     return errors
+
+
+def check_dependabot_config_text(
+    text: str,
+    rel_path: str = DEPENDABOT_CONFIG_REL_PATH,
+) -> list[str]:
+    """Verify .github/dependabot.yml declares version: 2 and all required ecosystems."""
+    errors: list[str] = []
+    has_version_2 = False
+    found_ecosystems: set[str] = set()
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].rstrip()
+        if not line:
+            continue
+        if DEPENDABOT_VERSION_RE.match(line):
+            has_version_2 = True
+            continue
+        match = DEPENDABOT_ECOSYSTEM_RE.match(line)
+        if match:
+            found_ecosystems.add(match.group(1))
+    if not has_version_2:
+        errors.append(f"{rel_path}: must declare 'version: 2'")
+    missing = [eco for eco in REQUIRED_DEPENDABOT_ECOSYSTEMS if eco not in found_ecosystems]
+    if missing:
+        errors.append(f"{rel_path}: missing required package-ecosystem entries: {', '.join(missing)}")
+    return errors
+
+
+def scan_dependabot_config(root: pathlib.Path) -> list[str]:
+    """Ensure .github/dependabot.yml exists and covers required ecosystems."""
+    config_path = root / DEPENDABOT_CONFIG_REL_PATH
+    if not config_path.is_file():
+        return [f"missing {DEPENDABOT_CONFIG_REL_PATH}"]
+    text = config_path.read_text(encoding="utf-8", errors="ignore")
+    return check_dependabot_config_text(text, rel_path=DEPENDABOT_CONFIG_REL_PATH)
 
 
 def check_diff_added_line(path_str: str, lineno: str, line: str) -> str | None:
@@ -826,6 +867,12 @@ def run_self_test() -> None:
         )
         errs = scan_privacy_and_local_paths(tmp_path)
         assert len(errs) == 1 and "leak.py" in errs[0], errs
+        assert scan_dependabot_config(tmp_path) == [f"missing {DEPENDABOT_CONFIG_REL_PATH}"]
+    assert not check_dependabot_config_text(
+        'version: 2\nupdates:\n  - package-ecosystem: "cargo"\n'
+        '  - package-ecosystem: "pip"\n  - package-ecosystem: "github-actions"\n'
+    )
+    assert check_dependabot_config_text('version: 1\nupdates:\n  - package-ecosystem: "cargo"\n')
     print("SELF_TEST_OK")
 
 
@@ -837,6 +884,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_internal_lib_helper_names(root))
     errors.extend(scan_test_filename_issue_suffixes(root))
     errors.extend(scan_roadmap_stage_filenames(root))
+    errors.extend(scan_dependabot_config(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
     return errors
