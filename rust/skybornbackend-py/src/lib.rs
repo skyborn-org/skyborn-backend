@@ -7,27 +7,106 @@ mod interp;
 mod stats;
 mod thermo;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use pyo3::prelude::*;
-use skyborn_core::PAR_WORK_THRESHOLD;
+use pyo3::sync::PyOnceLock;
+use skyborn_core::{default_num_threads, run_with_workers_or_fallback, PAR_WORK_THRESHOLD};
+
+static ACTIVE_WORKER_SCOPES: AtomicUsize = AtomicUsize::new(0);
+static WORKERS_CONTEXT_VAR: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+#[inline]
+pub(crate) fn current_active_workers(py: Python<'_>) -> Option<usize> {
+    if ACTIVE_WORKER_SCOPES.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let var = WORKERS_CONTEXT_VAR
+        .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+            let mod_workers = py.import("skybornbackend._workers")?;
+            Ok(mod_workers.getattr("_WORKERS_VAR")?.unbind())
+        })
+        .ok()?;
+    let value = var.bind(py).call_method0("get").ok()?;
+    if value.is_none() {
+        return None;
+    }
+    value.extract::<usize>().ok().filter(|&n| n > 0)
+}
 
 /// Release the Python GIL only when `work_elems >= PAR_WORK_THRESHOLD` so tiny calls
-/// execute inline without detach/reattach overhead.
+/// execute inline without detach/reattach overhead. Honors any active `set_workers` scope.
 #[inline]
 pub(crate) fn maybe_detach<F, R>(py: Python<'_>, work_elems: usize, f: F) -> R
 where
     F: FnOnce() -> R + Send,
     R: Send,
 {
+    let workers = current_active_workers(py);
     if work_elems >= PAR_WORK_THRESHOLD {
-        py.detach(f)
+        match workers {
+            None => py.detach(f),
+            Some(n) => py.detach(|| run_with_workers_or_fallback(Some(n), f)),
+        }
     } else {
-        f()
+        match workers {
+            None => f(),
+            Some(n) => run_with_workers_or_fallback(Some(n), f),
+        }
     }
+}
+
+/// Always release the Python GIL while honoring any active `set_workers` scope.
+#[inline]
+pub(crate) fn detach_with_workers<F, R>(py: Python<'_>, f: F) -> R
+where
+    F: FnOnce() -> R + Send,
+    R: Send,
+{
+    match current_active_workers(py) {
+        None => py.detach(f),
+        Some(n) => py.detach(|| run_with_workers_or_fallback(Some(n), f)),
+    }
+}
+
+#[pyfunction]
+fn _enter_worker_scope() {
+    ACTIVE_WORKER_SCOPES.fetch_add(1, Ordering::Relaxed);
+}
+
+#[pyfunction]
+fn _exit_worker_scope() {
+    let mut cur = ACTIVE_WORKER_SCOPES.load(Ordering::Relaxed);
+    while cur > 0 {
+        match ACTIVE_WORKER_SCOPES.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+#[pyfunction]
+fn _default_rayon_threads() -> usize {
+    default_num_threads()
+}
+
+#[pyfunction]
+fn _active_rayon_threads(py: Python<'_>) -> usize {
+    maybe_detach(py, PAR_WORK_THRESHOLD, rayon::current_num_threads)
 }
 
 #[pymodule]
 fn _backend_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add_function(wrap_pyfunction!(_enter_worker_scope, m)?)?;
+    m.add_function(wrap_pyfunction!(_exit_worker_scope, m)?)?;
+    m.add_function(wrap_pyfunction!(_default_rayon_threads, m)?)?;
+    m.add_function(wrap_pyfunction!(_active_rayon_threads, m)?)?;
     gridfill::register(m)?;
     interp::register(m)?;
     stats::register(m)?;

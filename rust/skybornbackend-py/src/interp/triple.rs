@@ -18,7 +18,7 @@ use skyborn_interp::triple::{
 };
 
 use crate::array_utils::{extract_f64_1d as extract_1d_f64, F64Seq};
-use crate::maybe_detach;
+use crate::{detach_with_workers, maybe_detach};
 fn to_f64_dyn<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
@@ -184,7 +184,7 @@ fn grid2triple_exec<'py>(
             let x_owned = xs.into_owned_vec();
             let y_owned = ys.into_owned_vec();
             let z_owned = zs.into_owned_vec();
-            maybe_detach(py, ldmax, || {
+            detach_with_workers(py, || {
                 if is_f {
                     rs_grid2triple_into_uninit(&x_owned, &y_owned, &z_owned, zmsg, out_raw)
                 } else {
@@ -195,11 +195,14 @@ fn grid2triple_exec<'py>(
             let x_sl = xs.as_slice();
             let y_sl = ys.as_slice();
             let z_sl = zs.as_slice();
-            if zs.is_fortran() {
-                rs_grid2triple_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw)
-            } else {
-                rs_grid2triple_c_in_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw)
-            }
+            let is_f = zs.is_fortran();
+            maybe_detach(py, 0, || {
+                if is_f {
+                    rs_grid2triple_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw)
+                } else {
+                    rs_grid2triple_c_in_into_uninit(x_sl, y_sl, z_sl, zmsg, out_raw)
+                }
+            })
         }
         .map_err(PyValueError::new_err)?
     } else {

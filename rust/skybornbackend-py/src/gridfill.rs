@@ -4,8 +4,8 @@
 use std::borrow::Cow;
 
 use numpy::{
-    PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArrayDyn,
-    PyReadwriteArray3, PyReadwriteArrayDyn, PyUntypedArrayMethods,
+    PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
+    PyReadonlyArrayDyn, PyReadwriteArray3, PyReadwriteArrayDyn, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -25,7 +25,7 @@ use skyborn_gridfill::{
     PAR_WORK_THRESHOLD,
 };
 
-use crate::maybe_detach;
+use crate::{detach_with_workers, maybe_detach};
 
 const DEFAULT_SCREENED_LENGTH_RAD: f64 = 2_000_000.0 / 6_371_220.0;
 
@@ -1008,20 +1008,38 @@ struct SphericalPlan {
 impl SphericalPlan {
     #[new]
     fn new(
+        py: Python<'_>,
         colat_rad: PyReadonlyArray1<'_, f64>,
         mask: PyReadonlyArray2<'_, i32>,
     ) -> PyResult<Self> {
         let shape = mask.shape();
         let (nlat, nlon) = (shape[0], shape[1]);
-        let colat = borrow_1d_f64(&colat_rad)?;
-        let mask_cow: Cow<'_, [i32]> = if mask.is_c_contiguous() {
-            Cow::Borrowed(mask.as_slice()?)
+        let colat_vec = borrow_1d_f64(&colat_rad)?.into_owned();
+        let mask_vec: Vec<i32> = if mask.is_c_contiguous() {
+            mask.as_slice()?.to_vec()
         } else {
-            Cow::Owned(mask.as_array().iter().copied().collect())
+            mask.as_array().iter().copied().collect()
         };
-        let inner = SphericalGridFillPlan::new(nlat, nlon, &colat, &mask_cow)
-            .map_err(PyValueError::new_err)?;
+        let inner = detach_with_workers(py, || {
+            SphericalGridFillPlan::new(nlat, nlon, &colat_vec, &mask_vec)
+        })
+        .map_err(PyValueError::new_err)?;
         Ok(Self { inner })
+    }
+
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
+        let py = slf.py();
+        let cls = slf.get_type().into_any().unbind();
+        let borrow = slf.borrow();
+        let colat_arr = PyArray1::from_slice(py, borrow.inner.colat_rad())
+            .into_any()
+            .unbind();
+        let mask_arr = PyArray1::from_slice(py, borrow.inner.mask())
+            .reshape([borrow.inner.nlat(), borrow.inner.nlon()])?
+            .into_any()
+            .unbind();
+        let args = PyTuple::new(py, [colat_arr, mask_arr])?.into_any().unbind();
+        Ok((cls, args))
     }
 
     #[getter]
@@ -1258,20 +1276,48 @@ struct ReducedPlan {
 impl ReducedPlan {
     #[new]
     fn new(
+        py: Python<'_>,
         pl: PyReadonlyArray1<'_, i64>,
         colat_rad: PyReadonlyArray1<'_, f64>,
         mask: PyReadonlyArray1<'_, i32>,
     ) -> PyResult<Self> {
         let pl_vec = parse_pl(pl)?;
-        let colat = borrow_1d_f64(&colat_rad)?;
-        let mask_cow: Cow<'_, [i32]> = if mask.is_c_contiguous() {
-            Cow::Borrowed(mask.as_slice()?)
+        let colat_vec = borrow_1d_f64(&colat_rad)?.into_owned();
+        let mask_vec: Vec<i32> = if mask.is_c_contiguous() {
+            mask.as_slice()?.to_vec()
         } else {
-            Cow::Owned(mask.as_array().iter().copied().collect())
+            mask.as_array().iter().copied().collect()
         };
-        let inner =
-            ReducedGridFillPlan::new(&pl_vec, &colat, &mask_cow).map_err(PyValueError::new_err)?;
+        let inner = detach_with_workers(py, || {
+            ReducedGridFillPlan::new(&pl_vec, &colat_vec, &mask_vec)
+        })
+        .map_err(PyValueError::new_err)?;
         Ok(Self { inner })
+    }
+
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
+        let py = slf.py();
+        let cls = slf.get_type().into_any().unbind();
+        let borrow = slf.borrow();
+        let pl_i64: Vec<i64> = borrow
+            .inner
+            .pl()
+            .iter()
+            .map(|&v| {
+                i64::try_from(v).map_err(|_| PyValueError::new_err("pl entry exceeds i64::MAX"))
+            })
+            .collect::<PyResult<_>>()?;
+        let pl_arr = PyArray1::from_vec(py, pl_i64).into_any().unbind();
+        let colat_arr = PyArray1::from_slice(py, borrow.inner.colat_rad())
+            .into_any()
+            .unbind();
+        let mask_arr = PyArray1::from_slice(py, borrow.inner.mask())
+            .into_any()
+            .unbind();
+        let args = PyTuple::new(py, [pl_arr, colat_arr, mask_arr])?
+            .into_any()
+            .unbind();
+        Ok((cls, args))
     }
 
     #[getter]
