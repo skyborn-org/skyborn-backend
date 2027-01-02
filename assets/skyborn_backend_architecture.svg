@@ -129,7 +129,7 @@
   <rect x="430" y="519" width="102" height="28" rx="6" fill="#e8f1fa" stroke="#1D4E89" stroke-width="1"/>
   <text x="481.0" y="537" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1D4E89">Python 3.9+</text>
   <rect x="540" y="519" width="126" height="28" rx="6" fill="#ecfdf5" stroke="#1B9E77" stroke-width="1"/>
-  <text x="603.0" y="537" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1B9E77">manylinux2014 x86_64</text>
+  <text x="603.0" y="537" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#1B9E77">manylinux_2_28 x86_64</text>
   <rect x="674" y="519" width="100" height="28" rx="6" fill="#eef6fc" stroke="#2E86AB" stroke-width="1"/>
   <text x="724.0" y="537" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="700" fill="#2E86AB">macOS arm64/x64</text>
   <rect x="782" y="519" width="72" height="28" rx="6" fill="#fff7ed" stroke="#D95F02" stroke-width="1"/>

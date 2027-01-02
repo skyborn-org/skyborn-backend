@@ -86,7 +86,7 @@ jobs:
 
   build_linux:
     needs: [preflight]
-    name: Build Linux wheels (manylinux2014 ${{ matrix.arch }})
+    name: Build Linux wheels (manylinux_2_28 ${{ matrix.arch }})
     runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 45
     strategy:
@@ -95,16 +95,16 @@ jobs:
         include:
           - runs-on: ubuntu-latest
             arch: x86_64
-            image: quay.io/pypa/manylinux2014_x86_64:latest
+            image: quay.io/pypa/manylinux_2_28_x86_64:latest
           - runs-on: ubuntu-24.04-arm
             arch: aarch64
-            image: quay.io/pypa/manylinux2014_aarch64:latest
+            image: quay.io/pypa/manylinux_2_28_aarch64:latest
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - name: Build wheels in manylinux2014 container
+      - name: Build wheels in manylinux_2_28 container
         shell: bash
         run: |
           set -euo pipefail
@@ -143,7 +143,7 @@ jobs:
                   exit 1
                 fi
               done
-              /opt/python/cp312-cp312/bin/maturin build --profile "$PROFILE" --strip --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
+              /opt/python/cp312-cp312/bin/maturin build --profile "$PROFILE" --strip --out dist --compatibility manylinux_2_28 -i "${INTERPS[@]}"
               chmod -R a+rX dist
             '
 
@@ -160,7 +160,7 @@ jobs:
           python -B - <<'PY'
           import fnmatch, os, pathlib, re, zipfile
           arch = os.environ["ARCH"]
-          plat_glob = f"*manylinux2014_{arch}*.whl"
+          plat_glob = f"*manylinux_2_28_{arch}*.whl"
           whls = sorted(pathlib.Path("dist").glob("*.whl"))
           assert whls, "No wheels found in dist/"
           expected_tags = (
@@ -194,7 +194,7 @@ jobs:
           )
           print(f"Linux ({arch}) wheel allowlist & parity verified ({len(whls)} wheels)")
           PY
-          WHL=$(find dist -name "*-cp312-*manylinux2014_${ARCH}*.whl" | head -n 1)
+          WHL=$(find dist -name "*-cp312-*manylinux_2_28_${ARCH}*.whl" | head -n 1)
           pip install --no-deps "$WHL"
           SO=$(python -B -c 'import skybornbackend._backend_rs as m; print(m.__file__)')
           if ldd "$SO" | grep -iE "lib(gfortran|openblas|blas|lapack|quadmath)"; then
@@ -452,8 +452,8 @@ jobs:
           sdists = sorted(pathlib.Path("artifacts").glob("*.tar.gz"))
           expected_tags = {"cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
           platforms = {
-              "linux_x86_64": "*manylinux2014_x86_64*.whl",
-              "linux_aarch64": "*manylinux2014_aarch64*.whl",
+              "linux_x86_64": "*manylinux_2_28_x86_64*.whl",
+              "linux_aarch64": "*manylinux_2_28_aarch64*.whl",
               "macos_arm64": "*macosx_*_arm64*.whl",
               "macos_x86_64": "*macosx_*_x86_64*.whl",
               "win_amd64": "*win_amd64.whl",
