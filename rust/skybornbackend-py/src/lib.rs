@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use skyborn_core::{default_num_threads, run_with_workers_or_fallback, PAR_WORK_THRESHOLD};
+pub(crate) use skyborn_core::PAR_WORK_THRESHOLD;
+use skyborn_core::{default_num_threads, run_with_workers_or_fallback};
 
 static ACTIVE_WORKER_SCOPES: AtomicUsize = AtomicUsize::new(0);
 static WORKERS_CONTEXT_VAR: PyOnceLock<Py<PyAny>> = PyOnceLock::new();

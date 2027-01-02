@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import numpy as np
 import pytest
 from _oracle_helpers import load_oracle as _load_oracle
@@ -416,3 +418,319 @@ def test_reusable_spherical_and_reduced_plans():
     r_plan = gf.ReducedPlan(pl, r_colat, r_mask)
     r_plan.fill(r_batch, method="harmonic")
     assert np.all(np.isfinite(r_batch))
+
+
+def _run_with_concurrent_writer(writer_fn, solve_fn) -> None:
+    """Run ``solve_fn`` while a background Python thread repeatedly calls ``writer_fn``."""
+    stop = threading.Event()
+    started = threading.Event()
+
+    def _writer() -> None:
+        started.set()
+        while not stop.is_set():
+            writer_fn()
+
+    thread = threading.Thread(target=_writer)
+    thread.start()
+    started.wait()
+    try:
+        solve_fn()
+    finally:
+        stop.set()
+        thread.join()
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_poisson_fill_corder_concurrent_mutation_isolation(dtype):
+    nt, nlat, nlon = 1, 128, 128
+    masks = np.zeros((nt, nlat, nlon), dtype=np.int32)
+    masks[:, 16:112, 16:112] = 1
+    grids = np.ones((nt, nlat, nlon), dtype=dtype)
+    grids[masks == 1] = 0.0
+
+    def _writer() -> None:
+        grids[:, 64, 64] = 1e6
+
+    resmax_out: list[np.ndarray] = []
+
+    def _solve() -> None:
+        _, resmax = gf.poisson_fill_corder(
+            grids,
+            masks,
+            relaxc=0.6,
+            tolerance=1e-12,
+            itermax=400,
+            cyclic=True,
+            init_mode="constant",
+            initial_value=0.0,
+        )
+        resmax_out.append(resmax)
+
+    _run_with_concurrent_writer(_writer, _solve)
+    assert float(np.max(np.abs(grids[:, 64, 63]))) <= 10.0
+    assert float(np.max(resmax_out[0])) <= 10.0
+
+
+def test_poisson_fill_grids_concurrent_mutation_isolation():
+    nlat, nlon, ngrid = 128, 128, 1
+    masks = np.zeros((nlat, nlon, ngrid), dtype=np.int32)
+    masks[16:112, 16:112, :] = 1
+    grids = np.ones((nlat, nlon, ngrid), dtype=np.float64)
+    grids[masks == 1] = 0.0
+
+    def _writer() -> None:
+        grids[64, 64, :] = 1e6
+
+    resmax_out: list[np.ndarray] = []
+
+    def _solve() -> None:
+        _, resmax = gf.poisson_fill_grids(grids, masks, 0.6, 1e-12, 400, 1, 0, 0, 0.0)
+        resmax_out.append(resmax)
+
+    _run_with_concurrent_writer(_writer, _solve)
+    assert float(np.max(np.abs(grids[64, 63, :]))) <= 10.0
+    assert float(np.max(resmax_out[0])) <= 10.0
+
+
+def test_spherical_and_plan_concurrent_mutation_isolation():
+    nlat, nlon = 64, 64
+    colat = np.linspace(0.05, np.pi - 0.05, nlat, dtype=np.float64)
+    lon = np.linspace(0.0, 2.0 * np.pi, nlon, endpoint=False, dtype=np.float64)
+    masks = np.zeros((1, nlat, nlon), dtype=np.int32)
+    masks[:, 12:52, 12:52] = 1
+
+    # 1. spherical_poisson_fill (work = 1 * 64 * 64 * 100 >= 16384)
+    grids = np.ones((1, nlat, nlon), dtype=np.float64)
+    grids[masks == 1] = 0.0
+    resmax_s: list[np.ndarray] = []
+
+    def _write_s() -> None:
+        grids[:, 32, 32] = 1e6
+
+    def _solve_s() -> None:
+        _, rm = gf.spherical_poisson_fill(
+            grids,
+            colat,
+            masks=masks,
+            tol=1e-12,
+            max_iter=200,
+            init_mode="constant",
+            initial_value=0.0,
+        )
+        resmax_s.append(rm)
+
+    _run_with_concurrent_writer(_write_s, _solve_s)
+    assert float(np.max(np.abs(grids[:, 32, 31]))) <= 10.0
+    assert float(np.max(resmax_s[0])) <= 10.0
+
+    # 2. spherical_poisson_fill_uv
+    u = np.ones((1, nlat, nlon), dtype=np.float64)
+    v = np.ones((1, nlat, nlon), dtype=np.float64)
+    u[masks == 1] = 0.0
+    v[masks == 1] = 0.0
+    resmax_uv: list[np.ndarray] = []
+
+    def _write_uv() -> None:
+        u[:, 32, 32] = 1e6
+        v[:, 32, 32] = -1e6
+
+    def _solve_uv() -> None:
+        _, rm = gf.spherical_poisson_fill_uv(
+            u,
+            v,
+            colat,
+            lon,
+            masks=masks,
+            tol=1e-12,
+            max_iter=200,
+            init_mode="constant",
+            initial_value=0.0,
+        )
+        resmax_uv.append(rm)
+
+    _run_with_concurrent_writer(_write_uv, _solve_uv)
+    assert float(np.max(np.abs(u[:, 32, 31]))) <= 10.0
+    assert float(np.max(np.abs(v[:, 32, 31]))) <= 10.0
+    assert float(np.max(resmax_uv[0])) <= 10.0
+
+    # 3. SphericalPlan.fill and SphericalPlan.fill_uv
+    plan = gf.SphericalPlan(colat, masks[0])
+    gp = np.ones((1, nlat, nlon), dtype=np.float64)
+    gp[masks == 1] = 0.0
+    resmax_p: list[np.ndarray] = []
+    _run_with_concurrent_writer(
+        lambda: gp.__setitem__((slice(None), 32, 32), 1e6),
+        lambda: resmax_p.append(
+            plan.fill(gp, tol=1e-12, max_iter=200, init_mode="constant", initial_value=0.0)[1]
+        ),
+    )
+    assert float(np.max(np.abs(gp[:, 32, 31]))) <= 10.0
+    assert float(np.max(resmax_p[0])) <= 10.0
+
+    up = np.ones((1, nlat, nlon), dtype=np.float64)
+    vp = np.ones((1, nlat, nlon), dtype=np.float64)
+    up[masks == 1] = 0.0
+    vp[masks == 1] = 0.0
+    resmax_puv: list[np.ndarray] = []
+
+    def _write_puv() -> None:
+        up[:, 32, 32] = 1e6
+        vp[:, 32, 32] = -1e6
+
+    _run_with_concurrent_writer(
+        _write_puv,
+        lambda: resmax_puv.append(
+            plan.fill_uv(up, vp, lon, tol=1e-12, max_iter=200, init_mode="constant", initial_value=0.0)[1]
+        ),
+    )
+    assert float(np.max(np.abs(up[:, 32, 31]))) <= 10.0
+    assert float(np.max(np.abs(vp[:, 32, 31]))) <= 10.0
+    assert float(np.max(resmax_puv[0])) <= 10.0
+
+
+def test_reduced_and_plan_concurrent_mutation_isolation():
+    pl = _make_o_style_pl(20, start=20, step=4)
+    r_colat, _, _ = _reduced_coords(pl)
+    npoints = int(pl.sum())
+    r_mask = np.zeros(npoints, dtype=np.int32)
+    mid = npoints // 2
+    r_mask[mid - 400 : mid + 400] = 1
+
+    # 1. reduced_gaussian_poisson_fill (work = 1 * npoints * 100 >= 16384)
+    rg = np.ones((1, npoints), dtype=np.float64)
+    rg[:, r_mask == 1] = 0.0
+    rm_out: list[np.ndarray] = []
+    _run_with_concurrent_writer(
+        lambda: rg.__setitem__((slice(None), mid), 1e6),
+        lambda: rm_out.append(
+            gf.reduced_gaussian_poisson_fill(
+                rg,
+                pl,
+                r_colat,
+                masks=r_mask,
+                tol=1e-12,
+                max_iter=200,
+                init_mode="constant",
+                initial_value=0.0,
+            )[1]
+        ),
+    )
+    assert float(np.max(np.abs(rg[:, mid - 1]))) <= 10.0
+    assert float(np.max(rm_out[0])) <= 10.0
+
+    # 2. reduced_gaussian_poisson_fill_uv
+    ru = np.ones((1, npoints), dtype=np.float64)
+    rv = np.ones((1, npoints), dtype=np.float64)
+    ru[:, r_mask == 1] = 0.0
+    rv[:, r_mask == 1] = 0.0
+    rm_uv: list[np.ndarray] = []
+
+    def _write_ruv() -> None:
+        ru[:, mid] = 1e6
+        rv[:, mid] = -1e6
+
+    _run_with_concurrent_writer(
+        _write_ruv,
+        lambda: rm_uv.append(
+            gf.reduced_gaussian_poisson_fill_uv(
+                ru,
+                rv,
+                pl,
+                r_colat,
+                masks=r_mask,
+                tol=1e-12,
+                max_iter=200,
+                init_mode="constant",
+                initial_value=0.0,
+            )[1]
+        ),
+    )
+    assert float(np.max(np.abs(ru[:, mid - 1]))) <= 10.0
+    assert float(np.max(np.abs(rv[:, mid - 1]))) <= 10.0
+    assert float(np.max(rm_uv[0])) <= 10.0
+
+    # 3. ReducedPlan.fill and ReducedPlan.fill_uv
+    r_plan = gf.ReducedPlan(pl, r_colat, r_mask)
+    rpg = np.ones((1, npoints), dtype=np.float64)
+    rpg[:, r_mask == 1] = 0.0
+    rm_p: list[np.ndarray] = []
+    _run_with_concurrent_writer(
+        lambda: rpg.__setitem__((slice(None), mid), 1e6),
+        lambda: rm_p.append(
+            r_plan.fill(rpg, tol=1e-12, max_iter=200, init_mode="constant", initial_value=0.0)[1]
+        ),
+    )
+    assert float(np.max(np.abs(rpg[:, mid - 1]))) <= 10.0
+    assert float(np.max(rm_p[0])) <= 10.0
+
+    rpu = np.ones((1, npoints), dtype=np.float64)
+    rpv = np.ones((1, npoints), dtype=np.float64)
+    rpu[:, r_mask == 1] = 0.0
+    rpv[:, r_mask == 1] = 0.0
+    rm_puv: list[np.ndarray] = []
+
+    def _write_rpuv() -> None:
+        rpu[:, mid] = 1e6
+        rpv[:, mid] = -1e6
+
+    _run_with_concurrent_writer(
+        _write_rpuv,
+        lambda: rm_puv.append(
+            r_plan.fill_uv(rpu, rpv, tol=1e-12, max_iter=200, init_mode="constant", initial_value=0.0)[1]
+        ),
+    )
+    assert float(np.max(np.abs(rpu[:, mid - 1]))) <= 10.0
+    assert float(np.max(np.abs(rpv[:, mid - 1]))) <= 10.0
+    assert float(np.max(rm_puv[0])) <= 10.0
+
+
+def test_uv_bindings_reject_overlapping_buffers():
+    nlat, nlon = 12, 24
+    colat = np.linspace(0.1, np.pi - 0.1, nlat, dtype=np.float64)
+    lon = np.linspace(0.0, 2.0 * np.pi, nlon, endpoint=False, dtype=np.float64)
+    mask = np.zeros((nlat, nlon), dtype=np.int32)
+    mask[4:6, 4:6] = 1
+
+    buf = np.ones((3, nlat, nlon), dtype=np.float64)
+    buf[:, 4:6, 4:6] = np.nan
+    alias = np.frombuffer(buf.data, dtype=np.float64).reshape(buf.shape)
+
+    # Identical buffer, partially overlapping slice views, and distinct-base memory alias
+    with pytest.raises(ValueError):
+        gf.spherical_poisson_fill_uv(buf[0], buf[0], colat, lon, masks=mask)
+    with pytest.raises(ValueError):
+        gf.spherical_poisson_fill_uv(buf[:2], buf[1:], colat, lon, masks=mask)
+    with pytest.raises(ValueError):
+        gf.spherical_poisson_fill_uv(buf[0], alias[0], colat, lon, masks=mask)
+
+    s_plan = gf.SphericalPlan(colat, mask)
+    with pytest.raises(ValueError):
+        s_plan.fill_uv(buf[0], buf[0], lon)
+    with pytest.raises(ValueError):
+        s_plan.fill_uv(buf[:2], buf[1:], lon)
+    with pytest.raises(ValueError):
+        s_plan.fill_uv(buf[0], alias[0], lon)
+
+    pl = _make_o_style_pl(8, start=12, step=4)
+    r_colat, _, _ = _reduced_coords(pl)
+    npoints = int(pl.sum())
+    r_mask = np.zeros(npoints, dtype=np.int32)
+    r_mask[10:20] = 1
+    r_buf = np.ones((3, npoints), dtype=np.float64)
+    r_buf[:, 10:20] = np.nan
+    r_alias = np.frombuffer(r_buf.data, dtype=np.float64).reshape(r_buf.shape)
+
+    with pytest.raises(ValueError):
+        gf.reduced_gaussian_poisson_fill_uv(r_buf[0], r_buf[0], pl, r_colat, masks=r_mask)
+    with pytest.raises(ValueError):
+        gf.reduced_gaussian_poisson_fill_uv(r_buf[:2], r_buf[1:], pl, r_colat, masks=r_mask)
+    with pytest.raises(ValueError):
+        gf.reduced_gaussian_poisson_fill_uv(r_buf[0], r_alias[0], pl, r_colat, masks=r_mask)
+
+    r_plan = gf.ReducedPlan(pl, r_colat, r_mask)
+    with pytest.raises(ValueError):
+        r_plan.fill_uv(r_buf[0], r_buf[0])
+    with pytest.raises(ValueError):
+        r_plan.fill_uv(r_buf[:2], r_buf[1:])
+    with pytest.raises(ValueError):
+        r_plan.fill_uv(r_buf[0], r_alias[0])
