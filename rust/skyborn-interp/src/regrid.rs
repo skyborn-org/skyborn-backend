@@ -1279,14 +1279,29 @@ pub fn nearest_regrid_apply_bytes(
     out_bytes: &mut [u8],
 ) -> Result<(), String> {
     let target_size = indices.len();
-    let src_i = source_size as isize;
     for &idx in indices {
-        if idx < 0 || idx >= src_i {
+        if idx < 0 || (idx as usize) >= source_size {
             return Err("nearest_regrid_apply indices are out of bounds".to_string());
         }
     }
-    let src_stride = source_size * itemsize;
-    let tgt_stride = target_size * itemsize;
+    if itemsize == 0 || outer_size == 0 || target_size == 0 {
+        return Ok(());
+    }
+    let src_stride = source_size
+        .checked_mul(itemsize)
+        .ok_or_else(|| "nearest_regrid_apply source stride overflow".to_string())?;
+    let tgt_stride = target_size
+        .checked_mul(itemsize)
+        .ok_or_else(|| "nearest_regrid_apply target stride overflow".to_string())?;
+    let total_src = outer_size
+        .checked_mul(src_stride)
+        .ok_or_else(|| "nearest_regrid_apply source buffer size overflow".to_string())?;
+    let total_tgt = outer_size
+        .checked_mul(tgt_stride)
+        .ok_or_else(|| "nearest_regrid_apply output buffer size overflow".to_string())?;
+    if field_bytes.len() < total_src || out_bytes.len() < total_tgt {
+        return Err("nearest_regrid_apply buffer too small".to_string());
+    }
 
     let run_slice = |(src_s, dst_s): (&[u8], &mut [u8])| {
         for (itgt, &src_idx) in indices.iter().enumerate() {
@@ -1296,15 +1311,15 @@ pub fn nearest_regrid_apply_bytes(
         }
     };
 
-    if outer_size >= 2 && outer_size * target_size >= PAR_WORK_THRESHOLD {
-        field_bytes[..outer_size * src_stride]
+    if outer_size >= 2 && outer_size.saturating_mul(target_size) >= PAR_WORK_THRESHOLD {
+        field_bytes[..total_src]
             .par_chunks(src_stride)
-            .zip(out_bytes[..outer_size * tgt_stride].par_chunks_mut(tgt_stride))
+            .zip(out_bytes[..total_tgt].par_chunks_mut(tgt_stride))
             .for_each(run_slice);
     } else {
-        for pair in field_bytes[..outer_size * src_stride]
+        for pair in field_bytes[..total_src]
             .chunks(src_stride)
-            .zip(out_bytes[..outer_size * tgt_stride].chunks_mut(tgt_stride))
+            .zip(out_bytes[..total_tgt].chunks_mut(tgt_stride))
         {
             run_slice(pair);
         }
@@ -1550,5 +1565,18 @@ mod tests {
                 assert!((a - b).abs() < 1e-13, "idx={idx} diff: {a} vs {b}");
             }
         }
+    }
+
+    #[test]
+    fn nearest_regrid_apply_bytes_handles_zero_itemsize_and_outer_size() {
+        let mut out = [];
+        // Valid indices with zero itemsize must succeed without panicking in chunks(0).
+        nearest_regrid_apply_bytes(&[], &[0, 3, 1], 2, 4, 0, &mut out).unwrap();
+        // Valid indices with zero outer_size must succeed without panicking.
+        nearest_regrid_apply_bytes(&[], &[0, 2], 0, 4, 8, &mut out).unwrap();
+        // Out-of-bounds indices must still be rejected even when itemsize == 0 or outer_size == 0.
+        assert!(nearest_regrid_apply_bytes(&[], &[0, 4], 2, 4, 0, &mut out).is_err());
+        assert!(nearest_regrid_apply_bytes(&[], &[-1], 0, 4, 8, &mut out).is_err());
+        assert!(nearest_regrid_apply_bytes(&[], &[0], 1, 0, 0, &mut out).is_err());
     }
 }
